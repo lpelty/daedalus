@@ -716,6 +716,22 @@ def ledger_live_checks(root: Path, nn: str) -> List[str]:
             for r in rows if isinstance(r, dict)]
 
 
+def ledger_unsettled(root: Path, nn: str) -> List[str]:
+    """PROP-048 cause 5 (field report, v0.13.1): the window's findings no review settled — open when its work went to
+    the staging branch (`left open`), or recorded with no text (`unchecked`) — kept in the findings ledger
+    (core/review-lenses.py unsettled), as "<file>:<line> — <what> (<why>)". Restarting the ledger once the work is
+    staged must not drop them silently, so the decision block names them. Nothing readable is an empty list."""
+    code, out, _err = run(["python3", str(root / "core" / "review-lenses.py"), "unsettled", str(root), nn,
+                           "lease/%s" % nn])
+    try:
+        rows = json.loads(out) if code == 0 else []
+    except ValueError:
+        return []
+    return ["%s%s — %s (%s)" % (r.get("file"), ":%s" % r["line"] if r.get("line") else "",
+                                r.get("what") or "(no description)", r.get("why") or "no review settled it")
+            for r in rows if isinstance(r, dict)]
+
+
 # --- the decision block (§7.1 step 10) --------------------------------------------------------------
 
 def n_words(n: int, noun: str) -> str:
@@ -756,6 +772,12 @@ def live_line(p: dict) -> List[str]:
         return []
     return ["Live checks still open (only a live run can settle these; a yes covers them): %s."
             % "; ".join(c.rstrip(" .") for c in lc)]
+
+
+def unsettled_lines(p: dict) -> List[str]:
+    """PROP-048 cause 5: below the live checks, the findings no review settled, one line each; none prints nothing."""
+    us = [str(u) for u in (p.get("unsettled") or []) if isinstance(u, str)]
+    return ["Findings no review settled:"] + us if us else []
 
 
 def release_words(root: Path) -> Optional[str]:
@@ -940,7 +962,7 @@ def decision_block(root: Path, p: dict) -> Tuple[str, str]:
                                   ", ".join('"%s"' % s for s in p["commits"])),
         tests,
         reviewer_line(rv, p.get("review_skipped_reason"), q),
-    ] + earlier_line(p) + live_line(p) + list(p.get("tag_notes") or []) + [closing])
+    ] + earlier_line(p) + live_line(p) + unsettled_lines(p) + list(p.get("tag_notes") or []) + [closing])
     if rv is not None and rv.get("reused"):
         review_part = "review %s (window %s's review of run %s, reused);" % (
             rv["file"], rv["reused"]["lease"], rv["reused"]["run_id"])
@@ -1232,6 +1254,7 @@ def prepare(root: Path, a: dict) -> int:
          "skip_typed": skip["typed"] if skip else None,
          "overrode_review": skip["overrode"] if skip else None, "earlier_refuted": er,
          "live_checks": list(dict.fromkeys(ledger_live_checks(root, nn) + list((rv or {}).get("live_checks") or []))),
+         "unsettled": ledger_unsettled(root, nn),
          "core_tree": dist.get("core_tree"), "charter_sha": dist.get("charter_sha"), "commits": commits,
          "quick": quick_rec,
          "gates": {"count": len(run_rec.get("gates") or []), "seconds": secs,

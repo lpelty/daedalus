@@ -729,13 +729,21 @@ write_summary "$summary_tmp" "$result"
 # operator's. The count lives in state/refutations/<NN>.json and starts again when the window's lease is new (its
 # created time changed: released and taken again) or has promoted since (its promoted list grew); an unleased run
 # counts against the target's checked-out branch. Never fails the run: a count it cannot keep is a count not shown.
+# PROP-048 cause 5 (field report, v0.13.1): with releases staged on promote.commits_must_be_on, a window's branch goes
+# to the staging branch release after release under one lease, and a release's first refutation said "refuted 3
+# times" and showed the three choices. So each record keeps the reviewed tree's HEAD ("head"), and when a staging
+# branch is set and that head is an ancestor of origin/<staging branch>, the work it counted is staged: the count
+# starts again at 1. A rebase onto the staging branch that did not stage the work leaves the head off it and the count
+# goes on. A record with no head (written by v0.13.0) counts on, as before; no staging branch: as v0.13.0.
 refuted_choices() {
-  local n script branch
+  local n script branch head stage
   branch="$(git -C "$(target_path 2>/dev/null || printf .)" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+  head="$(git -C "${run_dir:-$target}" rev-parse HEAD 2>/dev/null || true)"
+  stage="$(staging_branch 2>/dev/null || true)"
   # read, not a heredoc inside $(...): bash 3.2 mis-parses quotes in a heredoc body there
   IFS= read -r -d '' script <<'PY'
-import json, os, sys
-home, nn, branch = sys.argv[1:4]
+import json, os, subprocess, sys
+home, nn, branch, head, repo, ref = sys.argv[1:7]
 key = {"lease": nn or None, "branch": branch or None}
 if nn:
     try:
@@ -750,14 +758,25 @@ try:
     rec = json.load(open(path))
 except (OSError, ValueError):
     rec = {}
-count = (rec.get("count") or 0) + 1 if rec.get("key") == key else 1
+staged = False
+if ref and rec.get("head"):
+    try:
+        staged = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", rec["head"], ref],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        staged = False
+count = (rec.get("count") or 0) + 1 if rec.get("key") == key and not staged else 1
+out = {"key": key, "count": count}
+if head:
+    out["head"] = head
 tmp = path + ".tmp"
 with open(tmp, "w") as fh:
-    json.dump({"key": key, "count": count}, fh)
+    json.dump(out, fh)
 os.replace(tmp, path)
 print(count)
 PY
-  n="$(python3 -c "$script" "$DAEDALUS_HOME" "${1:-}" "$branch" 2>/dev/null)" || return 0
+  n="$(python3 -c "$script" "$DAEDALUS_HOME" "${1:-}" "$branch" "$head" "$target" "${stage:+origin/$stage}" 2>/dev/null)" || return 0
   case "$n" in ''|*[!0-9]*) return 0 ;; esac
   [ "$n" -ge 2 ] || return 0
   local who="this branch"

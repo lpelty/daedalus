@@ -124,7 +124,7 @@ staged_fixture() {
   gates
   [ "$status" -ne 0 ]
   printf '%s\n' "$output" | grep -q 'config promote.commits_must_be_on names ghost, but this checkout has no origin/ghost' || { echo "$output"; return 1; }
-  ! ls "$STUB" | grep -q '^prompt-'
+  if ls "$STUB" | grep -q '^prompt-'; then echo "a reviewer started though the staging branch does not resolve"; return 1; fi
 }
 
 @test "a small change gets one reviewer, and the run says so and why" {
@@ -154,7 +154,7 @@ staged_fixture() {
   [ "$(grep -c '^### F[0-9]* — big.txt:7 ' "$m")" -eq 1 ] || { cat "$m"; return 1; }
   # PROP-048: the merged finding carries the labels of one reviewer (the failure lens, whose finding counts), whole.
   grep -q '^### F[0-9]* — big.txt:7 — observed — in scope — HIGH — reach: user — found by: trust, failure' "$m" || { cat "$m"; return 1; }
-  ! grep -q '^### F[0-9]* — big.txt:7 — hypothetical' "$m"
+  if grep -q '^### F[0-9]* — big.txt:7 — hypothetical' "$m"; then echo "the merged finding at big.txt:7 took the hypothetical reviewer's labels"; cat "$m"; return 1; fi
   grep -q 'the trust view' "$m"; grep -q 'the failure view' "$m"
   grep -q '^### F[0-9]* — big.txt:9 — hypothetical — out of scope — LOW' "$m"
   # Each lens's own review is kept and manifested beside the merged one.
@@ -467,7 +467,7 @@ PY
   printf 'Nothing found.\n\nVERDICT: STANDS\n' > "$STUB/out-all"
   gates
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  ! grep -q 'L1' "$STUB/prompt-all-1"
+  if grep -q 'L1' "$STUB/prompt-all-1"; then echo "the reviewer was shown L1, a finding recorded with no text"; return 1; fi
   python3 -c "import json,sys; f=json.load(open(sys.argv[1]))['findings']; assert len(f)==1 and f[0]['status']=='unchecked', f" \
     "$DAEDALUS_HOME/state/review-ledger/03.json"
   run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
@@ -524,6 +524,99 @@ assert f['L1']['status']=='open', d" "$led"
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   ! grep -q '^## Earlier findings' "$STUB/prompt-all-2"
   ! grep -q '^## Changed since the last review' "$STUB/prompt-all-2"
+}
+
+# PROP-048 cause 5 (field report): the refutation count and the ledger restarted only on a new lease or a promote, so
+# with releases staged on a staging branch a release's first refutation said "refuted 3 times". twice_refuted builds a
+# leased window on the staging fixture whose branch two reviews refuted, with L1 and L2 open (the second run carries
+# both). Config is the caller's.
+two_findings() {
+  printf '### F1 — marker.txt:2 — observed — in scope — HIGH — reach: user\nWhat is wrong: the second line is wrong.\nInput: x.\nHow to confirm: y.\n\n### F2 — marker.txt:3 — observed — in scope — HIGH — reach: user\nWhat is wrong: the third line is wrong.\nInput: x.\nHow to confirm: y.\n\nVERDICT: REFUTED\n' > "$STUB/out-all"
+}
+twice_refuted() {
+  staged_fixture; lease_for 03
+  two_findings
+  gates; [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf 'Nothing.\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  printf 'two\n' >> "$T/marker.txt"; git -C "$T" -c user.email=t@x -c user.name=t commit -qam second
+  gates; [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'refuted 2 times' || { echo "$output"; return 1; }
+}
+# third_refuting_run — a new commit, and a review that refutes on a new finding.
+third_refuting_run() {
+  printf 'three\n' >> "$T/marker.txt"; git -C "$T" -c user.email=t@x -c user.name=t commit -qam third
+  printf '### F1 — marker.txt:6 — observed — in scope — HIGH — reach: user\nWhat is wrong: the sixth line is wrong.\nInput: x.\nHow to confirm: y.\n\nVERDICT: REFUTED\n' > "$STUB/out-all"
+  gates
+}
+refutation_count() { python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['count'])" "$DAEDALUS_HOME/state/refutations/03.json"; }
+STAGED_WHY='it was still open when its work went to the staging branch'
+
+@test "PROP-048 cause 5: a window refuted twice whose branch then goes to the staging branch is 'refuted' once on its next refutation, not three times" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"
+  twice_refuted
+  git -C "$T" push -q origin lease/03:next; git -C "$T" fetch -q origin
+  third_refuting_run
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  if printf '%s\n' "$output" | grep -q 'has been refuted'; then echo "the count did not restart: $output"; return 1; fi
+  [ "$(refutation_count)" = 1 ] || { cat "$DAEDALUS_HOME/state/refutations/03.json"; return 1; }
+  python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert len(r.get('head') or '')==40, r" "$DAEDALUS_HOME/state/refutations/03.json"
+}
+
+@test "the ledger restarts with it: findings open when the work was staged become 'left open', the next review is a first review, and unsettled lists them" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"
+  twice_refuted
+  git -C "$T" push -q origin lease/03:next; git -C "$T" fetch -q origin
+  third_refuting_run
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  p="$STUB/prompt-all-3"
+  grep -q "first full review" "$p" || { cat "$p"; return 1; }
+  if grep -q '^## Earlier findings on this branch' "$p"; then echo "the staged work's findings were shown again"; return 1; fi
+  if grep -q '^## Changed since the last review' "$p"; then echo "the review was narrowed to a delta after the restart"; return 1; fi
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  python3 -c "
+import json,sys; r=json.loads(sys.argv[1]); why=sys.argv[2]
+assert [(x['id'], x['file'], x['line'], x['what'], x['why']) for x in r] == [
+    ('L1', 'marker.txt', 2, 'the second line is wrong.', why), ('L2', 'marker.txt', 3, 'the third line is wrong.', why)], r
+" "$output" "$STAGED_WHY"
+  # The third run's own finding is open on the restarted ledger.
+  python3 -c "
+import json,sys; d=json.load(open(sys.argv[1])); s={f['id']: f['status'] for f in d['findings']}
+assert s == {'L1': 'left open', 'L2': 'left open', 'L3': 'open'}, s
+assert len(d['runs']) == 1, d['runs']" "$DAEDALUS_HOME/state/review-ledger/03.json"
+}
+
+@test "a branch rebased onto the staging branch without staging its work keeps its count and its ledger" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"
+  twice_refuted
+  # Someone else's work lands on the staging branch; the window rebases onto it without staging its own.
+  other="$BATS_TEST_TMPDIR/other"
+  git clone -q "$BATS_TEST_TMPDIR/origin.git" "$other"; git -C "$other" checkout -q next
+  printf 'other\n' > "$other/other.txt"; git -C "$other" add -A; git -C "$other" -c user.email=t@x -c user.name=t commit -qm other
+  git -C "$other" push -q origin next
+  git -C "$T" fetch -q origin; git -C "$T" -c user.email=t@x -c user.name=t rebase -q origin/next
+  third_refuting_run
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'refuted 3 times' || { echo "$output"; return 1; }
+  [ "$(refutation_count)" = 3 ]
+  grep -q '^## Earlier findings on this branch' "$STUB/prompt-all-3" || { cat "$STUB/prompt-all-3"; return 1; }
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$output" = "[]" ] || { echo "$output"; return 1; }
+}
+
+@test "without promote.commits_must_be_on the count and ledger restart only on a new lease or a promote, as in v0.13.0" {
+  write_config
+  twice_refuted
+  git -C "$T" push -q origin lease/03:next; git -C "$T" fetch -q origin
+  third_refuting_run
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'refuted 3 times' || { echo "$output"; return 1; }
+  [ "$(refutation_count)" = 3 ]
+  # Measured against trunk the staged release makes the change large: the lenses review it, as in v0.13.0.
+  grep -q '^## Earlier findings on this branch' "$STUB/prompt-criteria-3" || { cat "$STUB/prompt-criteria-3"; return 1; }
+  if grep -q "first full review" "$STUB/prompt-criteria-3"; then echo "a third review was told it is the first"; return 1; fi
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$output" = "[]" ] || { echo "$output"; return 1; }
 }
 
 @test "lenses and ledger together: each lens gets the earlier findings; a re-report by any lens keeps it open over another's Resolved" {

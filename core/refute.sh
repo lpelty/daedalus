@@ -547,7 +547,14 @@ if [ "$mode" = branch ]; then
     printf 'review-plan: one reviewer — the change is small (%s)\n' "$why" >&2
   fi
   section="$(mktemp)"; heads_prev="$(mktemp)"
-  ledger_out="$(python3 "$RL" open "$DAEDALUS_HOME" "$lease_nn" "$tbranch" "$section" "$heads_prev")" \
+  # PROP-048 cause 5 (field report, v0.13.1): the ledger restarted only on a new lease or a promote, so with releases
+  # staged on promote.commits_must_be_on the next release's first review was handed the staged release's open
+  # findings and narrowed to "new ground". Given the reviewed tree and origin/<staging branch> (the ref the diff above
+  # was measured against), open restarts the ledger once the commit the last review saw is on that branch: its open
+  # findings are kept as `left open` for promote to list, and this review is a first review. No staging branch: as
+  # v0.13.0.
+  ledger_out="$(python3 "$RL" open "$DAEDALUS_HOME" "$lease_nn" "$tbranch" "$section" "$heads_prev" \
+                  ${stage:+"$target" "origin/$stage"})" \
     || { rm -f "$paths" "$diff_file" "$section" "$section.json" "$heads_prev"; exit 2; }
   earlier_n="${ledger_out% *}"; last_run="${ledger_out#* }"
   [ "$earlier_n" -gt 0 ] && earlier_json="$section.json"

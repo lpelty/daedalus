@@ -190,6 +190,48 @@ VERDICT: STANDS"
   [ "$(pj live_checks.0)" = "c.txt:2 — the nightly job may not reach the service." ]
 }
 
+@test "promote's decision block lists the findings no review settled" {
+  # PROP-048 cause 5 (field report): findings still open when a window's work went to the staging branch, and findings
+  # recorded with no text, are kept in the ledger as unsettled; the operator sees them before the yes.
+  work_on_02
+  python3 - "$DAEDALUS_HOME" <<'PY'
+import json, os, sys
+home = sys.argv[1]
+lease = json.load(open(os.path.join(home, "state", "leases", "02.json")))
+key = {"lease": "02", "branch": "lease/02", "created": lease.get("created"), "promoted": len(lease.get("promoted") or [])}
+os.makedirs(os.path.join(home, "state", "review-ledger"), exist_ok=True)
+json.dump({"key": key, "runs": [], "findings": [
+    {"id": "L1", "file": "c.txt", "line": 2, "severity": "HIGH", "standing": "observed", "scope": "in scope",
+     "reach": "user", "flags": [], "what": "the second line is wrong.", "text": "What is wrong: the second line is wrong.",
+     "status": "left open"},
+    {"id": "L2", "file": "c.txt", "line": 1, "severity": "HIGH", "standing": "observed", "scope": "in scope",
+     "reach": "user", "flags": [], "what": "", "status": "unchecked"},
+    {"id": "L3", "file": "c.txt", "line": 3, "severity": "HIGH", "standing": "observed", "scope": "in scope",
+     "reach": "user", "flags": [], "what": "settled.", "status": "resolved"}]},
+    open(os.path.join(home, "state", "review-ledger", "02.json"), "w"))
+PY
+  export FAKE_ANSWER="Nothing found.
+VERDICT: STANDS"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "${lines[4]}" = "Findings no review settled:" ] || { echo "$output"; return 1; }
+  [ "${lines[5]}" = "c.txt:2 — the second line is wrong. (it was still open when its work went to the staging branch)" ] || { echo "$output"; return 1; }
+  [ "${lines[6]}" = "c.txt:1 — (no description) (it was recorded with no text, so no review could check it)" ] || { echo "$output"; return 1; }
+  [ "${lines[7]}" = "Nothing has been pushed. Push window 02's work to main?" ] || { echo "$output"; return 1; }
+  [ "$(pj unsettled.0)" = "c.txt:2 — the second line is wrong. (it was still open when its work went to the staging branch)" ]
+  [ "$(pj unsettled.1)" = "c.txt:1 — (no description) (it was recorded with no text, so no review could check it)" ]
+}
+
+@test "a window whose ledger holds nothing unsettled prints no unsettled heading" {
+  work_on_02
+  export FAKE_ANSWER="Nothing found.
+VERDICT: STANDS"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  case "$output" in *"Findings no review settled"*) echo "an empty list printed its heading: $output"; return 1 ;; esac
+  [ "$(pj unsettled)" = "[]" ] || { pj unsettled; return 1; }
+}
+
 @test "a second prepare of the same change after a REFUTED review says so: the block names the earlier verdict, prepared.json records it (Decision 39)" {
   work_on_02
   FAKE_ANSWER="### F1 — c.txt:1 — observed — in scope — HIGH — reach: user

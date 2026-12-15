@@ -18,9 +18,11 @@ Verbs (all print to stdout; a failure is a sentence on stderr and exit 2 — ref
   lenses <spec>                                     one valid lens name per line, or refuse
   lens-text <name>                                  the paragraph a reviewer is given for its lens
   key <home> <nn> <branch>                          the ledger key, JSON (same rule as the refutation count)
-  open <home> <nn> <branch> <section-out> <heads-out>
+  open <home> <nn> <branch> <section-out> <heads-out> [<repo-dir> <staging-ref>]
         the "Earlier findings" prompt section (empty when none) and the last review's heads
-        ("<rel>\\t<sha>" per repository); prints "<earlier-count> <last-run-id>"
+        ("<rel>\\t<sha>" per repository); prints "<earlier-count> <last-run-id>". Given the reviewed tree and
+        origin/<staging branch>, a ledger whose last review saw work now on the staging branch restarts first
+        (restart_if_staged)
   hunks <delta-file> <target> <out>
         the part of the change since the last review, as JSON: per target-relative file, its new-side line ranges
         (null: the whole file — a deletion, a binary or a mode change)
@@ -34,7 +36,7 @@ Verbs (all print to stdout; a failure is a sentence on stderr and exit 2 — ref
         the window's open live checks, JSON: [{"id", "file", "line", "what"}] — promote's decision block lists them
   unsettled <home> <nn> <branch>
         the window's findings no review could settle, JSON: [{"id", "file", "line", "what", "why"}] — those marked
-        `unchecked` (recorded with no text)
+        `unchecked` (recorded with no text) and `left open` (still open when the work went to the staging branch)
 
 Reach and new ground (v0.12.4). Each finding names its reach (user, routine or none) and may carry the flags data,
 trust and live-only; refute.sh's verdict_of says what counts, and counted() here is the same rule. A later review of
@@ -48,6 +50,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -65,6 +68,8 @@ LENS_TEXT = {
 }
 TEXT_MAX = 4000     # characters of a finding's body the ledger keeps
 UNCHECKED_WHY = "it was recorded with no text, so no review could check it"
+STAGED_WHY = "it was still open when its work went to the staging branch"
+UNSETTLED_WHY = {"unchecked": UNCHECKED_WHY, "left open": STAGED_WHY}
 NAME = re.compile(r"^[a-z0-9_]{1,24}$")
 
 # A finding heading, as verdict_of in refute.sh reads it: F<n> after #s or in bold, then a separator.
@@ -261,7 +266,39 @@ def cmd_lens_text(name):
     print(LENS_TEXT.get(name, "Focus on %s, as its name says, wherever it touches this change." % name.replace("_", " ")))
 
 
-def cmd_open(home, nn, branch, section_out, heads_out):
+def restart_if_staged(d, repo, ref):
+    """PROP-048 cause 5 (field report, v0.13.1): the ledger, like the refutation count, started again only on a new
+    lease or a promote. With releases staged on a staging branch (promote.commits_must_be_on), a window's branch goes
+    to that branch and the window carries on with the next piece of work, which inherited the last one's open
+    findings and a review narrowed to "new ground" — the first review of a release was told to check findings on work
+    already staged. So when the commit the last recorded review saw (its head for `.`) is an ancestor of `ref` in
+    `repo`, the work it judged is staged: every `open` finding becomes `left open` (kept, never dropped: `unsettled`
+    lists it and promote names it), and `runs` is emptied, so the next review is a first review. A rebase onto the
+    staging branch that did not stage the work leaves that commit off it, and nothing restarts. Returns how many
+    findings it moved (a staged ledger with none open still has its runs emptied); work not staged, or anything git
+    cannot answer, changes nothing and returns 0."""
+    if not repo or not ref or not d["runs"]:
+        return 0
+    sha = (d["runs"][-1].get("heads") or {}).get(".")
+    if not sha:
+        return 0
+    try:
+        rc = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, ref], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    except OSError:
+        return 0
+    if rc != 0:
+        return 0
+    moved = 0
+    for f in d["findings"]:
+        if f.get("status") == "open":
+            f["status"] = "left open"
+            moved += 1
+    d["runs"] = []
+    return moved
+
+
+def cmd_open(home, nn, branch, section_out, heads_out, repo="", ref=""):
     d = load(home, nn, branch)
     # A finding recorded with no description and no text (a v0.13.0 ledger could hold one) gives a reviewer nothing
     # to check and the merge nothing to carry but a placeholder it then refutes on, run after run (PROP-048 B13/B15,
@@ -270,7 +307,10 @@ def cmd_open(home, nn, branch, section_out, heads_out):
     gone = [f for f in d["findings"] if f.get("status") == "open" and not f.get("what") and not f.get("text")]
     for f in gone:
         f["status"] = "unchecked"
-    if gone:
+    # After the unchecked ones are marked, so a finding with no text keeps that reason when its work is staged.
+    had_runs = bool(d["runs"])
+    restarted = restart_if_staged(d, repo, ref) > 0 or (had_runs and not d["runs"])
+    if gone or restarted:
         save(home, nn, d)
     openf = [f for f in d["findings"] if f.get("status") == "open"]
     last = d["runs"][-1] if d["runs"] else None
@@ -609,7 +649,7 @@ def cmd_unsettled(home, nn, branch):
     """The window's findings no review could settle, JSON: [{"id", "file", "line", "what", "why"}]."""
     d = load(home, nn, branch)
     print(json.dumps([{"id": f["id"], "file": f.get("file"), "line": f.get("line") or 0, "what": f.get("what") or "",
-                       "why": UNCHECKED_WHY} for f in d["findings"] if f.get("status") == "unchecked"]))
+                       "why": UNSETTLED_WHY[f["status"]]} for f in d["findings"] if f.get("status") in UNSETTLED_WHY]))
 
 
 def main(argv):
@@ -625,7 +665,7 @@ def main(argv):
             cmd_lens_text(a[0])
         elif verb == "key" and len(a) == 3:
             print(json.dumps(key(*a)))
-        elif verb == "open" and len(a) == 5:
+        elif verb == "open" and len(a) in (5, 7):
             cmd_open(*a)
         elif verb == "hunks" and len(a) == 3:
             cmd_hunks(*a)
