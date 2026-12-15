@@ -2719,3 +2719,196 @@ PY
   [ "$status" -ne 0 ]; case "$output" in *"work changed since the report"*) : ;; *) echo "$output"; return 1 ;; esac
   [ -d "$W" ]
 }
+
+# --- v0.13.3 (PROP-049, 2026-12-15): core/lease.sh clean ------------------------------------------------------------
+# PROP-049 (field report): a session's `rm -r` of its own window's .build folder was refused by auto mode, and `git
+# clean` on it by the guard; the operator deleted it by hand. The cleaner removes what is inside a scratch folder and
+# build-output folders git tracks nothing in, in the caller's own window (or one with no lease), and nothing else.
+# clean_home — 01 held by sA, 02 held by sB, 03 with no lease; each has worktrees/<NN>/scratch/copy (2,000,000 bytes);
+# 01 has thing/.build (1,000,000 bytes) and thing/sub/__pycache__.
+clean_home() {
+  H="$DAEDALUS_HOME"
+  LS create >/dev/null; LS create >/dev/null; LS create >/dev/null
+  CLAUDE_CODE_SESSION_ID=sA LS claim 01 >/dev/null; CLAUDE_CODE_SESSION_ID=sB LS claim 02 >/dev/null
+  rm -f "$H/state/leases/03.json" "$H/state/leases/03.seen" "$H/state/leases/03.changed"
+  for nn in 01 02 03; do
+    mkdir -p "$H/worktrees/$nn/scratch/copy"; head -c 2000000 /dev/zero > "$H/worktrees/$nn/scratch/copy/big"
+  done
+  mkdir -p "$H/worktrees/01/thing/.build/x"; head -c 1000000 /dev/zero > "$H/worktrees/01/thing/.build/x/o"
+  mkdir -p "$H/worktrees/01/thing/sub/__pycache__"; printf 'c\n' > "$H/worktrees/01/thing/sub/__pycache__/m.pyc"
+}
+CA() { CLAUDE_CODE_SESSION_ID=sA bash "$DAEDALUS_HOME/core/lease.sh" clean "$@"; }
+
+@test "PROP-049: lease.sh clean deletes a folder in the window's scratch and a build-output folder git tracks nothing in, and says how much" {
+  clean_home
+  run CA "$H/worktrees/01/scratch/copy" "$H/worktrees/01/thing/.build"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"deleted: $H/worktrees/01/scratch/copy (2.0 MB)"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"deleted: $H/worktrees/01/thing/.build (1.0 MB)"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ ! -e "$H/worktrees/01/scratch/copy" ]; [ ! -e "$H/worktrees/01/thing/.build" ]
+  [ -d "$H/worktrees/01/scratch" ]; [ -f "$H/worktrees/01/thing/a.txt" ]
+  # a relative path is read from where the command runs
+  mkdir -p "$H/worktrees/01/scratch/rel"
+  run bash -c "cd '$H/worktrees/01/scratch' && CLAUDE_CODE_SESSION_ID=sA bash '$H/core/lease.sh' clean rel"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$H/worktrees/01/scratch/rel" ]
+}
+
+@test "PROP-049: clean refuses the scratch folder itself, a path that leaves it with ../, a symlink, a path through a symlink, the vault, the worktree root, a repo folder, and /tmp — each with its reason, nothing deleted" {
+  clean_home
+  mkdir -p "$BATS_TEST_TMPDIR/outside/keep"
+  ln -s "$H/worktrees/01/scratch/copy" "$H/worktrees/01/scratch/lnk"
+  ln -s "$BATS_TEST_TMPDIR/outside" "$H/worktrees/01/scratch/out"
+  set -- "$H/worktrees/01/scratch" "$H/worktrees/01/scratch/copy/../../thing" "$H/worktrees/01/scratch/lnk" \
+         "$H/worktrees/01/scratch/out/keep" "$H/vault" "$H/worktrees" "$H/worktrees/01" "$H/worktrees/01/thing" /tmp \
+         "$H/worktrees/01/thing/a.txt" "$H/worktrees/01/nothing-here"
+  # a dry run first: were any of these judged deletable, the real run below would not be reached
+  run CA --dry-run "$@"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"would delete"*) echo "a dry run would delete: $output"; return 1 ;; *) : ;; esac
+  run CA "$@"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"deleted:"*|*"failed:"*) echo "something was deleted: $output"; return 1 ;; *) : ;; esac
+  for want in \
+    "refused: $H/worktrees/01/scratch: that is the scratch folder itself; name what is inside it. Nothing was deleted for it." \
+    "refused: $H/worktrees/01/scratch/copy/../../thing: it is not inside a window's worktree (worktrees/<NN>/<repo>/...). Nothing was deleted for it." \
+    "refused: $H/worktrees/01/scratch/lnk: it is a symlink; remove links by hand. Nothing was deleted for it." \
+    "refused: $H/worktrees/01/scratch/out/keep: it is outside" \
+    "refused: $H/vault: it is outside" \
+    "refused: $H/worktrees: it is not inside a window's worktree" \
+    "refused: $H/worktrees/01: it is not inside a window's worktree" \
+    "refused: $H/worktrees/01/thing: it is not inside a window's worktree" \
+    "refused: $H/worktrees/01/thing/a.txt: inside a worktree only build output may go: a folder named .build, .pytest_cache, __pycache__. Nothing was deleted for it." \
+    "refused: $H/worktrees/01/nothing-here: it does not exist."; do
+    case "$output" in *"$want"*) : ;; *) echo "missing: $want"; echo "$output"; return 1 ;; esac
+  done
+  # /tmp: a symbolic link on macOS (to /private/tmp), a folder outside the home elsewhere
+  case "$output" in *"refused: /tmp: it is a symlink; remove links by hand. Nothing was deleted for it."*|*"refused: /tmp: it is outside"*) : ;; *) echo "$output"; return 1 ;; esac
+  for p in "$@"; do
+    case "$p" in *nothing-here) continue ;; esac
+    [ -e "$p" ] || { echo "gone: $p"; return 1; }
+  done
+  [ -L "$H/worktrees/01/scratch/lnk" ]; [ -f "$H/worktrees/01/scratch/copy/big" ]; [ -d "$BATS_TEST_TMPDIR/outside/keep" ]
+  [ -f "$H/worktrees/01/thing/a.txt" ]; [ -d "$H/vault/.git" ]
+}
+
+@test "clean refuses a build-output folder with a tracked file in it" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  mkdir -p "$W/__pycache__"; printf 't\n' > "$W/__pycache__/kept.txt"; git -C "$W" add -f __pycache__/kept.txt
+  # a repository inside a build-output folder holds work git above it cannot see
+  git init -q "$W/.pytest_cache/repo"; printf 'w\n' > "$W/.pytest_cache/repo/w.txt"
+  run CA "$W/__pycache__" "$W/.pytest_cache"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $W/__pycache__: git tracks files in it; that is work, not build output. Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"refused: $W/.pytest_cache: a git repository is inside it (repo/.git); that is work, not build output. Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$W/__pycache__/kept.txt" ]; [ -f "$W/.pytest_cache/repo/w.txt" ]
+}
+
+@test "clean refuses another held window's scratch, and allows a window with no lease" {
+  clean_home
+  run CA "$H/worktrees/02/scratch/copy" "$H/worktrees/03/scratch/copy"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $H/worktrees/02/scratch/copy: window 02 holds that; only it may clean it. Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"deleted: $H/worktrees/03/scratch/copy (2.0 MB)"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$H/worktrees/02/scratch/copy/big" ]; [ ! -e "$H/worktrees/03/scratch/copy" ]
+  # window 02 cleans its own
+  run env CLAUDE_CODE_SESSION_ID=sB bash "$H/core/lease.sh" clean "$H/worktrees/02/scratch/copy"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$H/worktrees/02/scratch/copy" ]
+  # a window whose lease file cannot be read counts as held
+  mkdir -p "$H/worktrees/04/scratch/x"; printf '{"lease":' > "$H/state/leases/04.json"
+  run CA "$H/worktrees/04/scratch/x"
+  [ "$status" -eq 1 ]; case "$output" in *"window 04 holds that; only it may clean it"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$H/worktrees/04/scratch/x" ]
+  rm "$H/state/leases/04.json"
+  # the older shared .claude/scratch/ may be cleaned by anyone, an operator shell included; never the folder itself
+  mkdir -p "$H/.claude/scratch/old"; printf 'o\n' > "$H/.claude/scratch/old/f"
+  run bash "$H/core/lease.sh" clean "$H/.claude/scratch/old" "$H/.claude/scratch"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"deleted: $H/.claude/scratch/old (under 0.1 MB)"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"refused: $H/.claude/scratch: that is the scratch folder itself; name what is inside it."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ ! -e "$H/.claude/scratch/old" ]; [ -d "$H/.claude/scratch" ]
+}
+
+@test "clean with no path cleans this session's window: its scratch is emptied, its build output is gone, the scratch folder itself stays" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  mkdir -p "$W/__pycache__"; printf 't\n' > "$W/__pycache__/kept.txt"; git -C "$W" add -f __pycache__/kept.txt
+  run CA
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }       # the tracked __pycache__ is refused, and named
+  case "$output" in *"deleted: $H/worktrees/01/scratch/copy (2.0 MB)"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"deleted: $W/.build (1.0 MB)"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"deleted: $W/sub/__pycache__ ("*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"refused: $W/__pycache__: git tracks files in it"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$H/worktrees/01/scratch" ]; [ -z "$(ls -A "$H/worktrees/01/scratch")" ]
+  [ ! -e "$W/.build" ]; [ ! -e "$W/sub/__pycache__" ]; [ -f "$W/__pycache__/kept.txt" ]; [ -f "$W/a.txt" ]; [ -f "$W/sub/n.txt" ]
+  [ -f "$H/worktrees/02/scratch/copy/big" ]; [ -f "$H/worktrees/03/scratch/copy/big" ]
+  # nothing left: said so, exit 0
+  git -C "$W" rm -q --cached __pycache__/kept.txt; rm -r "$W/__pycache__"
+  run CA
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = "Window 01 has no scratch or build output to remove." ] || { echo "$output"; return 1; }
+  # a session holding no window has nothing of its own to clean
+  run bash "$H/core/lease.sh" clean
+  [ "$status" -eq 1 ]; case "$output" in *"holds no window"*"name the paths"*) : ;; *) echo "$output"; return 1 ;; esac
+  # clean_window runs under the lease lock the sweep already holds: it never takes the lock again (would hang)
+  mkdir -p "$H/worktrees/03/thing/.build"; printf 'b\n' > "$H/worktrees/03/thing/.build/o"
+  run python3 - "$H" <<'PY'
+import signal, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+signal.alarm(20)
+root = Path(sys.argv[1])
+with L.lock(root):
+    print(L.clean_window(root, "03"))
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in "("[1-9]*", "[1-9]*")") : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$H/worktrees/03/scratch" ]; [ -z "$(ls -A "$H/worktrees/03/scratch")" ]; [ ! -e "$H/worktrees/03/thing/.build" ]
+}
+
+@test "--dry-run deletes nothing and says what would go" {
+  clean_home
+  run CA --dry-run "$H/worktrees/01/scratch/copy"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = "would delete: $H/worktrees/01/scratch/copy (2.0 MB)" ] || { echo "$output"; return 1; }
+  run CA --dry-run
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"would delete: $H/worktrees/01/scratch/copy (2.0 MB)"*"would delete: $H/worktrees/01/thing/.build (1.0 MB)"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"deleted:"*) echo "$output"; return 1 ;; *) : ;; esac
+  [ -f "$H/worktrees/01/scratch/copy/big" ]; [ -f "$H/worktrees/01/thing/.build/x/o" ]; [ -f "$H/worktrees/01/thing/sub/__pycache__/m.pyc" ]
+  run CA --bogus; [ "$status" -eq 2 ] || { echo "$status $output"; return 1; }
+  case "$output" in *"usage: core/lease.sh clean [--dry-run] [PATH ...]"*) : ;; *) echo "$output"; return 1 ;; esac
+}
+
+@test "leases.build_output names the folders; a name with a slash is refused naming the key" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  printf 'leases:\n  build_output: out, .build\n' >> "$H/config.yaml"
+  mkdir -p "$W/out" "$W/__pycache__"; printf 'o\n' > "$W/out/o"
+  run CA "$W/out" "$W/__pycache__"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"deleted: $W/out ("*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"refused: $W/__pycache__: inside a worktree only build output may go: a folder named .build, out."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ ! -e "$W/out" ]; [ -d "$W/__pycache__" ]
+  for bad in a/b .git scratch; do
+    sed -i '' "s|^  build_output: .*|  build_output: .build, $bad|" "$H/config.yaml"
+    run CA "$W/.build"
+    [ "$status" -eq 1 ] || { echo "$bad: $output"; return 1; }
+    case "$output" in *"leases.build_output"*"$bad"*) : ;; *) echo "$bad: $output"; return 1 ;; esac
+    [ -d "$W/.build" ] || { echo "$bad: .build went"; return 1; }
+  done
+}
+
+@test "the shipped settings allow core/lease.sh clean and nothing wider" {
+  run python3 - "$SRC/../.claude/settings.json" <<'PY'
+import json, sys
+allow = json.load(open(sys.argv[1]))["permissions"]["allow"]
+assert "Bash(core/lease.sh clean:*)" in allow, allow
+assert [r for r in allow if "clean" in r] == ["Bash(core/lease.sh clean:*)"], allow
+assert sorted(allow) == sorted(["Bash(core/lease.sh release:*)", "Bash(core/lease.sh clean:*)"]), allow
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}

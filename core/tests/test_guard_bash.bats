@@ -79,6 +79,21 @@ allowed() { [ -z "$output" ]; }
   run guard 'git reset --keep HEAD~1' "$T"; allowed
 }
 
+@test "PROP-049: the refusal of git clean -f names core/lease.sh clean" {
+  # PROP-049 (field report, 2026-12-15): a session refused on `git clean` for its own .build folder had no way to
+  # learn that a cleaner exists; the operator deleted the folder by hand. The refusal names it; no rule changed.
+  run guard 'git clean -fdx' "$T"; denied
+  case "$output" in *'`git clean -f` destroys work; ask the operator. To remove this window'"'"'s scratch and build output, `core/lease.sh clean` is allowed.'*) : ;; *) echo "refusal does not name core/lease.sh clean: $output"; return 1 ;; esac
+  run guard 'git clean -f' "$T"; denied
+  case "$output" in *'core/lease.sh clean'*) : ;; *) echo "$output"; return 1 ;; esac
+  # the other destructive forms keep their own words
+  run guard 'git stash drop' "$T"; denied
+  case "$output" in *'lease.sh clean'*) echo "stash drop names the cleaner: $output"; return 1 ;; *) : ;; esac
+  run guard 'core/lease.sh clean'; allowed
+  run guard 'core/lease.sh clean --dry-run worktrees/01/scratch/x'; allowed
+  run guard 'bash core/lease.sh clean worktrees/01/thing/.build'; allowed
+}
+
 @test "writes to protected paths denied, including bash -c; target's same-named file allowed; reads allowed" {
   run guard 'sed -i "" s/a/b/ core/lib.sh'; denied
   run guard 'echo x > CLAUDE.md'; denied

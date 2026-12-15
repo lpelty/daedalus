@@ -1,6 +1,6 @@
 {
   "permissions": {
-    "allow": ["Bash(core/lease.sh release:*)"],
+    "allow": ["Bash(core/lease.sh release:*)", "Bash(core/lease.sh clean:*)"],
     "deny": [
       "Edit(/core/**)",
       "Edit(/mods/**)",

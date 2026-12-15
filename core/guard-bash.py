@@ -1198,6 +1198,12 @@ def check_git(seg: List[str], cwd: Path, target: Optional[Path], branch_created:
                 if (a, b) == ("reset", "--hard"):
                     return ("`git reset --hard` destroys work; ask the operator. To move a branch and keep "
                             "uncommitted work, `git reset --keep <commit>` is allowed."), None
+                # PROP-049 (field report, v0.13.3): a session refused on `git clean` for its own window's .build
+                # folder had no way to learn of a cleaner, and the operator deleted it by hand. The refusal for
+                # clean -f names core/lease.sh clean. No rule changed.
+                if (a, b) == ("clean", "-f"):
+                    return ("`git clean -f` destroys work; ask the operator. To remove this window's scratch and "
+                            "build output, `core/lease.sh clean` is allowed."), None
                 return "`git %s %s` destroys work; ask the operator." % (a, b), None
     # a work tree named without a git directory: git still finds the repository from where it runs, so
     # `git -C <home> --work-tree=<elsewhere> pull` moves the home's HEAD (Task 9 review, finding 2)

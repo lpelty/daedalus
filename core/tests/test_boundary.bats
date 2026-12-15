@@ -154,12 +154,13 @@ EOF
   [ -z "$uncovered" ] || { echo "no Edit deny rule covers:$uncovered"; return 1; }
 }
 
-@test "the tracked settings (2026-10-15): allow is exactly Bash(core/lease.sh release:*) — resolved before auto mode's classifier, the safety in guard-bash and leaselib; deny still names core/**, CLAUDE.md and both settings files and never SOUL.md; verifylib.is_protected agrees" {
+@test "the tracked settings (2026-10-15, v0.13.3): allow is exactly Bash(core/lease.sh release:*) and Bash(core/lease.sh clean:*) — resolved before auto mode's classifier, the safety in guard-bash and leaselib; deny still names core/**, CLAUDE.md and both settings files and never SOUL.md; verifylib.is_protected agrees" {
   cd "$DAEDALUS_HOME"
   run python3 - .claude/settings.json <<'PY'
 import json, sys
 p = json.load(open(sys.argv[1]))["permissions"]
-assert p.get("allow") == ["Bash(core/lease.sh release:*)"], "allow is %r" % (p.get("allow"),)
+# v0.13.3 (PROP-049): the cleaner's rule beside the delete's, and nothing wider
+assert p.get("allow") == ["Bash(core/lease.sh release:*)", "Bash(core/lease.sh clean:*)"], "allow is %r" % (p.get("allow"),)
 deny = p["deny"]
 for r in ("Edit(/core/**)", "Edit(/CLAUDE.md)", "Edit(/.claude/settings.json)", "Edit(/.claude/settings.local.json)"):
     assert r in deny, "deny lacks %s: %r" % (r, deny)
