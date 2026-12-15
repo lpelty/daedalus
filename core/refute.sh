@@ -489,6 +489,12 @@ else
   else   # a sibling's trunk is its origin/HEAD, as a nested repo's is
     outer_base="$(base_ref "$target" ${stage:+"origin/$stage"} "$(nested_head "$target" || true)" "@{u}" "origin/$base" "$base" || true)"
   fi
+  # PROP-048 C1 (final review of v0.13.2): what this review was measured against goes into its record (below), since
+  # with a staging branch "the same tree" no longer means "the same diff": promote reused a window's review of
+  # origin/<staging branch>...HEAD as its review of trunk, and a release staged with no review of its own reached trunk
+  # unseen. The ref, and the commit the three-dot diff starts from (the merge base, in the tree reviewed).
+  rec_base_sha=""
+  [ -z "$outer_base" ] || rec_base_sha="$(git -C "$target" merge-base "$outer_base" HEAD 2>/dev/null || true)"
   printf '### . (against %s)\n' "${outer_base:-HEAD only — no base ref resolves}" >> "$diff_file"
   repo_diff "$target" "" "$names_raw" "$diff_file" "$outer_base" ${outer_excl[@]+"${outer_excl[@]}"}
   for rel in ${nested_rel[@]+"${nested_rel[@]}"}; do
@@ -1007,10 +1013,12 @@ verdict_given=1
 # line, which gates.sh writes into the run's state-side run.json. Promote reuses a window's review only when that
 # record is there and agrees with the files: a review some other path called and manifested has no such record,
 # whatever its receipt says. The review file's sha256 goes with it, since a merged review (lenses, or earlier findings)
-# is refute.sh's own writing and no launcher receipt covers its body.
-python3 - "$verdict_file" "$word" <<'PY' >&2 2>/dev/null || true
+# is refute.sh's own writing and no launcher receipt covers its body. A branch review's record also names the ref its
+# diff was taken against and the commit that diff starts from (base_ref, base_sha; PROP-048 C1, above): promote reuses
+# it only when that diff is the one it would push.
+python3 - "$verdict_file" "$word" "$mode" "${outer_base:-}" "${rec_base_sha:-}" <<'PY' >&2 2>/dev/null || true
 import hashlib, json, os, re, sys
-vf, word = sys.argv[1], sys.argv[2]
+vf, word, mode, base_ref, base_sha = sys.argv[1:6]
 def fm(path):
     m = re.match(r"^---\n(.*?)\n---\n", open(path, encoding="utf-8", errors="replace").read(), re.S)
     return dict(l.split(": ", 1) for l in (m.group(1).splitlines() if m else []) if ": " in l)
@@ -1018,7 +1026,10 @@ top = fm(vf)
 names = [n.strip() for n in (top.get("sources") or "").split(",") if n.strip()]
 ids = [fm(os.path.join(os.path.dirname(vf), n)).get("call-id") for n in names] if names else [top.get("call-id")]
 sha = hashlib.sha256(open(vf, "rb").read()).hexdigest()     # a merged review has no receipt of its own: this is it
-print("review-record: " + json.dumps({"verdict": word, "call_ids": ids, "file": os.path.basename(vf), "sha256": sha}))
+rec = {"verdict": word, "call_ids": ids, "file": os.path.basename(vf), "sha256": sha}
+if mode == "branch":     # PROP-048 C1: what the diff was taken against (null: no base resolved) — promote reads both
+    rec.update(base_ref=base_ref or None, base_sha=base_sha or None)
+print("review-record: " + json.dumps(rec))
 PY
 printf '%s\n' "$word"
 exit "$rc"
