@@ -1598,7 +1598,8 @@ print(d)' "$DAEDALUS_HOME/state/evidence/$1/run.json" "$2"; }
   bash "$DAEDALUS_HOME/core/gates.sh" >/dev/null 2>&1; [ "$(ran)" = 1 ]
   printf 'one more line\n' >> "$DAEDALUS_HOME/target/thing/marker.txt"
   bash "$DAEDALUS_HOME/core/gates.sh" >/dev/null 2>&1; [ "$(ran)" = 2 ] || { echo "a changed file reused"; return 1; }
-  printf '# a comment\n' >> "$DAEDALUS_HOME/config.yaml"
+  # A change the gates or the review read (since PROP-048 cause 8 a comment no longer counts: see the cause 8 tests)
+  printf '  refute_timeout: 900\n' >> "$DAEDALUS_HOME/config.yaml"
   bash "$DAEDALUS_HOME/core/gates.sh" >/dev/null 2>&1; [ "$(ran)" = 3 ] || { echo "a changed config reused"; return 1; }
   printf 'x\n' > "$DAEDALUS_HOME/core/extra.txt"; commit_core
   bash "$DAEDALUS_HOME/core/gates.sh" >/dev/null 2>&1; [ "$(ran)" = 4 ] || { echo "a changed core/ tree reused"; return 1; }
@@ -1730,6 +1731,118 @@ UNREVIEWED_TAIL='Run the gates again: on the same tree the passing gates are reu
   printf '%s\n' "$output" | grep -q 'one or more gates failed' || { echo "$output"; return 1; }
   if printf '%s\n' "$output" | grep -qF "$UNREVIEWED_TAIL"; then echo "a refuted run was called unreviewed: $output"; return 1; fi
   [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["count"])' "$DAEDALUS_HOME/state/refutations/unleased.json")" = 1 ]
+}
+
+# --- PROP-048 cause 8, PROP-047: reuse depends on the config the gates and the review read -----------------------
+
+# set_confirm <mode> — config.yaml's promote.confirm, which neither the gates nor the review read.
+set_confirm() {
+  python3 - "$DAEDALUS_HOME/config.yaml" "$1" <<'PY'
+import re, sys
+p, mode = sys.argv[1:3]; s = open(p).read()
+if re.search(r"^promote:\n", s, re.M):
+    s = re.sub(r"^(promote:\n)(  confirm: .*\n)?", lambda m: m.group(1) + "  confirm: %s\n" % mode, s, count=1, flags=re.M)
+else:
+    s += "promote:\n  confirm: %s\n" % mode
+open(p, "w").write(s)
+PY
+}
+# as_v0130 <run-id> — make a run look recorded by v0.13.0: no gates_config_sha in run.json, no gates-config-sha in its summary.
+as_v0130() {
+  python3 - "$DAEDALUS_HOME/state/evidence/$1/run.json" "$DAEDALUS_HOME/vault/evidence/$1.md" <<'PY'
+import json, sys
+rj, md = sys.argv[1:3]
+d = json.load(open(rj)); d.pop("gates_config_sha", None); json.dump(d, open(rj, "w"), indent=2)
+s = open(md).read(); open(md, "w").write("".join(l for l in s.splitlines(True) if not l.startswith("gates-config-sha:")))
+PY
+  if grep -q '^gates-config-sha:' "$DAEDALUS_HOME/vault/evidence/$1.md"; then echo "as_v0130 left gates-config-sha"; return 1; fi
+}
+
+@test "PROP-048 cause 8: changing promote.confirm between two runs of one tree still reuses the pass" {
+  reuse_fixture
+  write_config "  - echo ran >> $RAN"
+  run bash "$DAEDALUS_HOME/core/gates.sh"; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  first="$(last_id)"; [ "$(ran)" = 1 ]
+  [ -n "$(rj "$first" gates_config_sha)" ] && [ "$(rj "$first" gates_config_sha)" != None ] || { echo "no gates_config_sha recorded"; return 1; }
+  grep -q "^gates-config-sha: $(rj "$first" gates_config_sha)\$" "$DAEDALUS_HOME/vault/evidence/$first.md" || { cat "$DAEDALUS_HOME/vault/evidence/$first.md"; return 1; }
+  set_confirm tty
+  run bash "$DAEDALUS_HOME/core/gates.sh"; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  second="$(last_id)"
+  [ "$(ran)" = 1 ] || { echo "a promote.confirm change re-ran the gates"; return 1; }
+  [ "$(rj "$second" reused_from)" = "$first" ]
+  # config_sha keeps its meaning, the whole file: it moved; the gate-relevant hash did not.
+  [ "$(rj "$second" config_sha)" != "$(rj "$first" config_sha)" ]
+  [ "$(rj "$second" gates_config_sha)" = "$(rj "$first" gates_config_sha)" ]
+}
+
+@test "changing a gate command, a setup step, target.fingerprint_exclude or a verify key does not reuse" {
+  reuse_fixture
+  write_config_setup "  - true" "  - echo ran >> $RAN"
+  bash "$DAEDALUS_HOME/core/gates.sh" >/dev/null 2>&1; [ "$(ran)" = 1 ]
+  bash "$DAEDALUS_HOME/core/gates.sh" >/dev/null 2>&1; [ "$(ran)" = 1 ] || { echo "control: the same config did not reuse"; return 1; }
+  # a gate command
+  write_config_setup "  - true" "  - echo ran >> $RAN; true"
+  bash "$DAEDALUS_HOME/core/gates.sh" >/dev/null 2>&1; [ "$(ran)" = 2 ] || { echo "a changed gate command reused"; return 1; }
+  # a setup step
+  write_config_setup "  - true; true" "  - echo ran >> $RAN; true"
+  bash "$DAEDALUS_HOME/core/gates.sh" >/dev/null 2>&1; [ "$(ran)" = 3 ] || { echo "a changed setup step reused"; return 1; }
+  # target.fingerprint_exclude, naming nothing in the tree: the fingerprint is the same, the config is not
+  python3 - "$DAEDALUS_HOME/config.yaml" <<'PY'
+import sys; p = sys.argv[1]; s = open(p).read()
+open(p, "w").write(s.replace("  branch: main\n", "  branch: main\n  fingerprint_exclude: nothing-here\n", 1))
+PY
+  bash "$DAEDALUS_HOME/core/gates.sh" >/dev/null 2>&1; [ "$(ran)" = 4 ] || { echo "a changed fingerprint_exclude reused: $(ran)"; return 1; }
+  # a verify key
+  printf '  refute_retry_wait: 0\n' >> "$DAEDALUS_HOME/config.yaml"
+  bash "$DAEDALUS_HOME/core/gates.sh" >/dev/null 2>&1; [ "$(ran)" = 5 ] || { echo "a changed verify key reused"; return 1; }
+}
+
+@test "a comment or blank line added to config.yaml still reuses" {
+  reuse_fixture
+  write_config "  - echo ran >> $RAN"
+  run bash "$DAEDALUS_HOME/core/gates.sh"; [ "$status" -eq 0 ]; first="$(last_id)"; [ "$(ran)" = 1 ]
+  printf '\n# a note for the operator\n\n' >> "$DAEDALUS_HOME/config.yaml"
+  python3 - "$DAEDALUS_HOME/config.yaml" <<'PY'
+import sys; p = sys.argv[1]; s = open(p).read()
+open(p, "w").write(s.replace("gates:\n", "  # the target's own remote\n\ngates:\n", 1))
+PY
+  run bash "$DAEDALUS_HOME/core/gates.sh"; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(ran)" = 1 ] || { echo "a comment re-ran the gates"; return 1; }
+  [ "$(rj "$(last_id)" reused_from)" = "$first" ]
+}
+
+@test "a run recorded by v0.13.0 (no gates_config_sha) is reused when config.yaml is byte-identical, and not after promote.confirm changes" {
+  reuse_fixture
+  write_config "  - echo ran >> $RAN"
+  run bash "$DAEDALUS_HOME/core/gates.sh"; [ "$status" -eq 0 ]; first="$(last_id)"; [ "$(ran)" = 1 ]
+  as_v0130 "$first"
+  run bash "$DAEDALUS_HOME/core/gates.sh"; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  second="$(last_id)"
+  [ "$(ran)" = 1 ] || { echo "a v0.13.0 record under a byte-identical config was not reused"; return 1; }
+  [ "$(rj "$second" reused_from)" = "$first" ]
+  as_v0130 "$second"            # both candidates are now v0.13.0 records: only the whole-file hash can match them
+  set_confirm tty
+  run bash "$DAEDALUS_HOME/core/gates.sh"; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(ran)" = 2 ] || { echo "a v0.13.0 record was reused under a different config.yaml"; return 1; }
+  [ "$(rj "$(last_id)" reused_from)" = None ]
+}
+
+@test "gates_config_sha: an unknown top-level block is part of the hash" {
+  h() { printf '%b' "$1" > "$BATS_TEST_TMPDIR/c.yaml"
+        python3 -c 'import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[1]); import verifylib as v; from pathlib import Path; print(v.gates_config_sha(Path(sys.argv[2])))' "$SRC" "$BATS_TEST_TMPDIR/c.yaml"; }
+  base='target:\n  branch: main\ngates:\n  - true\npromote:\n  commits_must_be_on: main\n'
+  b="$(h "$base")"; [ -n "$b" ] && [ "${#b}" -eq 64 ] || { echo "no hash: $b"; return 1; }
+  [ "$(h "${base}someday:\n  x: 1\n")" != "$b" ] || { echo "an unknown block was dropped"; return 1; }
+  [ "$(h "${base}someday: 1\n")" != "$b" ] || { echo "an unknown one-line key was dropped"; return 1; }
+  # control: the known-irrelevant blocks and promote.confirm are dropped, comments and blank lines too
+  [ "$(h "${base}recall:\n  x: 1\nmemory:\n  y: 2\nleases:\n  z: 3\nproposals:\n  budget: 5\n")" = "$b" ] || { echo "a known-irrelevant block counted"; return 1; }
+  [ "$(h 'target:\n  branch: main\ngates:\n  - true\npromote:\n  confirm: tty\n  commits_must_be_on: main\n')" = "$b" ] || { echo "promote.confirm counted"; return 1; }
+  [ "$(h "# head\n\n${base}  # tail\n\n")" = "$b" ] || { echo "a comment counted"; return 1; }
+  # a promote block that holds only confirm, added to a config with none (the field case), is no block at all
+  nb='target:\n  branch: main\ngates:\n  - true\n'
+  [ "$(h "${nb}promote:\n  confirm: tty\n")" = "$(h "$nb")" ] || { echo "a confirm-only promote block counted"; return 1; }
+  # promote's other keys still count
+  [ "$(h 'target:\n  branch: main\ngates:\n  - true\npromote:\n  commits_must_be_on: release\n')" != "$b" ] || { echo "promote.commits_must_be_on was dropped"; return 1; }
 }
 
 # write_config_rerun <gate-lines> <rerun-lines> — gates and their gates_rerun_failed commands; the reviewer off.

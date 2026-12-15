@@ -1391,6 +1391,22 @@ PY
   grep -qF "STANDS (review $wcall)" "$DAEDALUS_HOME/vault/evidence/promotions.log"
 }
 
+@test "promote reuses a window's standing review after promote.confirm changes" {
+  counting_gates refute; work_on_02
+  window_gates; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  wrid="$(printf '%s\n' "$output" | tail -1)"; n0="$(calls)"
+  # PROP-048 cause 8: the operator sets promote.confirm (here to its default, so the prepare reads the same) after the
+  # window's run; neither the gates nor the review read it.
+  if grep -q '^promote:' "$DAEDALUS_HOME/config.yaml"; then echo "fixture already has a promote: block"; return 1; fi
+  printf 'promote:\n  confirm: transcribed\n' >> "$DAEDALUS_HOME/config.yaml"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$(ran)" = 1 ] || { echo "promote re-ran the gates after a promote.confirm change"; return 1; }
+  [ "$(calls)" = "$n0" ] || { echo "promote launched a reviewer after a promote.confirm change"; return 1; }
+  [ "${lines[3]}" = "Review STANDS — window 02's review of this exact tree, not repeated; no high findings." ] || { echo "$output"; return 1; }
+  [ "$(pj review.reused.run_id)" = "$wrid" ]
+}
+
 @test "2026-10-21: a reused review is checked at the confirm as a fresh one is — a review whose fingerprint, call id or receipt no longer agrees refuses the push" {
   counting_gates refute; work_on_02
   window_gates; [ "$status" -eq 0 ] || { echo "$output"; return 1; }

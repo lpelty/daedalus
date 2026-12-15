@@ -166,7 +166,69 @@ def sha256_file(p: Path) -> str:
         return ""
 
 
-CONFIG_CHANGES = Path("state") / "config-changes.json"
+# PROP-048 cause 8, PROP-047 (field report, 2026-12): reuse of a passing run, promote's reuse of a window's review and
+# a claim's citation all compared a hash of the whole config.yaml, so setting promote.confirm: tty — read by nothing
+# the gates or the review do — threw a reusable pass away twice in one deployment, a full suite each time. What they
+# compare now is the config with the keys known to be irrelevant left out. The list is short on purpose: a key not on
+# it counts, unknown blocks included, so any doubt falls toward running the suite. promote.commits_must_be_on stays:
+# the review reads it.
+GATES_IRRELEVANT_BLOCKS = ("recall", "memory", "leases", "proposals")
+GATES_IRRELEVANT_PROMOTE_KEYS = ("confirm",)
+_TOP_LEVEL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*:")
+
+
+def gates_config_sha(path: Path) -> str:
+    """sha256 of config.yaml as the gates, the fingerprint and the review read it: blank and comment-only lines
+    dropped, every line of the top-level blocks in GATES_IRRELEVANT_BLOCKS dropped, and inside the top-level block
+    promote, the line whose key is confirm (at the block's own indent) — and the bare "promote:" line itself when
+    nothing else in that block is kept. A top-level block starts at a line matching ^[A-Za-z_][A-Za-z0-9_]*: and runs
+    to the next such line. Everything else is kept. "" when the file cannot be read."""
+    try:
+        text = path.read_bytes().decode("utf-8", errors="surrogateescape")
+    except OSError:
+        return ""
+    kept: List[str] = []
+    block = None
+    child_indent: Optional[int] = None
+    promote_header: Optional[str] = None     # a bare "promote:" waits until the block keeps a line of its own
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if _TOP_LEVEL.match(line):
+            block = line.split(":", 1)[0]
+            child_indent = None
+            promote_header = None
+            if block == "promote" and not line.split(":", 1)[1].split("#", 1)[0].strip():
+                # A promote block that holds only confirm is no block at all to the gates: adding
+                # "promote:\n  confirm: tty" to a config without one (the field case) must not move the hash.
+                promote_header = line
+                continue
+        if block in GATES_IRRELEVANT_BLOCKS:
+            continue
+        if block == "promote" and not _TOP_LEVEL.match(line):
+            indent = len(line) - len(line.lstrip())
+            if child_indent is None:
+                child_indent = indent
+            if indent == child_indent and line.strip().split(":", 1)[0].strip() in GATES_IRRELEVANT_PROMOTE_KEYS:
+                continue
+            if promote_header is not None:
+                kept.append(promote_header)
+                promote_header = None
+        kept.append(line)
+    return hashlib.sha256("\n".join(kept).encode("utf-8", errors="surrogateescape")).hexdigest()
+
+
+def same_gates_config(rec: dict, config: Path) -> bool:
+    """Whether a run record was made under the config that `config` holds now, as far as the gates and the review
+    can tell. A record with gates_config_sha is compared on it; one without (written by v0.13.0 or earlier, or by a
+    home that could not compute it) on the whole file, exactly as v0.13.0 compared it."""
+    recorded = rec.get("gates_config_sha")
+    if recorded:
+        return recorded == gates_config_sha(config)
+    return bool(rec.get("config_sha")) and rec.get("config_sha") == sha256_file(config)
+
+
+CONFIG_CHANGES =Path("state") / "config-changes.json"
 
 
 def home_version(root: Path) -> Optional[str]:
@@ -573,8 +635,11 @@ def run_record(root: Path, run_id: str) -> Optional[dict]:
         return None
     if not fm:
         return None
-    return {"result": fm.get("result", ""), "fingerprint": fm.get("fingerprint", ""),
-            "config_sha": fm.get("config-sha", ""), "gates": [], "source": "vault"}
+    rec = {"result": fm.get("result", ""), "fingerprint": fm.get("fingerprint", ""),
+           "config_sha": fm.get("config-sha", ""), "gates": [], "source": "vault"}
+    if fm.get("gates-config-sha"):
+        rec["gates_config_sha"] = fm["gates-config-sha"]     # PROP-048 cause 8
+    return rec
 
 
 PROMO_REFUSED = "%s cites a promotion's gate run (%s); a window's claim needs its own core/gates.sh run"

@@ -268,6 +268,19 @@ fingerprint() {
 }
 
 config_sha="$(shasum -a 256 "$DAEDALUS_CONFIG" | awk '{print $1}')"
+# PROP-048 cause 8, PROP-047 (field report, 2026-12): config_sha hashes the whole file, so setting promote.confirm — a
+# key neither the gates nor the review read — made the next run of an unchanged tree run the full suite again, twice in
+# one deployment. gates_config_sha hashes only what they can read (verifylib.gates_config_sha: comments, blank lines,
+# the recall, memory, leases and proposals blocks and promote.confirm left out); reuse compares it. config_sha keeps its
+# meaning. Empty when it cannot be computed (no verifylib.py beside this script): the run then records none, and a
+# later run can only be reused by a record's whole-file hash, as before this release.
+gates_config_sha="$(python3 -c 'import sys
+sys.dont_write_bytecode = True          # a new core/__pycache__ would itself be a modified core/
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+import verifylib
+print(verifylib.gates_config_sha(Path(sys.argv[2])))' "$DAEDALUS_HOME/core" "$DAEDALUS_CONFIG" 2>/dev/null)" || gates_config_sha=""
+printf '%s\n' "$gates_config_sha" | grep -qxE '[0-9a-f]{64}' || gates_config_sha=""
 fp_before="$(fingerprint)"
 fp_secs="$(sed -n 's/^fingerprint_secs=//p' "$ev_state/fingerprint.err" 2>/dev/null | tail -1)"
 [ -n "$fp_secs" ] || fp_secs=0
@@ -278,7 +291,8 @@ fp_secs="$(sed -n 's/^fingerprint_secs=//p' "$ev_state/fingerprint.err" 2>/dev/n
 # --skip-review away. Nothing asked "has this exact tree already passed?" although every run.json records what it
 # takes to answer: the tree's content fingerprint (fingerprint.sh — independent of HEAD and the index, untracked
 # content included), the config_sha of the gate definition and the outcome. So, before any setup step or gate: an
-# earlier run with the same fingerprint, the same config_sha and the same distribution core/ tree, whose gates all
+# earlier run with the same fingerprint, the same gate-relevant config (gates_config_sha since PROP-048 cause 8; the
+# whole-file config_sha for a record without it) and the same distribution core/ tree, whose gates all
 # passed, makes this run PASS by reuse — a normal record and summary, manifested the same way, carrying reused_from
 # and the earlier run's gate rows, and no setup or gate command executed. Here, so every caller gets it unchanged:
 # promote's prepare, --skip-review's prepare, a window re-running gates on a tree it has not changed.
@@ -291,7 +305,8 @@ fp_secs="$(sed -n 's/^fingerprint_secs=//p' "$ev_state/fingerprint.err" 2>/dev/n
 # gates FAIL, an INVALID or RUNNING run, a run from before this release (it records no core_tree), and a run.json the
 # manifest does not list: the boundary hook sanctions evidence only when it is manifested and has its state-side
 # record, and a hand-written run.json at a path gates.sh never manifested is not evidence gates.sh wrote. The vault
-# summary must be manifested too and name the same fingerprint and config-sha.
+# summary must be manifested too and name the same fingerprint and the same config hash (gates-config-sha, or
+# config-sha for a record without it).
 #
 # The distribution core/ tree is HEAD:core of this home (distcheck.committed_dist), recorded only while core/ on
 # disk is exactly HEAD's (distcheck.distribution_state): a modified core/ records null and matches nothing, since
@@ -321,7 +336,7 @@ home_config_sha="$(shasum -a 256 "$DAEDALUS_HOME/config.yaml" 2>/dev/null | awk 
 core_tree="null"; reused_from=""; reused_gates="$(mktemp)" || die "cannot create a temp file for the reuse lookup"
 IFS= read -r -d '' reuse_script <<'PY'
 import json, os, re, sys
-home, fp, config_sha, own, out, mode, lease, home_config_sha, tree_repo, primary = sys.argv[1:11]
+home, fp, config_sha, own, out, mode, lease, home_config_sha, tree_repo, primary, gates_config_sha = sys.argv[1:12]
 core_tree = None
 try:
     sys.dont_write_bytecode = True          # a new core/__pycache__ would itself be a modified core/
@@ -368,7 +383,11 @@ for name in names:
     # v0.13.0: a run stands only for the tree it tested; a record from before v0.13.0 has no tree_repo and is the primary's
     if (rec.get("tree_repo") or primary) != tree_repo:
         continue
-    if (rec.get("run_id") != name or rec.get("fingerprint") != fp or rec.get("config_sha") != config_sha
+    # PROP-048 cause 8: the gate-relevant hash when the record has one (verifylib.same_gates_config, with this run's
+    # hash passed in); a record without it (v0.13.0 or earlier) on the whole file, exactly as v0.13.0 reused it.
+    recorded = rec.get("gates_config_sha")
+    same_config = (bool(gates_config_sha) and recorded == gates_config_sha) if recorded else rec.get("config_sha") == config_sha
+    if (rec.get("run_id") != name or rec.get("fingerprint") != fp or not same_config
             or rec.get("core_tree") != core_tree or rec.get("gates_result") != "PASS"
             or rec.get("result") not in ("PASS", "FAIL", "UNREVIEWED")    # PROP-048 cause 7: no verdict, gates passed
             or rec.get("invalid_reason") or rec.get("setup_failed")
@@ -386,7 +405,7 @@ for name in names:
     summary = os.path.join(ev_vault, name + ".md")
     fm = frontmatter(summary)
     if (os.path.realpath(summary) not in manifest or fm.get("fingerprint") != fp
-            or fm.get("config-sha") != config_sha):
+            or (fm.get("gates-config-sha") != gates_config_sha if recorded else fm.get("config-sha") != config_sha)):
         continue
     with open(out, "w") as fh:
         json.dump({"gates": gates, "tree": rec.get("tree"), "commit": rec.get("commit"),
@@ -395,7 +414,7 @@ for name in names:
     break
 PY
 reuse_out="$(python3 -c "$reuse_script" "$DAEDALUS_HOME" "$fp_before" "$config_sha" "$run_id" "$reused_gates" \
-  "$tree_mode" "$lease_nn" "$home_config_sha" "$repo_key" "$(target_name)" 2>/dev/null)"
+  "$tree_mode" "$lease_nn" "$home_config_sha" "$repo_key" "$(target_name)" "$gates_config_sha" 2>/dev/null)"
 core_tree="$(printf '%s\n' "$reuse_out" | sed -n 1p)"
 reused_from="$(printf '%s\n' "$reuse_out" | sed -n 2p)"
 [ -n "$core_tree" ] || core_tree="null"
@@ -668,8 +687,11 @@ gates_result="$result"
 # summary from the path passed as its third argument.
 write_summary() {   # write_summary <path> <result>
   {
-    printf -- '---\ntype: evidence\nrun-id: %s\nresult: %s\nfingerprint: %s\nconfig-sha: %s\ncreated: %s\n---\n' \
-      "$run_id" "$2" "$fp_before" "$config_sha" "$started"
+    # gates-config-sha (PROP-048 cause 8): the gate-relevant config hash the reuse lookup compares; absent when it
+    # could not be computed, and the summary then reads as one from before this release.
+    printf -- '---\ntype: evidence\nrun-id: %s\nresult: %s\nfingerprint: %s\nconfig-sha: %s\n' "$run_id" "$2" "$fp_before" "$config_sha"
+    [ -z "$gates_config_sha" ] || printf 'gates-config-sha: %s\n' "$gates_config_sha"
+    printf 'created: %s\n---\n' "$started"
     printf '# Gate run %s — %s\n\n' "$run_id" "$2"
     if [ -n "$promote_id" ]; then printf 'Reviewer: runs on the merged diff in this promotion\n\n'; fi
     printf '| # | command | exit | seconds | log |\n|---|---|---|---|---|\n'
@@ -904,12 +926,12 @@ rerun_tmp="$(mktemp)" || die "cannot create a temp file for gate rows"
 printf '%s' "$rerun_rows" > "$rerun_tmp"
 GATES_REPO_KEY="$repo_key" python3 - "$ev_state/run.json" "$run_id" "$started" "$fp_before" "$fp_secs" "$config_sha" "$result" "$rows_tmp" "$lease_nn" "$session_id" "$promo_ctx" "$setup_failed" "$invalid_reason" \
     "$gates_result" "$core_tree" "$reused_from" "$reused_gates" "$rerun_tmp" \
-    "$tree_mode" "$clean_commit" "$clean_nested" "$refute_on" "${review_json:-}" "$quick" "$quick_cmd" "$quick_why" "$no_verdict" <<'PY'
+    "$tree_mode" "$clean_commit" "$clean_nested" "$refute_on" "${review_json:-}" "$quick" "$quick_cmd" "$quick_why" "$no_verdict" "$gates_config_sha" <<'PY'
 import json, os, sys, time
 out, run_id, started, fp, fp_secs, config_sha, result, rows_path, lease, sid, ctx, setup_failed, invalid = sys.argv[1:14]
 gates_result, core_tree, reused_from, reused_gates, rerun_path = sys.argv[14:19]
 tree_mode, commit, nested_commits, refute_on, review_json = sys.argv[19:24]
-quick, quick_cmd, quick_why, no_verdict = sys.argv[24:28]
+quick, quick_cmd, quick_why, no_verdict, gates_config_sha = sys.argv[24:29]
 gates, setup = [], []
 with open(rows_path) as fh:
     gate_part, _, setup_part = fh.read().partition("\n\n")
@@ -942,6 +964,9 @@ if reused_from:
     tree = {k: src.get(k) for k in ("tree", "commit", "nested_commits") if src.get(k) is not None}
 rec = {"run_id": run_id, "started": started, "fingerprint": fp, "fingerprint_secs": int(fp_secs or 0),
        "config_sha": config_sha, "core_tree": None if core_tree in ("", "null") else core_tree,
+       # PROP-048 cause 8: the gate-relevant config hash (verifylib.gates_config_sha); left out when it could not be
+       # computed, so the record is then reused, and a citation of it checked, on config_sha alone, as before
+       **({"gates_config_sha": gates_config_sha} if gates_config_sha else {}),
        "setup": setup, "gates": gates, "gates_result": gates_result, "result": result,
        "lease": lease or None, "session_id": sid or None, "refuter": "on" if refute_on == "1" else "off",
        # v0.13.0: repo = the repo this run is for; tree_repo = the repo whose tree was tested (a nested promote tests

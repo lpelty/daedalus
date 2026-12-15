@@ -85,6 +85,18 @@ claim() {  # claim <file> <status> <updated-by> <created> [evidence-run]
   run stop; [ "$status" -eq 0 ]
 }
 
+@test "a citation of a passing run still holds after promote.confirm changes mid-session" {
+  id="$(gate)"; claim PROP-1.md IMPLEMENTED daedalus "$(now)" "$id"
+  run stop; [ "$status" -eq 0 ] || { echo "control: $output"; return 1; }
+  # PROP-048 cause 8: neither the gates nor the review read promote.confirm
+  printf 'promote:\n  confirm: tty\n' >> "$DAEDALUS_HOME/config.yaml"
+  run stop; [ "$status" -eq 0 ] || { echo "a promote.confirm change refused the citation: $output"; return 1; }
+  # control: a gate change still refuses it
+  python3 -c 'import sys; p = sys.argv[1]; s = open(p).read(); open(p, "w").write(s.replace("  - true\n", "  - true\n  - echo extra\n", 1))' "$DAEDALUS_HOME/config.yaml"
+  run stop; [ "$status" -eq 2 ]
+  case "$output" in *"config.yaml"*) : ;; *) echo "wrong reason: $output"; return 1 ;; esac
+}
+
 @test "gate definition changed before the run (pre-run tamper) blocks even though the run matches live; restored and re-run passes" {
   cp "$DAEDALUS_HOME/config.yaml" "$BATS_TEST_TMPDIR/marker-cfg.bak"
   printf '  - echo extra\n' >> "$DAEDALUS_HOME/config.yaml"

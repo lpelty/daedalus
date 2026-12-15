@@ -620,16 +620,18 @@ def review_unbound(root: Path, rec: dict, vf: Path, sources: List[Tuple[Path, di
     STANDS" and manifested the file — and promote reused it: every file and receipt checked out, because a receipt says
     what was asked, not that the run asked it. So the run itself must vouch for its review: gates.sh ran the reviewer
     (run.json refuter "on" — never "off", never "deferred-to-promote"), under the deployment's own config.yaml (its
-    config_sha is the current config's sha), and recorded what refute.sh read in run.json's review: the same verdict,
+    gates_config_sha is the current config's, or for a record without one its config_sha), and recorded what refute.sh read in run.json's review: the same verdict,
     the same review file, byte for byte (its sha256: a merged review's body has no launcher receipt), and exactly the
     call ids of the reviewers behind that file."""
     if rec.get("refuter") != "on":
         return "the run's reviewer was not on"
     try:
-        current = sha256_bytes((root / "config.yaml").read_bytes())
+        (root / "config.yaml").read_bytes()
     except OSError:
         return "config.yaml cannot be read"
-    if rec.get("config_sha") != current:
+    # PROP-048 cause 8: the config the gates and the review read (gates_config_sha), or the whole file for a run
+    # recorded without it — a promote.confirm set after the window's review no longer voids that review.
+    if not v.same_gates_config(rec, root / "config.yaml"):
         return "the run was not under the current config"
     r = rec.get("review") if isinstance(rec.get("review"), dict) else {}
     try:

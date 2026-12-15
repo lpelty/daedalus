@@ -85,9 +85,17 @@ def problems(root: Path, since_sha: Optional[str], since_time: Optional[float], 
                 continue
         if not live:
             continue
-        live_cfg = v.sha256_file(root / "config.yaml")
-        marker_cfg = marker.get("config_sha") if marker else None
-        if rec.get("config_sha") != live_cfg or (marker_cfg is not None and rec.get("config_sha") != marker_cfg):
+        # PROP-048 cause 8: the config the gates and the review read, not the whole file — a citation held across a
+        # promote.confirm change is the same run under the same gates. The live check compares the record's
+        # gates_config_sha when it has one, its whole-file config_sha when it does not (v0.13.0's records); the
+        # session marker's snapshot is compared on gates_config_sha when both carry it, on config_sha otherwise.
+        same_live = v.same_gates_config(rec, root / "config.yaml")
+        if marker and marker.get("gates_config_sha") and rec.get("gates_config_sha"):
+            same_marker = rec.get("gates_config_sha") == marker.get("gates_config_sha")
+        else:
+            marker_cfg = marker.get("config_sha") if marker else None
+            same_marker = marker_cfg is None or rec.get("config_sha") == marker_cfg
+        if not same_live or not same_marker:
             out.append("%s cites evidence-run %s, but the gate definition (config.yaml) changed this session; re-run core/gates.sh — if the operator changed it, restart the session (it re-snapshots)." % (p, rid))
             continue
         if promoted:
