@@ -524,8 +524,15 @@ def claims(root: Path, since_sha: Optional[str], since_time: Optional[float],
             continue
         if lease != "*" and doc_lease(fm) != (lease or ""):
             continue
-        created = fm.get("created", "")[:19]
-        if created and created < first:
+        # Compared by day. The proposal template writes a date only
+        # (created: YYYY-MM-DD) while the first evidence carries a time of day,
+        # and as strings "2026-12-15" sorts before "2026-12-15T09:00:00": a
+        # claim made on the day of a deployment's first gate run read as older
+        # than that run and was never checked (found 2026-12-15, while
+        # repairing the hook's tests). A claim from that day counts; one from
+        # an earlier day is still left alone.
+        created = fm.get("created", "").strip()[:10]
+        if created and created < first[:10]:
             continue
         out.append((p, fm))
     return out
