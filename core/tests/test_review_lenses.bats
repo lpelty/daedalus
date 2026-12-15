@@ -389,6 +389,72 @@ PY
   printf '%s\n' "$output" | grep -q 'review: 1 earlier finding: 0 resolved, 1 open' || { echo "$output"; return 1; }
 }
 
+# hand_ledger <json-findings> — state/review-ledger/03.json as an earlier run left it: the findings given, under the
+# key review-lenses.py computes for this lease and branch, with no runs.
+hand_ledger() {
+  python3 - "$DAEDALUS_HOME" "$1" <<'PY'
+import json, subprocess, sys
+home, findings = sys.argv[1], json.loads(sys.argv[2])
+key = json.loads(subprocess.check_output(["python3", home + "/core/review-lenses.py", "key", home, "03", "lease/03"]))
+import os
+os.makedirs(home + "/state/review-ledger", exist_ok=True)
+json.dump({"key": key, "runs": [], "findings": findings}, open(home + "/state/review-ledger/03.json", "w"))
+PY
+}
+
+@test "ledger: the next review is shown an earlier finding's full text, not only its first line" {
+  lease_for 03; write_config; small_change
+  printf '### F1 — marker.txt:2 — observed — in scope — HIGH — reach: user\nWhat is wrong: the second line is wrong.\nInput: the string ledger-input-xyzzy.\nHow to confirm: run ledger-confirm-plugh.\n\nVERDICT: REFUTED\n' > "$STUB/out-all"
+  gates
+  [ "$status" -ne 0 ]
+  python3 -c "import json,sys; f=json.load(open(sys.argv[1]))['findings'][0]; assert 'ledger-input-xyzzy' in f['text'] and 'ledger-confirm-plugh' in f['text'], f" \
+    "$DAEDALUS_HOME/state/review-ledger/03.json"
+  printf 'Nothing.\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  printf 'two\n' >> "$T/marker.txt"
+  gates
+  grep -q 'Input: the string ledger-input-xyzzy' "$STUB/prompt-all-2" || { cat "$STUB/prompt-all-2"; return 1; }
+  grep -q 'How to confirm: run ledger-confirm-plugh' "$STUB/prompt-all-2"
+}
+
+@test "PROP-048 B13/B15: an earlier finding recorded with no text is not carried — the run stands and the ledger marks it unchecked" {
+  lease_for 03; write_config; small_change
+  hand_ledger '[{"id": "L1", "file": "marker.txt", "line": 2, "severity": "HIGH", "standing": "observed", "scope": "in scope", "reach": "user", "flags": [], "what": "", "status": "open", "first_run": "r0", "last_run": "r0"}]'
+  printf 'Nothing found.\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  ! grep -q 'L1' "$STUB/prompt-all-1"
+  python3 -c "import json,sys; f=json.load(open(sys.argv[1]))['findings']; assert len(f)==1 and f[0]['status']=='unchecked', f" \
+    "$DAEDALUS_HOME/state/review-ledger/03.json"
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$status" -eq 0 ]
+  python3 -c "
+import json,sys; r=json.loads(sys.argv[1])
+assert r==[{'id': 'L1', 'file': 'marker.txt', 'line': 2, 'what': '', 'why': 'it was recorded with no text, so no review could check it'}], r" "$output"
+}
+
+@test "control: an earlier finding with text that the review neither resolves nor reports is still carried and refutes" {
+  lease_for 03; write_config; small_change
+  hand_ledger '[{"id": "L1", "file": "marker.txt", "line": 2, "severity": "HIGH", "standing": "observed", "scope": "in scope", "reach": "user", "flags": [], "what": "", "text": "Input: only the body was kept.", "status": "open", "first_run": "r0", "last_run": "r0"}]'
+  printf 'Nothing found.\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  gates
+  [ "$status" -ne 0 ]
+  grep -q 'Input: only the body was kept' "$STUB/prompt-all-1" || { cat "$STUB/prompt-all-1"; return 1; }
+  grep -q 'carried L1' "$DAEDALUS_HOME/vault/evidence/$(run_id)-review.md"
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$output" = "[]" ]
+}
+
+@test "a ledger from v0.13.0 (what, no text) is read as before" {
+  lease_for 03; write_config; small_change
+  hand_ledger '[{"id": "L1", "file": "marker.txt", "line": 2, "severity": "HIGH", "standing": "observed", "scope": "in scope", "reach": "user", "flags": [], "what": "the second line is wrong.", "status": "open", "first_run": "r0", "last_run": "r0"}]'
+  printf 'Checked L1.\nResolved: L1\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  grep -q 'L1 — marker.txt:2 — observed — in scope — HIGH — reach: user — the second line is wrong.' "$STUB/prompt-all-1"
+  python3 -c "import json,sys; f=json.load(open(sys.argv[1]))['findings']; assert f[0]['status']=='resolved', f" \
+    "$DAEDALUS_HOME/state/review-ledger/03.json"
+}
+
 @test "ledger: a finding its fix broke (regressed) refutes whatever its labels; one reported again keeps its id" {
   lease_for 03; write_config; small_change
   printf '### F1 — marker.txt:2 — observed — in scope — HIGH — reach: user\nWhat is wrong: wrong.\nInput: x.\nHow to confirm: y.\n\nVERDICT: REFUTED\n' > "$STUB/out-all"

@@ -32,6 +32,9 @@ Verbs (all print to stdout; a failure is a sentence on stderr and exit 2 — ref
         the ledger after a run with a verdict; prints "<earlier> <resolved> <open> <new> <backlog> <live>"
   live <home> <nn> <branch>
         the window's open live checks, JSON: [{"id", "file", "line", "what"}] — promote's decision block lists them
+  unsettled <home> <nn> <branch>
+        the window's findings no review could settle, JSON: [{"id", "file", "line", "what", "why"}] — those marked
+        `unchecked` (recorded with no text)
 
 Reach and new ground (v0.12.4). Each finding names its reach (user, routine or none) and may carry the flags data,
 trust and live-only; refute.sh's verdict_of says what counts, and counted() here is the same rule. A later review of
@@ -60,6 +63,8 @@ LENS_TEXT = {
     "failure": "Failure handling: what happens when a command, a read, a write, a lock or a timeout fails or is "
                "interrupted part-way; partial writes; error paths that report success.",
 }
+TEXT_MAX = 4000     # characters of a finding's body the ledger keeps
+UNCHECKED_WHY = "it was recorded with no text, so no review could check it"
 NAME = re.compile(r"^[a-z0-9_]{1,24}$")
 
 # A finding heading, as verdict_of in refute.sh reads it: F<n> after #s or in bold, then a separator.
@@ -150,10 +155,15 @@ def describe(parts, body, honour_missed=False):
         if m:
             what = m.group(1).strip()
             break
+    # The whole body, not only the first line (PROP-048 cause 3, field report 2026-12): the ledger kept `what` alone,
+    # so a later reviewer was handed one line of a finding whose Input and How to confirm it needed, and a finding
+    # recorded with an empty `what` was carried as "(as the earlier review said)", which no review could check and
+    # which refuted every run after it. `text` is what the review file holds under the heading.
+    text = "\n".join(body).strip()[:TEXT_MAX]
     return {"file": f, "line": line, "end": end, "severity": sev[0], "standing": st[0], "scope": sc[0],
             "reach": rc[0] if len(rc) == 1 else None, "flags": sorted(flags_of(parts)),
             "missed": honour_missed and any(p.lower().startswith("missed earlier") for p in parts), "refs": refs,
-            "what": what}
+            "what": what, "text": text}
 
 
 def counted(d):
@@ -253,6 +263,15 @@ def cmd_lens_text(name):
 
 def cmd_open(home, nn, branch, section_out, heads_out):
     d = load(home, nn, branch)
+    # A finding recorded with no description and no text (a v0.13.0 ledger could hold one) gives a reviewer nothing
+    # to check and the merge nothing to carry but a placeholder it then refutes on, run after run (PROP-048 B13/B15,
+    # field report 2026-12). It is marked `unchecked`, kept in the ledger for the operator (verb `unsettled`), not
+    # shown, not carried, and not counted.
+    gone = [f for f in d["findings"] if f.get("status") == "open" and not f.get("what") and not f.get("text")]
+    for f in gone:
+        f["status"] = "unchecked"
+    if gone:
+        save(home, nn, d)
     openf = [f for f in d["findings"] if f.get("status") == "open"]
     last = d["runs"][-1] if d["runs"] else None
     with open(section_out, "w") as fh:
@@ -265,6 +284,8 @@ def cmd_open(home, nn, branch, section_out, heads_out):
                 more = "".join(" — " + x for x in (["reach: " + f["reach"]] if f.get("reach") else []) + (f.get("flags") or []))
                 fh.write("- %s — %s — %s — %s — %s%s — %s\n" % (f["id"], loc, f["standing"], f["scope"], f["severity"],
                                                               more, f.get("what") or "(no description)"))
+                if f.get("text") and f["text"] != f.get("what"):
+                    fh.write("".join("    %s\n" % ln if ln.strip() else "\n" for ln in f["text"].splitlines()))
             fh.write("\nIf one is fixed, name it on a line of its own: `Resolved: L1, L3`. If one is not fixed, report "
                      "it again as a finding with its labels and `earlier L1` as the last part of its heading. If its "
                      "fix broke something, report that as a finding with `regressed L1` as the last part of its "
@@ -474,9 +495,12 @@ def cmd_merge(out, run_id, open_json, hunks_json, sources):
         if f.get("regressed"):
             extra.append("regressed %s" % f["id"])      # still a regression until a review says it is fixed (review F1)
         lines.append(heading(n, d, extra))
-        lines.append("What is wrong: %s" % (f.get("what") or "(as the earlier review said)"))
-        lines.append("Input: as the earlier review said.")
-        lines.append("How to confirm: the earlier review of this branch.")
+        if f.get("text"):
+            lines.extend(f["text"].splitlines())    # the finding as its review wrote it, so the ledger keeps it whole
+        else:
+            lines.append("What is wrong: %s" % (f.get("what") or "(as the earlier review said)"))
+            lines.append("Input: as the earlier review said.")
+            lines.append("How to confirm: the earlier review of this branch.")
         lines.append("")
         any_counted = True
     for lens, path in bare:
@@ -531,7 +555,7 @@ def cmd_record(home, nn, branch, run_id, review, heads_file):
             continue
         f = {"id": "L%d" % nxt, "file": desc["file"], "line": desc["line"], "severity": desc["severity"],
              "standing": desc["standing"], "scope": desc["scope"], "reach": desc["reach"], "flags": desc["flags"],
-             "what": desc["what"], "status": status, "first_run": run_id, "last_run": run_id}
+             "what": desc["what"], "text": desc["text"], "status": status, "first_run": run_id, "last_run": run_id}
         if desc["missed"]:
             f["missed_earlier"] = True
         nxt += 1
@@ -551,6 +575,8 @@ def cmd_record(home, nn, branch, run_id, review, heads_file):
         pick = min(live or reports, key=lambda r: (SEV.index(r["severity"]), STAND.index(r["standing"])))
         f.update(file=pick["file"], line=pick["line"], severity=pick["severity"], standing=pick["standing"],
                  scope=pick["scope"], reach=pick["reach"], flags=pick["flags"], last_run=run_id)
+        if pick["text"]:
+            f["text"] = pick["text"]
         f["regressed"] = any(k == "regressed" for r in reports for k, _ in r["refs"])
         f["status"] = "open" if live else "set aside"
     for f in earlier:
@@ -579,6 +605,13 @@ def cmd_live(home, nn, branch):
                       for f in d["findings"] if f.get("status") == "live check"]))
 
 
+def cmd_unsettled(home, nn, branch):
+    """The window's findings no review could settle, JSON: [{"id", "file", "line", "what", "why"}]."""
+    d = load(home, nn, branch)
+    print(json.dumps([{"id": f["id"], "file": f.get("file"), "line": f.get("line") or 0, "what": f.get("what") or "",
+                       "why": UNCHECKED_WHY} for f in d["findings"] if f.get("status") == "unchecked"]))
+
+
 def main(argv):
     if not argv:
         die(__doc__)
@@ -602,6 +635,8 @@ def main(argv):
             cmd_record(*a)
         elif verb == "live" and len(a) == 3:
             cmd_live(*a)
+        elif verb == "unsettled" and len(a) == 3:
+            cmd_unsettled(*a)
         else:
             die("review-lenses.py: unknown verb or arguments: %s" % " ".join(argv))
     except (OSError, ValueError, KeyError) as e:
