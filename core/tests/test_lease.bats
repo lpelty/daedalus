@@ -3053,23 +3053,81 @@ PY
 
 @test "round 1: a scratch folder swapped for a link between the check and the delete sends nothing outside — the path is refused and the other folder is intact; a target swapped for another folder is refused too" {
   clean_home
-  S="$H/worktrees/01/scratch"; V="$BATS_TEST_TMPDIR/victim"
+  S="$H/worktrees/01/scratch"; V="$BATS_TEST_TMPDIR/victim"; GO="$BATS_TEST_TMPDIR/go"
   mkdir -p "$V/copy"; printf 'v\n' > "$V/copy/keep"
-  # LEASE_TEST_CLEAN_BETWEEN: a test seam, run between a path's check and its delete
-  run env LEASE_TEST_CLEAN_BETWEEN="mv '$S' '$S.gone' && ln -s '$V' '$S'" CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean "$S/copy"
-  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  # LEASE_TEST_CLEAN_WAIT_FOR (a seam that can only wait): between a path's check and its delete the cleaner waits
+  # up to 2 s for the named file to exist. The test makes the swap itself while it waits, then lets it go on.
+  ( LEASE_TEST_CLEAN_WAIT_FOR="$GO" CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean "$S/copy" \
+      > "$BATS_TEST_TMPDIR/out" 2>&1 && echo 0 > "$BATS_TEST_TMPDIR/rc" || echo $? > "$BATS_TEST_TMPDIR/rc" ) 3>&- &
+  bg=$!
+  sleep 1
+  mv "$S" "$S.gone"; ln -s "$V" "$S"; : > "$GO"
+  wait "$bg"
+  output="$(cat "$BATS_TEST_TMPDIR/out")"
+  [ "$(cat "$BATS_TEST_TMPDIR/rc")" -eq 1 ] || { echo "$output"; return 1; }
   case "$output" in *"refused: $S/copy: "*"Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
   case "$output" in *"deleted:"*) echo "$output"; return 1 ;; *) : ;; esac
   [ -f "$V/copy/keep" ]; [ -f "$S.gone/copy/big" ]
-  rm "$S"; mv "$S.gone" "$S"
-  run env LEASE_TEST_CLEAN_BETWEEN="mv '$S/copy' '$S/copy.old' && mkdir '$S/copy'" CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean "$S/copy"
-  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
-  case "$output" in *"refused: $S/copy: it changed between the check and the delete. Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
-  [ -d "$S/copy" ]; [ -f "$S/copy.old/big" ]
+  rm "$S" "$GO"; mv "$S.gone" "$S"
+  # the same two swaps in one process, with no timing at all: the check passes, the swap, then the delete
+  mkdir -p "$S/copy2"
+  run python3 - "$H" "$V" <<'PY'
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root, victim = Path(sys.argv[1]), Path(sys.argv[2])
+s = root / "worktrees/01/scratch"
+names, index = L.build_output_names(root), L._TrackedIndex()
+real, why, seen = L._check(root, "01", str(s / "copy"), names, index)
+assert real is not None, why
+os.rename(str(s), str(s) + ".gone"); os.symlink(str(victim), str(s))
+lines = []
+q = L._Quarantine(root.resolve())
+print(L._clean_one(real, seen, False, lines, q)); q.close()
+print(lines[0])
+os.unlink(str(s)); os.rename(str(s) + ".gone", str(s))
+real, why, seen = L._check(root, "01", str(s / "copy2"), names, index)
+assert real is not None, why
+os.rename(str(s / "copy2"), str(s / "copy2.old")); os.mkdir(str(s / "copy2"))
+lines = []
+q = L._Quarantine(root.resolve())
+print(L._clean_one(real, seen, False, lines, q)); q.close()
+print(lines[0])
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"(0, False)"*"refused: $S/copy: a folder on the way to it is a link or not a folder ($S). Nothing was deleted for it."*"refused: $S/copy2: it changed between the check and the delete. Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$V/copy/keep" ]; [ -f "$S/copy/big" ]; [ -d "$S/copy2" ]; [ -d "$S/copy2.old" ]
   # an ordinary delete leaves no quarantine folder behind
-  run CA "$S/copy.old"
+  run CA "$S/copy2.old"
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   [ -z "$(ls -A "$H/state" | grep -- '\.cleaning-' || true)" ] || { ls -A "$H/state"; return 1; }
+}
+
+@test "the seam between check and delete can only wait: the old command variable runs nothing, and a FIFO or a folder named by the new one is neither opened nor waited on past the limit" {
+  clean_home
+  S="$H/worktrees/01/scratch"; M="$BATS_TEST_TMPDIR/ran"
+  mkdir -p "$S/a" "$S/b" "$S/c" "$S/d"
+  t0=$SECONDS
+  run env LEASE_TEST_CLEAN_BETWEEN="touch '$M'" CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean "$S/a"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$M" ] || { echo "the old variable ran a command"; return 1; }
+  mkfifo "$BATS_TEST_TMPDIR/fifo"; mkdir "$BATS_TEST_TMPDIR/dir"
+  for w in "$BATS_TEST_TMPDIR/fifo:b" "$BATS_TEST_TMPDIR/dir:c"; do
+    run env LEASE_TEST_CLEAN_WAIT_FOR="${w%%:*}" LEASE_TEST_CLEAN_BETWEEN="touch '$M'" CLAUDE_CODE_SESSION_ID=sA \
+      bash "$H/core/lease.sh" clean "$S/${w##*:}"
+    [ "$status" -eq 0 ] || { echo "$w: $output"; return 1; }
+    [ ! -e "$S/${w##*:}" ]
+  done
+  [ ! -e "$M" ]; [ -p "$BATS_TEST_TMPDIR/fifo" ]; [ -d "$BATS_TEST_TMPDIR/dir" ]
+  [ -z "$(ls -A "$BATS_TEST_TMPDIR/dir")" ]
+  [ $((SECONDS - t0)) -lt 8 ] || { echo "took $((SECONDS - t0)) s"; return 1; }
+  # a file that never comes: the wait gives up at its limit (2 s) and the delete goes on
+  t1=$SECONDS
+  run env LEASE_TEST_CLEAN_WAIT_FOR="$BATS_TEST_TMPDIR/never" CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean "$S/d"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$S/d" ]; [ ! -e "$BATS_TEST_TMPDIR/never" ]
+  [ $((SECONDS - t1)) -lt 6 ] || { echo "took $((SECONDS - t1)) s"; return 1; }
 }
 
 @test "round 1: quarantine moves a path aside into the home's state folder and returns where it went; a link on the way refuses it" {

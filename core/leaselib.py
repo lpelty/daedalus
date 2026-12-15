@@ -4881,6 +4881,24 @@ def quarantine(root: Path, path: Path) -> Optional[Path]:
             q.state_fd = None
 
 
+CLEAN_TEST_WAIT_SECS = 2.0
+
+
+def _test_wait_between() -> None:
+    """Test knob, LEASE_TEST_CLEAN_WAIT_FOR=<path>: between a path's check and its delete, wait until <path> exists
+    or CLEAN_TEST_WAIT_SECS pass, in 50 ms sleeps, then go on — so a test can swap a folder in that moment. It can
+    only make the cleaner slower, never make it do anything else (the rule core/upgrade.py keeps for its knobs):
+    `core/lease.sh clean` is the one command a shipped allow rule runs without a prompt, so a knob that ran a
+    command would run anything unprompted (task review, the round-1 seam did exactly that). It executes nothing,
+    opens and reads nothing (a FIFO or a folder at <path> only exists), and creates nothing."""
+    path = os.environ.get("LEASE_TEST_CLEAN_WAIT_FOR")
+    if not path:
+        return
+    until = time.time() + CLEAN_TEST_WAIT_SECS
+    while not os.path.lexists(path) and time.time() < until:
+        time.sleep(0.05)
+
+
 def _refused_line(path: object, why: str) -> str:
     return "refused: %s: %s. Nothing was deleted for it." % (path, why)
 
@@ -4895,9 +4913,7 @@ def _clean_one(real: Path, seen: Optional[os.stat_result], dry: bool, lines: lis
         lines.append("would delete: %s (%s)" % (real, "a link; its target would not be touched" if link
                                                  else size_words(n)))
         return n, True
-    seam = os.environ.get("LEASE_TEST_CLEAN_BETWEEN")     # test seam: runs between a path's check and its delete
-    if seam:
-        subprocess.run(["bash", "-c", seam], stdin=subprocess.DEVNULL, check=False)
+    _test_wait_between()
     try:
         qname = q.take(real, seen)
     except Refused as e:
