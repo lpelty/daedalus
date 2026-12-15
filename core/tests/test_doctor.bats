@@ -511,6 +511,46 @@ EOF
   [ "$status" -eq 0 ]
 }
 
+@test "PROP-048 cause 7: a citation of an UNREVIEWED run is refused like any run that did not pass" {
+  cat > "$DAEDALUS_HOME/config.yaml" <<'EOF'
+target:
+  repo: https://example.com/thing.git
+  branch: main
+vault:
+  repo: https://example.com/thing-kb.git
+gates:
+  - true
+proposals:
+  budget: 5
+EOF
+  git init -q "$DAEDALUS_HOME/target/thing"
+  mkdir -p "$DAEDALUS_HOME/vault/.git"
+  for d in infrastructure specs plans proposals pitfalls exchange; do
+    mkdir -p "$DAEDALUS_HOME/vault/$d"
+  done
+  # A run whose gates passed and whose review gave no verdict, as gates.sh records it: the summary and run.json.
+  rid=20260101-000000-abcdef
+  mkdir -p "$DAEDALUS_HOME/vault/evidence" "$DAEDALUS_HOME/state/evidence/$rid"
+  printf -- '---\ntype: evidence\ncreated: 2026-01-01T00:00:00\nresult: UNREVIEWED\nfingerprint: deadbeef\nconfig-sha: deadbeef\n---\n' \
+    > "$DAEDALUS_HOME/vault/evidence/$rid.md"
+  printf '{"run_id": "%s", "result": "UNREVIEWED", "gates_result": "PASS", "no_verdict": "the reviewer could not answer", "gates": [{"n": 1, "command": "true", "exit": 0}]}' "$rid" \
+    > "$DAEDALUS_HOME/state/evidence/$rid/run.json"
+  printf -- '---\ntype: proposal\nstatus: IMPLEMENTED\nauthor: daedalus\nupdated-by: daedalus\ncreated: 2026-02-01\nevidence-run: %s\n---\n' "$rid" \
+    > "$DAEDALUS_HOME/vault/proposals/PROP-1.md"
+  run bash "$DAEDALUS_HOME/core/doctor.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"unverified claim"*"PROP-1.md"*"cites evidence-run $rid, whose result is UNREVIEWED"* ]] || { echo "$output"; return 1; }
+  # With no state-side record, the vault summary's result is read, and refused the same way.
+  rm -rf "$DAEDALUS_HOME/state/evidence/$rid"
+  run bash "$DAEDALUS_HOME/core/doctor.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"cites evidence-run $rid, whose result is UNREVIEWED"* ]] || { echo "$output"; return 1; }
+  # Positive control: the same citation of a run that passed clears.
+  sed -i '' 's/^result: UNREVIEWED$/result: PASS/' "$DAEDALUS_HOME/vault/evidence/$rid.md"
+  run bash "$DAEDALUS_HOME/core/doctor.sh"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "a crashing verify-hook.py --doctor turns doctor red instead of silently green" {
   cat > "$DAEDALUS_HOME/config.yaml" <<'EOF'
 target:

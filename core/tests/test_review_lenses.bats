@@ -292,7 +292,7 @@ assert [x['status'] for x in f]==['live check'], f" "$DAEDALUS_HOME/state/review
   [ $(( $(date +%s) - start )) -lt 7 ] || { echo "took $(( $(date +%s) - start ))s"; return 1; }
 }
 
-@test "a lens that times out fails the run closed, naming the lens; a partial review never stands" {
+@test "a lens that times out leaves the run UNREVIEWED, naming the lens; a partial review never stands" {
   write_config "  refute_timeout: 2"; large_change
   echo 30 > "$STUB/sleep-upgrade"
   gates
@@ -302,7 +302,7 @@ assert [x['status'] for x in f]==['live check'], f" "$DAEDALUS_HOME/state/review
   # The lenses that finished are kept and manifested, not left unaccounted for under vault/evidence.
   grep -qF "$DAEDALUS_HOME/vault/evidence/$(run_id)-lens-criteria-review.md" "$DAEDALUS_HOME/vault/evidence/.manifest"
   id="$(run_id)"
-  [ "$(grep -c '"result": "FAIL"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
+  [ "$(grep -c '"result": "UNREVIEWED"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
   [ ! -f "$DAEDALUS_HOME/vault/evidence/$id-review.md" ]
 }
 
@@ -338,7 +338,7 @@ grep -c -- '-[0-9a-f]\\\\{6\\\\}-review.md\$' \"$DAEDALUS_HOME/vault/evidence/.m
 }
 
 @test "review 2026-10-21 round 3 (M-A): a run that ends without a verdict records each pre-manifested path in state/evidence/<run>/unwritten.json — absent when its writer wrote nothing, its sha256 when it did" {
-  write_config; small_change
+  write_config "  refute_retry_wait: 0"; small_change     # the failing reviewer is retried once (PROP-048 cause 7)
   printf '#!/usr/bin/env bash\ncat >/dev/null\nexit 3\n' > "$STUB/claude"; chmod +x "$STUB/claude"
   gates
   [ "$status" -ne 0 ]

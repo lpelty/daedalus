@@ -342,7 +342,7 @@ STUB
   [ "$(grep -c '"result": "FAIL"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
 }
 
-@test "a present-but-failing claude CLI fails the run loud instead of yielding STANDS" {
+@test "a present-but-failing claude CLI leaves the run UNREVIEWED, loud, instead of yielding STANDS" {
   # The second ledgered gap: claude on PATH but exiting nonzero used to
   # leave an empty verdict body, the REFUTED grep missed, and the run
   # stayed PASS — crash reported as green, this repo's founding pitfall.
@@ -361,7 +361,7 @@ STUB
   PATH="$BATS_TEST_TMPDIR/bin4:$PATH" run bash "$DAEDALUS_HOME/core/gates.sh"
   [ "$status" -ne 0 ]
   id="$(printf '%s\n' "$output" | sed -n 's/^.*run-id: //p' | tail -1)"
-  [ "$(grep -c '"result": "FAIL"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
+  [ "$(grep -c '"result": "UNREVIEWED"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
   case "$output" in *"refuter CLI failed"*) : ;; *) echo "expected a loud refuter failure; got: $output"; return 1 ;; esac
 }
 
@@ -456,7 +456,7 @@ STUB
   [ "$(calls)" -eq 0 ]
 }
 
-@test "a refuter reply with no VERDICT line fails the run instead of defaulting to STANDS" {
+@test "a refuter reply with no VERDICT line leaves the run UNREVIEWED instead of defaulting to STANDS" {
   install_refuter
   mkdir -p "$BATS_TEST_TMPDIR/bin5"
   cat > "$BATS_TEST_TMPDIR/bin5/claude" <<'STUB'
@@ -470,7 +470,7 @@ STUB
   PATH="$BATS_TEST_TMPDIR/bin5:$PATH" run bash "$DAEDALUS_HOME/core/gates.sh"
   [ "$status" -ne 0 ]
   id="$(printf '%s\n' "$output" | sed -n 's/^.*run-id: //p' | tail -1)"
-  [ "$(grep -c '"result": "FAIL"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
+  [ "$(grep -c '"result": "UNREVIEWED"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
   case "$output" in *"no VERDICT line"*) : ;; *) echo "expected the no-verdict reason; got: $output"; return 1 ;; esac
   # The review file WAS written in this exit-2 sub-case — pin that it exists
   # and is manifested, not just incidentally named in stderr text.
@@ -498,7 +498,7 @@ STUB
   [ "$(grep -c '"result": "PASS"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
 }
 
-@test "a hung refuter is killed at verify.refute_timeout — its whole process group — and fails the run loud instead of hanging gates" {
+@test "a hung refuter is killed at verify.refute_timeout — its whole process group — and leaves the run UNREVIEWED, loud, instead of hanging gates" {
   # The residual after f7528ea: crash and mute both fail loud, but a claude
   # that never returns hung gates.sh forever — no verdict, no FAIL, no
   # evidence, just a stuck gate. A hung reviewer is not a verdict either:
@@ -528,8 +528,8 @@ STUB
   [ "$elapsed" -lt 15 ] || { echo "gates.sh waited ${elapsed}s — the refuter was not bounded"; return 1; }
   case "$output" in *"refuter timed out"*) : ;; *) echo "expected a loud timeout; got: $output"; return 1 ;; esac
   id="$(printf '%s\n' "$output" | sed -n 's/^.*run-id: //p' | tail -1)"
-  [ "$(grep -c '"result": "FAIL"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
-  [ "$(grep -c "^result: FAIL" "$DAEDALUS_HOME/vault/evidence/$id.md")" -eq 1 ]
+  [ "$(grep -c '"result": "UNREVIEWED"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
+  [ "$(grep -c "^result: UNREVIEWED" "$DAEDALUS_HOME/vault/evidence/$id.md")" -eq 1 ]
   # A killed reviewer wrote no verdict: no review file may claim one.
   [ ! -f "$DAEDALUS_HOME/vault/evidence/$id-review.md" ]
   # And nothing it spawned survives it. Reaping after reparenting is not
@@ -623,7 +623,7 @@ STUB
   done
 }
 
-@test "a refute.sh that dies with an unexpected exit code fails the run — no nonzero refuter exit is a PASS" {
+@test "a refute.sh that dies with an unexpected exit code leaves the run UNREVIEWED — no nonzero refuter exit is a PASS" {
   # gates.sh allow-listed refuter exits 1 and 2. A refuter killed by a
   # signal exits 143 and left result=PASS: a reviewer that never finished,
   # certifying. Any nonzero exit is not a verdict.
@@ -636,8 +636,8 @@ STUB
   [ "$status" -ne 0 ]
   id="$(printf '%s\n' "$output" | sed -n 's/^.*run-id: //p' | tail -1)"
   [ -n "$id" ] || { echo "no run-id in output: $output"; return 1; }
-  [ "$(grep -c '"result": "FAIL"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
-  [ "$(grep -c "^result: FAIL" "$DAEDALUS_HOME/vault/evidence/$id.md")" -eq 1 ]
+  [ "$(grep -c '"result": "UNREVIEWED"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
+  [ "$(grep -c "^result: UNREVIEWED" "$DAEDALUS_HOME/vault/evidence/$id.md")" -eq 1 ]
   [ ! -f "$DAEDALUS_HOME/vault/evidence/$id-review.md" ]
 }
 
@@ -909,7 +909,7 @@ EOF
   [ "$(grep -c 'Subproject commit' "$stdin")" -eq 0 ]
 }
 
-@test "an empty diff — nothing in the target or its nested repos differs from the base — cannot certify: exit 2, run FAIL, claude never started" {
+@test "an empty diff — nothing in the target or its nested repos differs from the base — cannot certify: exit 2, run UNREVIEWED, claude never started" {
   # A review of nothing that says STANDS is this repo's founding pitfall
   # class, and default-on used to make it mandatory on every PASS of a
   # deployment whose write surface the outer diff could not see.
@@ -922,7 +922,7 @@ EOF
   [ "$status" -ne 0 ]
   case "$output" in *"nothing to review"*"cannot certify"*) : ;; *) echo "expected the empty-diff refusal; got: $output"; return 1 ;; esac
   id="$(printf '%s\n' "$output" | sed -n 's/^.*run-id: //p' | tail -1)"
-  [ "$(grep -c '"result": "FAIL"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
+  [ "$(grep -c '"result": "UNREVIEWED"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
   [ ! -f "$DAEDALUS_HOME/vault/evidence/$id-review.md" ]
   [ ! -f "$BATS_TEST_TMPDIR/bin16/argv" ]
   # Positive control: one untracked file is a diff, and the review runs.
@@ -933,7 +933,7 @@ EOF
   [ -f "$BATS_TEST_TMPDIR/bin16/argv" ]
 }
 
-@test "a missing or crashing pitfall selector cannot certify: run FAIL, no review file, claude never started, reason in the log" {
+@test "a missing or crashing pitfall selector cannot certify: run UNREVIEWED, no review file, claude never started, reason in the log" {
   install_refuter
   recording_stub "$BATS_TEST_TMPDIR/bin13"
   git_target
@@ -943,7 +943,7 @@ EOF
   [ "$status" -ne 0 ]
   case "$output" in *"pitfall selector failed"*"boom"*) : ;; *) echo "expected the selector failure with its reason; got: $output"; return 1 ;; esac
   id="$(printf '%s\n' "$output" | sed -n 's/^.*run-id: //p' | tail -1)"
-  [ "$(grep -c '"result": "FAIL"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
+  [ "$(grep -c '"result": "UNREVIEWED"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
   [ ! -f "$DAEDALUS_HOME/vault/evidence/$id-review.md" ]
   [ ! -f "$BATS_TEST_TMPDIR/bin13/argv" ]
   # A selector that is not there at all is the same case — it used to read as "(none)".
@@ -955,7 +955,7 @@ EOF
   [ ! -f "$BATS_TEST_TMPDIR/bin13/argv" ]
 }
 
-@test "a missing or unrenderable charter cannot certify: exit 2, run FAIL, no review file, claude never started" {
+@test "a missing or unrenderable charter cannot certify: exit 2, run UNREVIEWED, no review file, claude never started" {
   install_refuter
   recording_stub "$BATS_TEST_TMPDIR/bin12"
   git_target
@@ -966,7 +966,7 @@ EOF
   [ "$status" -ne 0 ]
   case "$output" in *"charter missing"*) : ;; *) echo "expected the missing-charter reason; got: $output"; return 1 ;; esac
   id="$(printf '%s\n' "$output" | sed -n 's/^.*run-id: //p' | tail -1)"
-  [ "$(grep -c '"result": "FAIL"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
+  [ "$(grep -c '"result": "UNREVIEWED"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
   [ ! -f "$DAEDALUS_HOME/vault/evidence/$id-review.md" ]
   [ ! -f "$BATS_TEST_TMPDIR/bin12/argv" ]
   # A charter that does not render is the same case.
@@ -1014,7 +1014,7 @@ EOF
   grep -qxF "$DAEDALUS_HOME/state/evidence/$id/gate-2.log" "$DAEDALUS_HOME/vault/evidence/.manifest"
 }
 
-@test "a manifest append that fails after a STANDS verdict is 'could not certify' (refuter exit 2): result FAIL, the reason and the append's own error reach the operator, and the review file is neither recorded as a refutation nor left unmanifested" {
+@test "a manifest append that fails after a STANDS verdict is 'could not certify' (refuter exit 2): result UNREVIEWED, the reason and the append's own error reach the operator, and the review file is neither recorded as a refutation nor left unmanifested" {
   # Task 14 review: refute.sh's append used lib.sh's die (exit 1), and gates.sh reads
   # refuter exit 1 as REFUTED with the review file as the fail_log — a STANDS review whose
   # manifest line failed was recorded as a refutation, and the append's stderr was swallowed
@@ -1038,7 +1038,7 @@ PY
   [ "$status" -ne 0 ]
   id="$(printf '%s\n' "$output" | sed -n 's/^.*run-id: //p' | tail -1)"
   [ -n "$id" ] || { echo "no run-id in output: $output"; return 1; }
-  [ "$(grep -c '"result": "FAIL"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
+  [ "$(grep -c '"result": "UNREVIEWED"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
   case "$output" in *"daedalus: log: /"*) echo "a failed append was recorded as a refutation (the review path is the fail_log): $output"; return 1 ;; esac
   case "$output" in *"cannot append the review file to the evidence manifest"*) : ;; *) echo "the reason must be the fail_log: $output"; return 1 ;; esac
   case "$output" in *"simulated append failure"*) : ;; *) echo "the append's own error must reach the operator: $output"; return 1 ;; esac
@@ -1665,6 +1665,71 @@ STUB
   [ "$(ran)" = 1 ] || { echo "the gates ran again on the refuted tree"; return 1; }
   [ "$(rj "$second" reused_from)" = "$first" ]
   [ "$(wc -l < "$REVIEWS" | tr -d ' ')" = 2 ] || { echo "the reviewer did not run on the reused run"; return 1; }
+}
+
+# down_reviewer <dir> — a reviewer that cannot answer: every call fails as an outage does.
+down_reviewer() {
+  mkdir -p "$1"
+  printf '#!/usr/bin/env bash\ncat > /dev/null\nprintf "API Error: 503 upstream is unavailable\\n" >&2\nexit 1\n' > "$1/claude"
+  chmod +x "$1/claude"
+}
+UNREVIEWED_TAIL='Run the gates again: on the same tree the passing gates are reused and only the review runs.'
+
+@test "PROP-048 cause 7: gates pass and the reviewer cannot answer — the run is UNREVIEWED, not FAIL; the message says the gates passed and how to get the review" {
+  reuse_fixture; down_reviewer "$BATS_TEST_TMPDIR/down"
+  write_config "  - echo ran >> $RAN" "  refute: true
+  refute_retry_wait: 0"
+  PATH="$BATS_TEST_TMPDIR/down:$PATH" run bash "$DAEDALUS_HOME/core/gates.sh"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  id="$(failed_id)"; [ -n "$id" ] || { echo "no run-id line: $output"; return 1; }
+  [ "$(rj "$id" result)" = UNREVIEWED ]; [ "$(rj "$id" gates_result)" = PASS ]
+  case "$(rj "$id" no_verdict)" in "refuter CLI failed twice (exit 1, no output); it said: API Error: 503 upstream is unavailable — cannot certify the run; receipt: "*) : ;;
+    *) echo "no_verdict: $(rj "$id" no_verdict)"; return 1 ;; esac
+  # The message: the gates passed, the review gave no verdict and why, and that running again costs only the review.
+  printf '%s\n' "$output" | grep -qF "daedalus: the gates passed; the review gave no verdict (refuter CLI failed twice (exit 1, no output); it said: API Error: 503 upstream is unavailable — cannot certify the run; receipt: " \
+    || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | tail -1 | grep -qF "). $UNREVIEWED_TAIL" || { echo "$output"; return 1; }
+  if printf '%s\n' "$output" | grep -q 'one or more gates failed'; then echo "an unreviewed run was reported as failed gates: $output"; return 1; fi
+  if [ "$(printf '%s\n' "$output" | tail -1)" = "$id" ]; then echo "the bare run id was printed last, as for a pass"; return 1; fi
+  # The vault summary says UNREVIEWED and a fixed sentence; the vault is pushed, so the tool's own words stay out of it.
+  s="$DAEDALUS_HOME/vault/evidence/$id.md"
+  grep -q '^result: UNREVIEWED$' "$s" || { cat "$s"; return 1; }
+  grep -qF 'The gates passed; the review gave no verdict.' "$s" || { cat "$s"; return 1; }
+  if grep -q 'API Error\|refuter CLI\|receipt' "$s"; then echo "the tool's own text reached the vault summary:"; cat "$s"; return 1; fi
+  # Not a refutation: nothing is counted towards the operator's three choices.
+  if [ -n "$(ls "$DAEDALUS_HOME/state/refutations" 2>/dev/null)" ]; then echo "an unreviewed run was counted: $(ls "$DAEDALUS_HOME/state/refutations")"; return 1; fi
+}
+
+@test "PROP-048 cause 7: the next run on the same tree reuses the gates and starts only the review" {
+  reuse_fixture; down_reviewer "$BATS_TEST_TMPDIR/down"; recording_stub "$BATS_TEST_TMPDIR/up"
+  write_config "  - echo ran >> $RAN" "  refute: true
+  refute_retry_wait: 0"
+  PATH="$BATS_TEST_TMPDIR/down:$PATH" run bash "$DAEDALUS_HOME/core/gates.sh"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  first="$(failed_id)"; [ "$(rj "$first" result)" = UNREVIEWED ]; [ "$(ran)" = 1 ]
+  PATH="$BATS_TEST_TMPDIR/up:$PATH" run bash "$DAEDALUS_HOME/core/gates.sh"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  second="$(last_id)"
+  [ "$(ran)" = 1 ] || { echo "the gates ran again on a tree whose gates had passed"; return 1; }
+  [ "$(rj "$second" reused_from)" = "$first" ]; [ "$(rj "$second" result)" = PASS ]
+  [ -f "$BATS_TEST_TMPDIR/up/argv" ] || { echo "the review did not run"; return 1; }
+}
+
+@test "PROP-048 cause 7: a REFUTED run is still FAIL and still counted" {
+  reuse_fixture
+  bin="$BATS_TEST_TMPDIR/binr"; mkdir -p "$bin"
+  printf '#!/usr/bin/env bash\ncat > /dev/null\nprintf "### F1 — marker.txt:1 — observed — in scope — HIGH — reach: user\\nWhat is wrong: x.\\n\\nVERDICT: REFUTED\\n"\n' > "$bin/claude"
+  chmod +x "$bin/claude"
+  write_config "  - true" "  refute: true"
+  PATH="$bin:$PATH" run bash "$DAEDALUS_HOME/core/gates.sh"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  id="$(failed_id)"
+  [ "$(rj "$id" result)" = FAIL ]; [ "$(rj "$id" gates_result)" = PASS ]
+  [ "$(rj "$id" no_verdict 2>/dev/null)" = None ] || { echo "a refuted run carries no_verdict"; return 1; }
+  grep -q '^result: FAIL$' "$DAEDALUS_HOME/vault/evidence/$id.md"
+  printf '%s\n' "$output" | grep -q 'one or more gates failed' || { echo "$output"; return 1; }
+  if printf '%s\n' "$output" | grep -qF "$UNREVIEWED_TAIL"; then echo "a refuted run was called unreviewed: $output"; return 1; fi
+  [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["count"])' "$DAEDALUS_HOME/state/refutations/unleased.json")" = 1 ]
 }
 
 # write_config_rerun <gate-lines> <rerun-lines> — gates and their gates_rerun_failed commands; the reviewer off.
