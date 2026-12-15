@@ -12,7 +12,7 @@
 #   core/lease.sh log                        (this session's log path for today; the number is reserved, never counted)
 #   core/lease.sh clean [--dry-run] [PATH ...]  (PROP-049: this window's scratch and build output, and nothing else)
 # A direct-call session (DIRECT_CALL_ID set — spec §4.8, a visitor) is refused
-# every command that changes state/leases/; list and status still work.
+# every command that changes state/leases/, and clean (it deletes); list and status still work.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 [ $# -ge 1 ] || die "usage: core/lease.sh <create|claim|alias|note|task|update|spawn|list|status|log|unpromoted|release|done|sweep|prime|rebase|split|adopt|clean> ..."

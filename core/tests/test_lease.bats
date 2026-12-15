@@ -2757,9 +2757,13 @@ CA() { CLAUDE_CODE_SESSION_ID=sA bash "$DAEDALUS_HOME/core/lease.sh" clean "$@";
 @test "PROP-049: clean refuses the scratch folder itself, a path that leaves it with ../, a symlink, a path through a symlink, the vault, the worktree root, a repo folder, and /tmp — each with its reason, nothing deleted" {
   clean_home
   mkdir -p "$BATS_TEST_TMPDIR/outside/keep"
-  ln -s "$H/worktrees/01/scratch/copy" "$H/worktrees/01/scratch/lnk"
+  # a link anywhere but in a scratch folder is refused: one carrying a build-output name in a checkout, and a
+  # window's scratch folder that is itself a link (a link IN a scratch folder is scratch: the next tests)
+  ln -s "$BATS_TEST_TMPDIR/outside" "$H/worktrees/01/thing/.pytest_cache"
+  mkdir -p "$H/worktrees/05"; ln -s "$BATS_TEST_TMPDIR/outside" "$H/worktrees/05/scratch"
   ln -s "$BATS_TEST_TMPDIR/outside" "$H/worktrees/01/scratch/out"
-  set -- "$H/worktrees/01/scratch" "$H/worktrees/01/scratch/copy/../../thing" "$H/worktrees/01/scratch/lnk" \
+  set -- "$H/worktrees/01/scratch" "$H/worktrees/01/scratch/copy/../../thing" "$H/worktrees/01/thing/.pytest_cache" \
+         "$H/worktrees/05/scratch" \
          "$H/worktrees/01/scratch/out/keep" "$H/vault" "$H/worktrees" "$H/worktrees/01" "$H/worktrees/01/thing" /tmp \
          "$H/worktrees/01/thing/a.txt" "$H/worktrees/01/nothing-here"
   # a dry run first: were any of these judged deletable, the real run below would not be reached
@@ -2772,7 +2776,8 @@ CA() { CLAUDE_CODE_SESSION_ID=sA bash "$DAEDALUS_HOME/core/lease.sh" clean "$@";
   for want in \
     "refused: $H/worktrees/01/scratch: that is the scratch folder itself; name what is inside it. Nothing was deleted for it." \
     "refused: $H/worktrees/01/scratch/copy/../../thing: it is not inside a window's worktree (worktrees/<NN>/<repo>/...). Nothing was deleted for it." \
-    "refused: $H/worktrees/01/scratch/lnk: it is a symlink; remove links by hand. Nothing was deleted for it." \
+    "refused: $H/worktrees/01/thing/.pytest_cache: it is a symlink; remove links by hand. Nothing was deleted for it." \
+    "refused: $H/worktrees/05/scratch: it is a symlink; remove links by hand. Nothing was deleted for it." \
     "refused: $H/worktrees/01/scratch/out/keep: it is outside" \
     "refused: $H/vault: it is outside" \
     "refused: $H/worktrees: it is not inside a window's worktree" \
@@ -2788,7 +2793,7 @@ CA() { CLAUDE_CODE_SESSION_ID=sA bash "$DAEDALUS_HOME/core/lease.sh" clean "$@";
     case "$p" in *nothing-here) continue ;; esac
     [ -e "$p" ] || { echo "gone: $p"; return 1; }
   done
-  [ -L "$H/worktrees/01/scratch/lnk" ]; [ -f "$H/worktrees/01/scratch/copy/big" ]; [ -d "$BATS_TEST_TMPDIR/outside/keep" ]
+  [ -L "$H/worktrees/01/thing/.pytest_cache" ]; [ -L "$H/worktrees/05/scratch" ]; [ -f "$H/worktrees/01/scratch/copy/big" ]; [ -d "$BATS_TEST_TMPDIR/outside/keep" ]
   [ -f "$H/worktrees/01/thing/a.txt" ]; [ -d "$H/vault/.git" ]
 }
 
@@ -2911,4 +2916,88 @@ assert [r for r in allow if "clean" in r] == ["Bash(core/lease.sh clean:*)"], al
 assert sorted(allow) == sorted(["Bash(core/lease.sh release:*)", "Bash(core/lease.sh clean:*)"]), allow
 PY
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "PROP-049 ruling: a link in a scratch folder is removed as a link — pointing at the vault, at a file outside the home, or at nothing — and its target is intact" {
+  clean_home
+  S="$H/worktrees/01/scratch"
+  printf 'keep\n' > "$BATS_TEST_TMPDIR/outfile"
+  ln -s "$H/vault" "$S/tovault"; ln -s "$BATS_TEST_TMPDIR/outfile" "$S/tofile"; ln -s "$BATS_TEST_TMPDIR/missing" "$S/dangling"
+  mkdir -p "$S/deep"; ln -s "$H/vault" "$S/deep/tovault"
+  run CA "$S/tovault" "$S/deep/tovault"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"deleted: $S/tovault (a link; its target was not touched)"*"deleted: $S/deep/tovault (a link; its target was not touched)"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ ! -L "$S/tovault" ]; [ -d "$H/vault/.git" ]
+  # with no path: every link left in the scratch folder goes as a link, and clean_window raises nothing
+  run CA --dry-run
+  case "$output" in *"would delete: $S/dangling (a link; its target would not be touched)"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -L "$S/dangling" ]
+  run CA
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"deleted: $S/dangling (a link; its target was not touched)"*"deleted: $S/tofile (a link; its target was not touched)"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -z "$(ls -A "$S")" ]; [ "$(cat "$BATS_TEST_TMPDIR/outfile")" = keep ]; [ -d "$H/vault/.git" ]; [ ! -e "$BATS_TEST_TMPDIR/missing" ]
+  S3="$H/worktrees/03/scratch"; ln -s "$H/vault" "$S3/tovault"
+  run python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1] + "/core"); import leaselib as L; print(L.clean_window(Path(sys.argv[1]), "03"))' "$H"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -L "$S3/tovault" ]; [ -d "$H/vault/.git" ]
+  # a link in the shared .claude/scratch too, by an operator shell
+  mkdir -p "$H/.claude/scratch"; ln -s "$H/vault" "$H/.claude/scratch/v"
+  run bash "$H/core/lease.sh" clean "$H/.claude/scratch/v"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -L "$H/.claude/scratch/v" ]; [ -d "$H/vault/.git" ]
+  # a link in another held window's scratch is still that window's
+  ln -s "$H/vault" "$H/worktrees/02/scratch/v"
+  run CA "$H/worktrees/02/scratch/v"
+  [ "$status" -eq 1 ]; case "$output" in *"window 02 holds that; only it may clean it"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -L "$H/worktrees/02/scratch/v" ]
+}
+
+@test "PROP-049 ruling: a direct-call visitor is refused clean, with and without a path, and nothing is deleted" {
+  clean_home
+  for args in "$H/worktrees/01/scratch/copy" "$H/worktrees/03/scratch/copy" ""; do
+    run env DIRECT_CALL_ID=dc1 CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean $args
+    [ "$status" -eq 1 ] || { echo "$args: $status $output"; return 1; }
+    case "$output" in *"a visiting session cannot clean anything in this home; the window's own session or the operator can run \`core/lease.sh clean\`."*) : ;; *) echo "$output"; return 1 ;; esac
+  done
+  [ -f "$H/worktrees/01/scratch/copy/big" ]; [ -f "$H/worktrees/03/scratch/copy/big" ]; [ -d "$H/worktrees/01/thing/.build" ]
+}
+
+@test "PROP-049 ruling: a window's build output costs a fixed number of git calls — 6 folders and 60 cost the same, and the tracked ones stay" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  mkbuild() {   # mkbuild <from> <to>: d<i>/__pycache__/x.pyc; every tenth holds a tracked file too
+    local i
+    for i in $(seq "$1" "$2"); do
+      mkdir -p "$W/d$i/__pycache__"; printf 'c\n' > "$W/d$i/__pycache__/x.pyc"
+      if [ $((i % 10)) -eq 0 ]; then printf 't\n' > "$W/d$i/__pycache__/kept.txt"; git -C "$W" add -f "d$i/__pycache__/kept.txt"; fi
+    done
+  }
+  G="$(count_git)"
+  mkbuild 1 6
+  GIT_LOG="$BATS_TEST_TMPDIR/git6.log" PATH="$G:$PATH" run CA
+  [ -f "$BATS_TEST_TMPDIR/git6.log" ] || { echo "the counting git was not used: $output"; return 1; }
+  n6="$(wc -l < "$BATS_TEST_TMPDIR/git6.log" | tr -d ' ')"
+  for i in 1 2 3 4 5 6; do [ ! -e "$W/d$i/__pycache__" ] || { echo "d$i left: $output"; return 1; }; done
+  mkbuild 11 70
+  # the same two checkouts as the first run: thing, and the nested sub with one folder
+  mkdir -p "$W/sub/__pycache__"; printf 'c\n' > "$W/sub/__pycache__/m.pyc"
+  GIT_LOG="$BATS_TEST_TMPDIR/git60.log" PATH="$G:$PATH" run CA
+  n60="$(wc -l < "$BATS_TEST_TMPDIR/git60.log" | tr -d ' ')"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }       # the tracked folders are refused and named
+  [ "$n6" -eq "$n60" ] || { echo "git calls: $n6 for 6 folders, $n60 for 60"; cat "$BATS_TEST_TMPDIR/git60.log"; return 1; }
+  [ "$n60" -le 4 ] || { echo "$n60 git calls for two checkouts"; cat "$BATS_TEST_TMPDIR/git60.log"; return 1; }
+  for i in $(seq 11 70); do
+    if [ $((i % 10)) -eq 0 ]; then
+      [ -f "$W/d$i/__pycache__/kept.txt" ] && [ -f "$W/d$i/__pycache__/x.pyc" ] || { echo "tracked d$i lost"; return 1; }
+      case "$output" in *"refused: $W/d$i/__pycache__: git tracks files in it"*) : ;; *) echo "d$i not named: $output"; return 1 ;; esac
+    else
+      [ ! -e "$W/d$i/__pycache__" ] || { echo "d$i left: $output"; return 1; }
+    fi
+  done
+  # a checkout git cannot answer for keeps every candidate, and says why
+  mkdir -p "$W/d99/__pycache__"; printf 'c\n' > "$W/d99/__pycache__/x.pyc"
+  GIT_LOG="$BATS_TEST_TMPDIR/gitf.log" FAKE_GIT_FAIL_ON=ls-files FAKE_GIT_FAIL_IN=/thing PATH="$G:$PATH" run CA
+  [ "$status" -eq 1 ]
+  case "$output" in *"refused: $W/d99/__pycache__: git could not say whether it tracks anything here"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$W/d99/__pycache__/x.pyc" ]
 }
