@@ -4421,6 +4421,7 @@ CLEAN_SYMLINK = "it is a symlink; remove links by hand"
 CLEAN_ITSELF = "that is the scratch folder itself; name what is inside it"
 CLEAN_NOT_IN_TREE = "it is not inside a window's worktree (worktrees/<NN>/<repo>/...)"
 CLEAN_HELD = "window %s holds that; only it may clean it"
+CLEAN_IN_GIT = "it is inside a git folder"
 CLEAN_USAGE = "usage: core/lease.sh clean [--dry-run] [PATH ...]"
 CLEAN_VISITOR = ("This is a direct-call session (a visitor), and a visiting session cannot clean anything in this "
                  "home; the window's own session or the operator can run `core/lease.sh clean`.")
@@ -4447,6 +4448,30 @@ def scratch_dir(root: Path, nn: Optional[str]) -> Path:
     return root / "worktrees" / nn / "scratch"
 
 
+def _block_list(root: Path) -> bool:
+    """config.yaml writes leases.build_output as a YAML block list (`build_output:` with nothing after it, then
+    `- name` lines): lib.sh cfg reads an empty value and the defaults were used without a word (round 2, ruling 5).
+    The file is the one lib.sh reads (DAEDALUS_CONFIG, else config.yaml in the home); only read."""
+    path = os.environ.get("DAEDALUS_CONFIG") or str(root / "config.yaml")
+    try:
+        lines = Path(path).read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    block = False
+    for i, line in enumerate(lines):
+        if re.match(r"^leases:\s*(#.*)?$", line):
+            block = True
+        elif re.match(r"^[^\s#]", line):
+            block = False
+        elif block and re.match(r"^\s+build_output:\s*(#.*)?$", line):
+            for nxt in lines[i + 1:]:
+                if not nxt.strip() or nxt.strip().startswith("#"):
+                    continue
+                return bool(re.match(r"^\s+-(\s|$)", nxt))
+            return False
+    return False
+
+
 def build_output_names(root: Path) -> List[str]:
     """The folder names the cleaner takes as build output: config leases.build_output, comma separated; by default
     .build, __pycache__ and .pytest_cache. A name holding a slash, or .git or scratch, is refused naming the key:
@@ -4456,7 +4481,7 @@ def build_output_names(root: Path) -> List[str]:
     does not."""
     raw = v._lib(root, "cfg %s 2>/dev/null || true" % BUILD_OUTPUT_KEY).strip()
     names = [n.strip() for n in raw.split(",")] if raw else []
-    if any(c in raw for c in "[]'\"") or any(re.search(r"\s", n) for n in names):
+    if any(c in raw for c in "[]'\"") or any(re.search(r"\s", n) for n in names) or (not raw and _block_list(root)):
         raise Refused("config %s must be a comma-separated list of folder names, written like "
                       "`build_output: %s` (got: %s). Fix %s in config.yaml."
                       % (BUILD_OUTPUT_KEY, ", ".join(BUILD_OUTPUT_DEFAULT), raw, BUILD_OUTPUT_KEY))
@@ -4520,13 +4545,14 @@ def _strictly_inside(path: Path, base: Path) -> bool:
     return path != base
 
 
-def _repo_inside(folder: Path) -> Optional[str]:
-    """The first .git under <folder>, relative to it, or None: a repository there holds work the git above cannot
-    see (its outer repository ignores it), so its folder is not build output whatever its name."""
-    for dirpath, dirnames, filenames in os.walk(str(folder), followlinks=False):
-        if ".git" in dirnames or ".git" in filenames:
-            return os.path.relpath(os.path.join(dirpath, ".git"), str(folder))
-    return None
+def _in_git_folder(base: Path, real: Path) -> bool:
+    """A component of <real> below the home is .git, in any case (round 2, ruling 3: `clean <clone>/.git/objects/
+    __pycache__` showed "would delete"; a repository's own folder is never scratch or build output)."""
+    try:
+        parts = real.relative_to(base).parts
+    except ValueError:
+        return False
+    return any(p.casefold() == ".git" for p in parts)
 
 
 def _clean_git(repo: Path, *args: str) -> Tuple[int, str]:
@@ -4556,9 +4582,9 @@ class _TrackedIndex:
     1: the explicit route asked git from the folder's parent and missed a .Build tracked under another case and a
     file the outer checkout tracks under a later `git init`). A candidate is tracked when ANY git checkout that
     encloses it and lies inside the window's folder, worktrees/<NN>/, lists a path at or under it. Each checkout
-    is read once per run — `git rev-parse --show-toplevel`, which must name the checkout itself, then one
-    `git ls-files -z` with no pathspec — so the git calls are bounded by the checkouts, not the folders (ruling 3,
-    round 0). ls-files takes no pathspec from a file (git 2.54 has no --pathspec-from-file), so the whole index is
+    is read once per run — `git rev-parse --show-toplevel` (with HEAD's tree), which must name the checkout
+    itself, one `git ls-files -z` with no pathspec, and `git ls-tree -r` of HEAD's tree — so the git calls are bounded by the checkouts, not the folders (ruling 3,
+    round 0; three since round 2: HEAD's tree too). ls-files takes no pathspec from a file (git 2.54 has no --pathspec-from-file), so the whole index is
     read once and matched here. A checkout git cannot read keeps every candidate in it, with the reason."""
 
     def __init__(self) -> None:
@@ -4567,23 +4593,42 @@ class _TrackedIndex:
     def _checkout(self, checkout: Path) -> Tuple[Optional[set], str]:
         key = str(checkout)
         if key not in self.read:
-            code, out = _clean_git(checkout, "rev-parse", "--show-toplevel")
-            if code != 0 or not out.strip():
-                self.read[key] = (None, "git could not say whether it tracks anything here")
-            elif Path(out.strip()).resolve() != checkout:
-                self.read[key] = (None, "git does not know %s as a checkout of its own" % checkout)
-            else:
-                code, out = _clean_git(checkout, "ls-files", "-z")
-                if code != 0:
-                    self.read[key] = (None, "git could not say whether it tracks anything here")
-                else:
-                    prefixes = set()
-                    for entry in out.split("\0"):
-                        parts = _path_key(entry).split("/") if entry else []
-                        for i in range(1, len(parts) + 1):
-                            prefixes.add("/".join(parts[:i]))
-                    self.read[key] = (prefixes, "")
+            self.read[key] = self._read(checkout)
         return self.read[key]
+
+    @staticmethod
+    def _read(checkout: Path) -> Tuple[Optional[set], str]:
+        """Three git calls (round 2, ruling 2: a checkout with no index file was judged untracked — ls-files exits 0
+        listing nothing — and a .build holding a committed file showed "would delete"; a path counts as tracked
+        when it is in the index OR in HEAD's tree). One rev-parse answers the toplevel and HEAD's tree: exit 0 with
+        both; exit 1 with the toplevel alone is a checkout with no commit yet — no HEAD tree, not an error."""
+        cannot: Tuple[Optional[set], str] = (None, "git could not say whether it tracks anything here")
+        code, out = _clean_git(checkout, "rev-parse", "--show-toplevel", "--verify", "-q", "HEAD^{tree}")
+        lines = out.splitlines()
+        if code not in (0, 1) or not lines or not lines[0].strip():
+            return cannot
+        if Path(lines[0].strip()).resolve() != checkout:
+            return None, "git does not know %s as a checkout of its own" % checkout
+        tree = lines[1].strip() if code == 0 and len(lines) > 1 else ""
+        if code == 0 and not tree:
+            return cannot
+        listings = []
+        code, out = _clean_git(checkout, "ls-files", "-z")
+        if code != 0:
+            return cannot
+        listings.append(out)
+        if tree:
+            code, out = _clean_git(checkout, "ls-tree", "-r", "-z", "--name-only", tree)
+            if code != 0:
+                return cannot
+            listings.append(out)
+        prefixes = set()
+        for listing in listings:
+            for entry in listing.split("\0"):
+                parts = _path_key(entry).split("/") if entry else []
+                for i in range(1, len(parts) + 1):
+                    prefixes.add("/".join(parts[:i]))
+        return prefixes, ""
 
     def why_kept(self, cand: Path, window: Path) -> Optional[str]:
         """None when no enclosing checkout tracks anything at or under <cand> (a real path strictly inside
@@ -4627,6 +4672,8 @@ def _judge(base: Path, real: Path, names: List[str],
     routes judge through here, so their checks cannot drift apart. Takes no lock."""
     shared = base / ".claude" / "scratch"
     trees = base / "worktrees"
+    if _in_git_folder(base, real):
+        return None, CLEAN_IN_GIT, None
     if real == shared:
         return None, CLEAN_ITSELF, None
     if _strictly_inside(real, shared):
@@ -4649,9 +4696,9 @@ def _judge(base: Path, real: Path, names: List[str],
         return None, ("inside a worktree only build output may go: a folder named " + ", ".join(sorted(names))), None
     if not real.is_dir():
         return None, "it is not a folder", None
-    inner = _repo_inside(real)
-    if inner:
-        return None, "a git repository is inside it (%s); that is work, not build output" % inner, None
+    # round 2, ruling 1: a repository inside an untracked build-output folder does not keep it — the field case is a
+    # Swift .build holding checkouts/<package>/.git for every dependency, which a build tool made and nobody works
+    # in; refusing it meant the folder this release was written for could never be cleaned. The line counts them.
     why = index.why_kept(real, trees / nn)
     if why:
         return None, why, None
@@ -4679,6 +4726,8 @@ def _locate(root: Path, raw: str, names: List[str],
         # v0.13.3 task review (ruling 2): a link left in a scratch folder made every later cleanup fail on it; the
         # link itself is scratch. os.unlink removes the link and never its target.
         folder = given.parent.resolve()
+        if _in_git_folder(base, folder / given.name):
+            return None, CLEAN_IN_GIT, None, None
         inside, nn = _scratch_owner(base, folder)
         if not inside:
             return None, CLEAN_SYMLINK, None, None
@@ -4756,33 +4805,101 @@ def _open_dirs(base: Path, parts: Tuple[str, ...]) -> int:
         raise
 
 
-def _remove_entry(dir_fd: int, name: str) -> int:
-    """Remove <name> inside the open folder <dir_fd>, bottom-up through descriptors, never following a link: (the
-    bytes it took). Raises OSError on the first entry that will not go."""
-    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    total = getattr(st, "st_blocks", 0) * 512 if hasattr(st, "st_blocks") else st.st_size
+CLEAN_FOREIGN = "a folder inside it is on another disk or volume: %s; unmount it or remove it by hand"
+
+
+def _used(st: os.stat_result) -> int:
+    blocks = getattr(st, "st_blocks", None)
+    return blocks * 512 if blocks is not None else st.st_size
+
+
+def _foreign_seam() -> Optional[str]:
+    """Test knob, LEASE_TEST_CLEAN_FOREIGN=<relative path>: the device checks treat the folder at that path inside a
+    target as one on another disk or volume (a test cannot mount a volume). It can only make the cleaner refuse or
+    keep more, never delete more."""
+    val = os.environ.get("LEASE_TEST_CLEAN_FOREIGN")
+    return os.path.normpath(val) if val else None
+
+
+def _survey(parent_fd: int, name: str) -> Tuple[Optional[str], int]:
+    """Before a target moves (task review, round 2): walk it through descriptors, never following a link, and
+    return (the first folder inside it, relative to it, whose device is not the target's own — a mounted disk or
+    volume — or None; the number of .git entries inside it, the dependency checkouts a build tool made). The review
+    attached a disk image inside scratch/m: the whole of m was renamed into the quarantine, the delete walked into
+    the volume and unlinked its file, and the volume could then be unmounted only by device. Descriptors held open:
+    one per level of depth."""
+    st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     if not stat.S_ISDIR(st.st_mode):
-        os.unlink(name, dir_fd=dir_fd)
-        return total
-    fd = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
+        return None, 0
+    seam = _foreign_seam()
+    counted = [0]
+
+    def walk(fd: int, rel: str, dev: int) -> Optional[str]:
+        with os.scandir(fd) as it:
+            names = [e.name for e in it]
+        for n in names:
+            s = os.stat(n, dir_fd=fd, follow_symlinks=False)
+            if n == ".git":
+                counted[0] += 1
+            if not stat.S_ISDIR(s.st_mode):
+                continue
+            r = n if not rel else rel + "/" + n
+            if s.st_dev != dev or r == seam:
+                return r
+            cfd = os.open(n, _DIR_FLAGS, dir_fd=fd)
+            try:
+                if os.fstat(cfd).st_dev != dev:
+                    return r
+                hit = walk(cfd, r, dev)
+            finally:
+                os.close(cfd)
+            if hit:
+                return hit
+        return None
+
+    top = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
     try:
-        for _, dirs, files, rfd in os.fwalk(".", topdown=False, dir_fd=fd, follow_symlinks=False):
-            for f in files:
-                s = os.stat(f, dir_fd=rfd, follow_symlinks=False)
-                total += s.st_blocks * 512 if hasattr(s, "st_blocks") else s.st_size
-                os.unlink(f, dir_fd=rfd)
-            for d in dirs:
-                s = os.stat(d, dir_fd=rfd, follow_symlinks=False)
-                total += s.st_blocks * 512 if hasattr(s, "st_blocks") else s.st_size
-                # fwalk lists a link to a folder among the folders and never enters it: it goes as a link
-                if stat.S_ISLNK(s.st_mode):
-                    os.unlink(d, dir_fd=rfd)
-                else:
-                    os.rmdir(d, dir_fd=rfd)
+        return walk(top, "", os.fstat(top).st_dev), counted[0]
     finally:
-        os.close(fd)
-    os.rmdir(name, dir_fd=dir_fd)
-    return total
+        os.close(top)
+
+
+def _remove_entry(dir_fd: int, name: str) -> Tuple[int, List[str]]:
+    """Remove <name> inside the open folder <dir_fd>, bottom-up through descriptors, never following a link: (the
+    bytes it took, the folders kept). The second line behind _survey (task review, round 2): a folder whose device
+    is not the device of the folder holding <name> — the quarantine — is never entered or deleted; it is kept, named
+    relative to <name> ("." for <name> itself), and the folders above it stay. Raises OSError on the first entry
+    that will not go. Descriptors held open: one per level of depth."""
+    dev = os.fstat(dir_fd).st_dev
+    seam = _foreign_seam()
+    kept: List[str] = []
+
+    def rm(pfd: int, n: str, rel: str) -> int:
+        st = os.stat(n, dir_fd=pfd, follow_symlinks=False)
+        size = _used(st)
+        if not stat.S_ISDIR(st.st_mode):
+            os.unlink(n, dir_fd=pfd)        # a file, or a link (to a folder or not): removed as what it is
+            return size
+        if st.st_dev != dev or (rel and rel == seam):
+            kept.append(rel or ".")
+            return 0
+        fd = os.open(n, _DIR_FLAGS, dir_fd=pfd)
+        before = len(kept)
+        try:
+            if os.fstat(fd).st_dev != dev:
+                kept.append(rel or ".")
+                return 0
+            with os.scandir(fd) as it:
+                names = [e.name for e in it]
+            for c in names:
+                size += rm(fd, c, c if not rel else rel + "/" + c)
+        finally:
+            os.close(fd)
+        if len(kept) == before:
+            os.rmdir(n, dir_fd=pfd)
+        return size
+
+    return rm(dir_fd, name, ""), kept
 
 
 class _Quarantine:
@@ -4808,22 +4925,30 @@ class _Quarantine:
     def path(self) -> Path:
         return self.base / "state" / self.name
 
-    def take(self, target: Path, seen: Optional[os.stat_result]) -> Optional[str]:
-        """Rename <target> (a path under the home, checked) into the quarantine: its name there, or None when it
-        is gone. Refused when a folder on the way is a link or not a folder, when it is no longer what its check
-        saw (<seen>), or when the rename would cross filesystems."""
+    def take(self, target: Path, seen: Optional[os.stat_result],
+             survey: bool = True) -> Tuple[Optional[str], int]:
+        """Rename <target> (a path under the home, checked) into the quarantine: (its name there, or None when it is
+        gone; the dependency checkouts it held). Refused when a folder on the way is a link or not a folder, when
+        it is no longer what its check saw (<seen>), when a folder inside it is on another disk or volume (survey),
+        or when the rename would cross filesystems. The name there is a counter alone (round 2, ruling 4: a name of
+        252 bytes or more with a prefix passed the filesystem's limit, and could never be cleaned)."""
         rel = target.relative_to(self.base).parts
         parent_fd = _open_dirs(self.base, rel[:-1])
         try:
             try:
                 now = os.stat(rel[-1], dir_fd=parent_fd, follow_symlinks=False)
             except FileNotFoundError:
-                return None
+                return None, 0
             if seen is None or (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino):
                 raise Refused(CLEAN_CHANGED)
+            ngit = 0
+            if survey and not stat.S_ISLNK(now.st_mode):
+                foreign, ngit = _survey(parent_fd, rel[-1])
+                if foreign:
+                    raise Refused(CLEAN_FOREIGN % foreign)
             self._open()
             self.n += 1
-            qname = "%03d-%s" % (self.n, rel[-1])
+            qname = "%03d" % self.n
             try:
                 os.rename(rel[-1], qname, src_dir_fd=parent_fd, dst_dir_fd=self.fd)
             except OSError as e:
@@ -4831,11 +4956,11 @@ class _Quarantine:
                     raise Refused("it is on another filesystem from the home's state folder, where deletes are "
                                   "staged, so it was not moved")
                 raise
-            return qname
+            return qname, ngit
         finally:
             os.close(parent_fd)
 
-    def destroy(self, qname: str) -> int:
+    def destroy(self, qname: str) -> Tuple[int, List[str]]:
         return _remove_entry(self.fd, qname)
 
     def close(self) -> None:
@@ -4853,11 +4978,13 @@ class _Quarantine:
 
 def quarantine(root: Path, path: Path) -> Optional[Path]:
     """Move <path> (inside the home) aside, in one rename through open folders, into a new private quarantine
-    folder, state/.cleaning-<pid>-<id>/, and return where it went (state/.cleaning-…/001-<name>); None when <path>
-    does not exist. The rename-first step for a caller inside a hook's time budget: what it returns is deleted
-    later (shutil.rmtree on that path, or the next sweep), and the folder is left for it. Raises Refused when a
-    folder on the way is a link or not a folder, when <path> is not inside the home, or when the rename would cross
-    filesystems. No lock, no check of what <path> is: the caller has judged it."""
+    folder, and return where it went: <home>/state/.cleaning-<pid>-<id>/001. None when <path> does not exist. The
+    rename-first step for a caller inside a hook's time budget; what it returns is deleted later with
+    purge_quarantine (through descriptors — never a path-based delete, which would reopen the race one level up),
+    and the folder is left for it. Raises Refused when a folder on the way is a link or not a folder, when <path>
+    is not inside the home, or when the rename would cross filesystems. It does not survey what it moves (it moves,
+    and a mount moves with its folder); purge_quarantine never deletes inside another disk or volume. No lock, no
+    check of what <path> is: the caller has judged it."""
     base = root.resolve()
     path = Path(os.path.abspath(str(path)))
     if not _strictly_inside(path, base):
@@ -4865,7 +4992,7 @@ def quarantine(root: Path, path: Path) -> Optional[Path]:
     q = _Quarantine(base)
     qname: Optional[str] = None
     try:
-        qname = q.take(path, _lstat(path))
+        qname, _ = q.take(path, _lstat(path), survey=False)
         return None if qname is None else q.path / qname
     finally:
         if q.fd is not None:
@@ -4879,6 +5006,77 @@ def quarantine(root: Path, path: Path) -> Optional[Path]:
                     pass
             os.close(q.state_fd)
             q.state_fd = None
+
+
+QUARANTINE_RE = re.compile(r"\.cleaning-([0-9]+)-[0-9a-f]+")
+
+
+def purge_quarantine(root: Path, entry: Path) -> int:
+    """Delete <entry> — a quarantine folder, state/.cleaning-<pid>-<id>, or one entry in it — through descriptors:
+    state/ and the quarantine folder are opened without following a link, and the entry is removed bottom-up
+    (_remove_entry), never entering another disk or volume. The quarantine folder goes too once empty. Returns the
+    bytes freed; 0 when the entry is already gone. Raises Refused when <entry> is not in a quarantine folder, when
+    state/ or the folder is a link, or — after deleting the rest — naming each folder kept on another disk or
+    volume."""
+    base = root.resolve()
+    entry = Path(os.path.abspath(str(entry)))
+    try:
+        parts = entry.relative_to(base / "state").parts
+    except ValueError:
+        parts = ()
+    if not 1 <= len(parts) <= 2 or not QUARANTINE_RE.fullmatch(parts[0]):
+        raise Refused("%s is not a quarantine folder (state/.cleaning-<pid>-<id>) or an entry in one" % entry)
+    state_fd = _open_dirs(base, ("state",))
+    kept: List[str] = []
+    total = 0
+    try:
+        try:
+            qfd = os.open(parts[0], _DIR_FLAGS, dir_fd=state_fd)
+        except FileNotFoundError:
+            return 0
+        except OSError:
+            raise Refused(CLEAN_LINK_ON_WAY % (base / "state" / parts[0]))
+        try:
+            names = [parts[1]] if len(parts) == 2 else sorted(e.name for e in os.scandir(qfd))
+            for n in names:
+                try:
+                    got, k = _remove_entry(qfd, n)
+                except FileNotFoundError:
+                    continue
+                total += got
+                kept += [n if r == "." else n + "/" + r for r in k]
+        finally:
+            os.close(qfd)
+        try:
+            os.rmdir(parts[0], dir_fd=state_fd)
+        except OSError:
+            pass                          # not empty: another entry, or what was kept
+    finally:
+        os.close(state_fd)
+    if kept:
+        raise Refused("kept %s in %s: on another disk or volume; unmount it or remove it by hand"
+                      % (", ".join(kept), base / "state" / parts[0]))
+    return total
+
+
+def leftover_quarantines(root: Path) -> List[Path]:
+    """The quarantine folders, state/.cleaning-<pid>-<id>, whose process is gone (the pid in the name is not alive):
+    a run cut off between its rename and its delete left them. A link is never listed; nothing when state/ is a
+    link. A pid reused by another process keeps its folder listed as owned, which only waits longer."""
+    d = root.resolve() / "state"
+    if d.is_symlink():
+        return []
+    try:
+        entries = sorted(d.iterdir())
+    except OSError:
+        return []
+    out = []
+    for p in entries:
+        m = QUARANTINE_RE.fullmatch(p.name)
+        if not m or p.is_symlink() or not p.is_dir() or pid_alive(m.group(1)):
+            continue
+        out.append(p)
+    return out
 
 
 CLEAN_TEST_WAIT_SECS = 2.0
@@ -4903,19 +5101,50 @@ def _refused_line(path: object, why: str) -> str:
     return "refused: %s: %s. Nothing was deleted for it." % (path, why)
 
 
+def _is_build(base: Path, real: Path) -> bool:
+    """A build-output folder (worktrees/<NN>/<repo>/…), as opposed to something in a scratch folder."""
+    return _strictly_inside(real, base / "worktrees") and not _scratch_owner(base, real)[0]
+
+
 def _clean_one(real: Path, seen: Optional[os.stat_result], dry: bool, lines: list,
                q: "_Quarantine") -> Tuple[int, bool]:
     """(bytes freed, or that would be; False when it was refused or failed), its line appended. Measured in the
-    quarantine, after the rename."""
+    quarantine, after the rename. A build-output folder's line counts the dependency checkouts it held (round 2,
+    ruling 1: a Swift package's .build holds a .git for each)."""
     link = seen is not None and stat.S_ISLNK(seen.st_mode)
+    build = not link and _is_build(q.base, real)
+
+    def words(n: int, ngit: int, future: bool) -> str:
+        if link:
+            return "a link; its target %s" % ("would not be touched" if future else "was not touched")
+        if build and ngit:
+            return "%s, including %s" % (size_words(n), _plural(ngit, "dependency checkout"))
+        return size_words(n)
+
     if dry:
+        # the same device check as the delete, read through open folders: a dry run says what the delete would do
+        rel = real.relative_to(q.base).parts
+        try:
+            pfd = _open_dirs(q.base, rel[:-1])
+            try:
+                foreign, ngit = (None, 0) if link else _survey(pfd, rel[-1])
+            finally:
+                os.close(pfd)
+        except Refused as e:
+            lines.append(_refused_line(real, str(e)))
+            return 0, False
+        except OSError as e:
+            lines.append("failed: %s: %s. Nothing was deleted for it." % (real, e.strerror or e))
+            return 0, False
+        if foreign:
+            lines.append(_refused_line(real, CLEAN_FOREIGN % foreign))
+            return 0, False
         n = tree_bytes(real)
-        lines.append("would delete: %s (%s)" % (real, "a link; its target would not be touched" if link
-                                                 else size_words(n)))
+        lines.append("would delete: %s (%s)" % (real, words(n, ngit, True)))
         return n, True
     _test_wait_between()
     try:
-        qname = q.take(real, seen)
+        qname, ngit = q.take(real, seen)
     except Refused as e:
         lines.append(_refused_line(real, str(e)))
         return 0, False
@@ -4926,11 +5155,15 @@ def _clean_one(real: Path, seen: Optional[os.stat_result], dry: bool, lines: lis
         lines.append(_refused_line(real, CLEAN_CHANGED))
         return 0, False
     try:
-        n = q.destroy(qname)
+        n, kept = q.destroy(qname)
     except OSError as e:
         lines.append("failed: %s: %s. What is left is in %s." % (real, e.strerror or e, q.path / qname))
         return 0, False
-    lines.append("deleted: %s (%s)" % (real, "a link; its target was not touched" if link else size_words(n)))
+    if kept:
+        lines.append("failed: %s: kept %s, on another disk or volume; unmount it or remove it by hand. What is left "
+                     "is in %s." % (real, ", ".join(kept), q.path / qname))
+        return n, False
+    lines.append("deleted: %s (%s)" % (real, words(n, ngit, False)))
     return n, True
 
 

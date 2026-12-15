@@ -2801,13 +2801,12 @@ CA() { CLAUDE_CODE_SESSION_ID=sA bash "$DAEDALUS_HOME/core/lease.sh" clean "$@";
   clean_home
   W="$H/worktrees/01/thing"
   mkdir -p "$W/__pycache__"; printf 't\n' > "$W/__pycache__/kept.txt"; git -C "$W" add -f __pycache__/kept.txt
-  # a repository inside a build-output folder holds work git above it cannot see
-  git init -q "$W/.pytest_cache/repo"; printf 'w\n' > "$W/.pytest_cache/repo/w.txt"
-  run CA "$W/__pycache__" "$W/.pytest_cache"
+  run CA "$W/__pycache__"
   [ "$status" -eq 1 ] || { echo "$output"; return 1; }
   case "$output" in *"refused: $W/__pycache__: git tracks files in it; that is work, not build output. Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
-  case "$output" in *"refused: $W/.pytest_cache: a git repository is inside it (repo/.git); that is work, not build output. Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
-  [ -f "$W/__pycache__/kept.txt" ]; [ -f "$W/.pytest_cache/repo/w.txt" ]
+  [ -f "$W/__pycache__/kept.txt" ]
+  # (round 2, ruling 1: a repository inside an untracked build-output folder no longer keeps it — a dependency
+  # checkout a build tool made; the round-2 test below covers it)
 }
 
 @test "clean refuses another held window's scratch, and allows a window with no lease" {
@@ -2989,7 +2988,8 @@ PY
   n60="$(wc -l < "$G/log" | tr -d ' ')"; rm "$G/log"
   [ "$status" -eq 1 ] || { echo "$output"; return 1; }       # the tracked folders are refused and named
   [ "$n6" -eq "$n60" ] || { echo "git calls: $n6 for 6 folders, $n60 for 60"; return 1; }
-  [ "$n60" -le 4 ] || { echo "$n60 git calls for two checkouts"; return 1; }
+  # round 2, ruling 2: three calls per checkout — rev-parse (toplevel and HEAD's tree), ls-files, ls-tree
+  [ "$n60" -le 6 ] || { echo "$n60 git calls for two checkouts"; return 1; }
   for i in $(seq 11 70); do
     if [ $((i % 10)) -eq 0 ]; then
       [ -f "$W/d$i/__pycache__/kept.txt" ] && [ -f "$W/d$i/__pycache__/x.pyc" ] || { echo "tracked d$i lost"; return 1; }
@@ -3145,7 +3145,7 @@ print(L.quarantine(root, root / "worktrees/01/scratch/none-such"))
 PY
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   q="$(printf '%s\n' "$output" | sed -n 1p)"
-  case "$q" in "$H/state/.cleaning-"*/001-copy) : ;; *) echo "$output"; return 1 ;; esac
+  case "$q" in "$H/state/.cleaning-"*/001) : ;; *) echo "$output"; return 1 ;; esac
   [ -f "$q/big" ]; [ ! -e "$S/copy" ]; [ "$(printf '%s\n' "$output" | sed -n 2p)" = None ]
   mkdir -p "$BATS_TEST_TMPDIR/v/x"; mv "$S" "$S.gone"; ln -s "$BATS_TEST_TMPDIR/v" "$S"
   run python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1] + "/core"); import leaselib as L; L.quarantine(Path(sys.argv[1]), Path(sys.argv[1]) / "worktrees/01/scratch/x")' "$H"
@@ -3172,4 +3172,138 @@ PY
     case "$output" in *"leases.build_output"*"comma-separated"*"build_output: .build, __pycache__, .pytest_cache"*) : ;; *) echo "$val: $output"; return 1 ;; esac
     [ -d "$H/worktrees/01/thing/.build" ]
   done
+}
+
+# --- v0.13.3 task review, round 2 --------------------------------------------------------------------------------
+@test "round 2: a target holding a folder on another disk or volume is refused before anything moves; the delete itself keeps such a folder (LEASE_TEST_CLEAN_FOREIGN stands in for a mount)" {
+  clean_home
+  S="$H/worktrees/01/scratch"
+  mkdir -p "$S/m/mnt"; printf 'k\n' > "$S/m/mnt/keep.txt"; printf 'o\n' > "$S/m/other"
+  run env LEASE_TEST_CLEAN_FOREIGN=mnt CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean "$S/m"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $S/m: a folder inside it is on another disk or volume: mnt; unmount it or remove it by hand. Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$S/m/mnt/keep.txt" ]; [ -f "$S/m/other" ]
+  [ -z "$(ls -A "$H/state" | grep -- '\.cleaning-' || true)" ] || { ls -A "$H/state"; return 1; }
+  # the window route refuses it the same way
+  run env LEASE_TEST_CLEAN_FOREIGN=mnt CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean
+  [ "$status" -eq 1 ]; case "$output" in *"$S/m: a folder inside it is on another disk or volume: mnt"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$S/m/mnt/keep.txt" ]
+  # the second line: moved aside unchecked (quarantine judges nothing), its delete keeps the foreign folder and says so
+  run env LEASE_TEST_CLEAN_FOREIGN=mnt python3 - "$H" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+q = L.quarantine(root, root / "worktrees/01/scratch/m")
+try:
+    L.purge_quarantine(root, q)
+    print("purged all")
+except L.Refused as e:
+    print("kept: %s" % e)
+print(q)
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"kept: "*"mnt"*"another disk or volume"*) : ;; *) echo "$output"; return 1 ;; esac
+  q="$(printf '%s\n' "$output" | tail -1)"
+  [ -f "$q/mnt/keep.txt" ]; [ ! -e "$q/other" ]
+}
+
+@test "round 2: the field case — a .build holding dependency checkouts (a .git each) is deleted, and the line counts them; a tracked file in it still keeps it" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  for dep in alpha beta; do
+    git init -q "$W/.build/checkouts/$dep"; printf 'd\n' > "$W/.build/checkouts/$dep/d.swift"
+    git -C "$W/.build/checkouts/$dep" add -A; git -C "$W/.build/checkouts/$dep" -c user.email=t@x -c user.name=t commit -q -m dep
+  done
+  run CA --dry-run "$W/.build"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  run CA "$W/.build"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"deleted: $W/.build ("*" MB, including 2 dependency checkouts)"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ ! -e "$W/.build" ]
+  # the window route, one checkout: singular
+  git init -q "$W/sub/.build/checkouts/gamma"
+  run CA
+  case "$output" in *"deleted: $W/sub/.build ("*" MB, including 1 dependency checkout)"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ ! -e "$W/sub/.build" ]
+  # a tracked file beside a dependency checkout still keeps the folder
+  git init -q "$W/.build/checkouts/delta"; printf 't\n' > "$W/.build/t"; git -C "$W" add -f .build/t
+  run CA "$W/.build"
+  [ "$status" -eq 1 ]; case "$output" in *"refused: $W/.build: git tracks files in it"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$W/.build/t" ]
+}
+
+@test "round 2: a checkout with no index file still keeps a .build holding a committed file — HEAD's tree counts as tracked, on both routes" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  printf 't\n' > "$W/.build/t"; git -C "$W" add -f .build/t; git -C "$W" -c user.email=t@x -c user.name=t commit -q -m "commit a build file"
+  rm "$(git -C "$W" rev-parse --path-format=absolute --git-path index)"
+  run CA --dry-run "$W/.build"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $W/.build: git tracks files in it"*) : ;; *) echo "$output"; return 1 ;; esac
+  run CA
+  case "$output" in *"refused: $W/.build: git tracks files in it"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$W/.build/t" ]; [ -f "$W/.build/x/o" ]
+}
+
+@test "round 2: a path with a .git component is refused on both routes" {
+  clean_home
+  S="$H/worktrees/01/scratch"; W="$H/worktrees/01/thing"
+  git init -q "$S/clone"; mkdir -p "$S/clone/.git/objects/__pycache__"
+  # a repository whose .git folder is inside the window's checkout (a later git init beside the worktree's files)
+  git init -q "$W/inner"; G="$W/inner/.git"; mkdir -p "$G/x/__pycache__"; printf 'c\n' > "$G/x/__pycache__/c.pyc"
+  run CA --dry-run "$S/clone/.git/objects/__pycache__" "$S/clone/.git" "$G/x/__pycache__"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"would delete"*) echo "$output"; return 1 ;; *) : ;; esac
+  case "$output" in *"refused: $S/clone/.git/objects/__pycache__: it is inside a git folder."*"refused: $S/clone/.git: it is inside a git folder."*"refused: $G/x/__pycache__: it is inside a git folder."*) : ;; *) echo "$output"; return 1 ;; esac
+  run CA
+  [ -f "$G/x/__pycache__/c.pyc" ]
+  [ ! -e "$S/clone" ]      # the clone itself is scratch, and goes whole
+}
+
+@test "round 2: a scratch entry whose name is 252 bytes or longer is cleaned — the quarantine name carries a counter, not the name" {
+  clean_home
+  S="$H/worktrees/01/scratch"
+  n="$(printf 'a%.0s' $(seq 1 252))"; mkdir -p "$S/$n"; printf 'x\n' > "$S/$n/f"
+  run CA "$S/$n"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"deleted: $S/$n ("*) : ;; *) echo "$output"; return 1 ;; esac
+  [ ! -e "$S/$n" ]
+}
+
+@test "round 2: leases.build_output written as a YAML block list is refused naming the key and showing the comma-separated form" {
+  clean_home
+  printf 'leases:\n  build_output:\n    - .build\n    - out\n' >> "$H/config.yaml"
+  run CA "$H/worktrees/01/thing/.build"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"leases.build_output"*"comma-separated"*"build_output: .build, __pycache__, .pytest_cache"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$H/worktrees/01/thing/.build" ]
+}
+
+@test "round 2: purge_quarantine deletes a quarantined entry through descriptors and says how much; leftover_quarantines lists only folders whose process is gone" {
+  clean_home
+  pid="$(live_pid)"
+  mkdir -p "$H/state/.cleaning-999999-0badc0de/001" "$H/state/.cleaning-$pid-1234abcd" "$BATS_TEST_TMPDIR/elsewhere"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$H/state/.cleaning-999998-feedface"
+  run python3 - "$H" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+print([p.name for p in L.leftover_quarantines(root)])
+q = L.quarantine(root, root / "worktrees/01/scratch/copy")
+print(L.purge_quarantine(root, q) > 1900000)
+print(q.exists(), q.parent.exists())
+for bad in (root / "worktrees/01/thing", root / "state/.cleaning-999998-feedface/x"):
+    try:
+        L.purge_quarantine(root, bad); print("purged", bad)
+    except L.Refused as e:
+        print("refused")
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(printf '%s\n' "$output" | sed -n 1p)" = "['.cleaning-999999-0badc0de']" ] || { echo "$output"; return 1; }
+  [ "$(printf '%s\n' "$output" | sed -n 2,5p | tr '\n' ' ')" = "True False False refused refused " ] || { echo "$output"; return 1; }
+  [ -d "$H/worktrees/01/thing" ]; [ -d "$BATS_TEST_TMPDIR/elsewhere" ]
 }
