@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import calendar
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -4449,9 +4450,16 @@ def scratch_dir(root: Path, nn: Optional[str]) -> Path:
 def build_output_names(root: Path) -> List[str]:
     """The folder names the cleaner takes as build output: config leases.build_output, comma separated; by default
     .build, __pycache__ and .pytest_cache. A name holding a slash, or .git or scratch, is refused naming the key:
-    the name is matched against a folder's own name, and those would reach a repository or the scratch folder."""
+    the name is matched against a folder's own name, and those would reach a repository or the scratch folder.
+    A value written as a YAML list ([...]), quoted, or separated by spaces is refused too (task review, round 1):
+    read as it stands it yields names that match nothing, and the operator is told the cleaner works when it
+    does not."""
     raw = v._lib(root, "cfg %s 2>/dev/null || true" % BUILD_OUTPUT_KEY).strip()
-    names = [n.strip().strip("'\"").strip() for n in raw.split(",")] if raw else []
+    names = [n.strip() for n in raw.split(",")] if raw else []
+    if any(c in raw for c in "[]'\"") or any(re.search(r"\s", n) for n in names):
+        raise Refused("config %s must be a comma-separated list of folder names, written like "
+                      "`build_output: %s` (got: %s). Fix %s in config.yaml."
+                      % (BUILD_OUTPUT_KEY, ", ".join(BUILD_OUTPUT_DEFAULT), raw, BUILD_OUTPUT_KEY))
     names = [n for n in names if n]
     for n in names:
         if "/" in n or n in BUILD_OUTPUT_NEVER:
@@ -4521,20 +4529,80 @@ def _repo_inside(folder: Path) -> Optional[str]:
     return None
 
 
-def _git_tracks_anything(folder: Path, window: Path) -> Tuple[Optional[bool], str]:
-    """(True, "") when git tracks a file at or under <folder>, (False, "") when it tracks nothing there, (None, why)
-    when git cannot say — or when the repository that answers is not a checkout inside the window (a worktree whose
-    .git file is gone lets git walk up to the home's own repository, which ignores worktrees/)."""
-    code, out, _ = _git(folder.parent, "rev-parse", "--show-toplevel", timeout=CLEAN_GIT_SECS)
-    if code != 0 or not out.strip():
-        return None, "git could not say whether it tracks anything here"
-    top = Path(out.strip()).resolve()
-    if not _strictly_inside(top, window):
-        return None, "git does not know it as part of a checkout in worktrees/%s" % window.name
-    code, out, _ = _git(folder.parent, "ls-files", "-z", "--", ":(literal)" + folder.name, timeout=CLEAN_GIT_SECS)
-    if code != 0:
-        return None, "git could not say whether it tracks anything here"
-    return bool(out.strip("\0\n ")), ""
+def _clean_git(repo: Path, *args: str) -> Tuple[int, str]:
+    """git for the cleaner's tracked check: (exit code, stdout). Every variable whose name starts with GIT_ is
+    removed, and the call names its repository with -C (task review, round 1): with GIT_INDEX_FILE or GIT_DIR
+    inherited from the caller, git read another index or another repository, answered "nothing tracked here", and
+    a folder holding a tracked file was deleted — with GIT_DIR set even `rev-parse --show-toplevel` named the
+    working directory. Standard input is /dev/null; 127 for a timeout or an OS failure."""
+    env = {k: val for k, val in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        r = subprocess.run(git_argv(repo, *args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, env=env, timeout=CLEAN_GIT_SECS)
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+    return r.returncode, r.stdout.decode("utf-8", "surrogateescape")
+
+
+def _path_key(rel: str) -> str:
+    """A repository-relative path compared component by component whatever its Unicode form or case: matching too
+    much only keeps a folder, matching too little deletes a tracked file (macOS stores NFD names, git may record
+    NFC, and on a case-insensitive disk .build and a tracked .Build are one folder — task review, round 1)."""
+    return "/".join(unicodedata.normalize("NFC", p).casefold() for p in rel.split("/") if p)
+
+
+class _TrackedIndex:
+    """The one answer, for both routes, to "does git track anything at or under this folder" (task review, round
+    1: the explicit route asked git from the folder's parent and missed a .Build tracked under another case and a
+    file the outer checkout tracks under a later `git init`). A candidate is tracked when ANY git checkout that
+    encloses it and lies inside the window's folder, worktrees/<NN>/, lists a path at or under it. Each checkout
+    is read once per run — `git rev-parse --show-toplevel`, which must name the checkout itself, then one
+    `git ls-files -z` with no pathspec — so the git calls are bounded by the checkouts, not the folders (ruling 3,
+    round 0). ls-files takes no pathspec from a file (git 2.54 has no --pathspec-from-file), so the whole index is
+    read once and matched here. A checkout git cannot read keeps every candidate in it, with the reason."""
+
+    def __init__(self) -> None:
+        self.read: Dict[str, Tuple[Optional[set], str]] = {}
+
+    def _checkout(self, checkout: Path) -> Tuple[Optional[set], str]:
+        key = str(checkout)
+        if key not in self.read:
+            code, out = _clean_git(checkout, "rev-parse", "--show-toplevel")
+            if code != 0 or not out.strip():
+                self.read[key] = (None, "git could not say whether it tracks anything here")
+            elif Path(out.strip()).resolve() != checkout:
+                self.read[key] = (None, "git does not know %s as a checkout of its own" % checkout)
+            else:
+                code, out = _clean_git(checkout, "ls-files", "-z")
+                if code != 0:
+                    self.read[key] = (None, "git could not say whether it tracks anything here")
+                else:
+                    prefixes = set()
+                    for entry in out.split("\0"):
+                        parts = _path_key(entry).split("/") if entry else []
+                        for i in range(1, len(parts) + 1):
+                            prefixes.add("/".join(parts[:i]))
+                    self.read[key] = (prefixes, "")
+        return self.read[key]
+
+    def why_kept(self, cand: Path, window: Path) -> Optional[str]:
+        """None when no enclosing checkout tracks anything at or under <cand> (a real path strictly inside
+        <window>); else the reason it stays."""
+        checkouts = []
+        probe = cand.parent
+        while _strictly_inside(probe, window):
+            if os.path.lexists(str(probe / ".git")):
+                checkouts.append(probe)
+            probe = probe.parent
+        if not checkouts:
+            return "git could not say whether it tracks anything here"
+        for co in checkouts:
+            prefixes, why = self._checkout(co)
+            if prefixes is None:
+                return why
+            if _path_key(cand.relative_to(co).as_posix()) in prefixes:
+                return "git tracks files in it; that is work, not build output"
+        return None
 
 
 def _scratch_owner(base: Path, folder: Path) -> Tuple[bool, Optional[str]]:
@@ -4553,10 +4621,10 @@ def _scratch_owner(base: Path, folder: Path) -> Tuple[bool, Optional[str]]:
 
 
 def _judge(base: Path, real: Path, names: List[str],
-           git_check: bool = True) -> Tuple[Optional[Path], str, Optional[str]]:
+           index: "_TrackedIndex") -> Tuple[Optional[Path], str, Optional[str]]:
     """Whether the real path <real> may be deleted, its owner aside: (real, "", the window number or None for the
-    shared scratch) or (None, why, None). <base> is the home's real path. Takes no lock. git_check False leaves out
-    the two git calls for a build-output folder: clean_window asks git once per checkout instead (_tracked_by_checkout)."""
+    shared scratch) or (None, why, None). <base> is the home's real path; <index> the run's _TrackedIndex — both
+    routes judge through here, so their checks cannot drift apart. Takes no lock."""
     shared = base / ".claude" / "scratch"
     trees = base / "worktrees"
     if real == shared:
@@ -4584,19 +4652,24 @@ def _judge(base: Path, real: Path, names: List[str],
     inner = _repo_inside(real)
     if inner:
         return None, "a git repository is inside it (%s); that is work, not build output" % inner, None
-    if not git_check:
-        return real, "", nn
-    tracked, why = _git_tracks_anything(real, trees / nn)
-    if tracked is None:
+    why = index.why_kept(real, trees / nn)
+    if why:
         return None, why, None
-    if tracked:
-        return None, "git tracks files in it; that is work, not build output", None
     return real, "", nn
 
 
-def _locate(root: Path, raw: str, names: List[str]) -> Tuple[Optional[Path], str, Optional[str]]:
-    """As _judge, for a path as the caller typed it. A path that is itself a symbolic link is judged by where the
-    link stands, never by where it points: a link whose folder's real path is a scratch folder or inside one is
+def _lstat(p: Path) -> Optional[os.stat_result]:
+    try:
+        return os.lstat(str(p))
+    except OSError:
+        return None
+
+
+def _locate(root: Path, raw: str, names: List[str],
+            index: "_TrackedIndex") -> Tuple[Optional[Path], str, Optional[str], Optional[os.stat_result]]:
+    """As _judge, for a path as the caller typed it, with what the path was (lstat) when its check began: the
+    delete refuses a path that is no longer that object. A path that is itself a symbolic link is judged by where
+    the link stands, never by where it points: a link whose folder's real path is a scratch folder or inside one is
     scratch, and is returned unresolved (deleted as a link); every other link is refused."""
     given = Path(raw).expanduser()
     if not given.is_absolute():
@@ -4608,20 +4681,32 @@ def _locate(root: Path, raw: str, names: List[str]) -> Tuple[Optional[Path], str
         folder = given.parent.resolve()
         inside, nn = _scratch_owner(base, folder)
         if not inside:
-            return None, CLEAN_SYMLINK, None
-        return folder / given.name, "", nn
+            return None, CLEAN_SYMLINK, None, None
+        link = folder / given.name
+        return link, "", nn, _lstat(link)
     if not given.exists():
-        return None, "it does not exist", None
-    return _judge(base, given.resolve(), names)
+        return None, "it does not exist", None, None
+    real = given.resolve()
+    seen = _lstat(real)
+    got, why, nn = _judge(base, real, names, index)
+    return got, why, nn, seen
 
 
 def _window_held(root: Path, nn: str) -> bool:
-    """A lease file names window <nn>; one that cannot be read counts as held. Takes LOCK_SH: never under the lock."""
+    """A lease file names window <nn>: one that exists counts, even empty (a number reserved mid-create — task
+    review, round 1) or unreadable. Takes LOCK_SH: never under the lock."""
     with lock(root, shared=True):
-        try:
-            return read_lease(root, nn) is not None
-        except Refused:
-            return True
+        return os.path.lexists(str(lease_path(root, nn)))
+
+
+def _check(root: Path, mine: Optional[str], raw: str, names: List[str],
+           index: "_TrackedIndex") -> Tuple[Optional[Path], str, Optional[os.stat_result]]:
+    real, why, nn, seen = _locate(root, raw, names, index)
+    if real is None:
+        return None, why, None
+    if nn is not None and nn != mine and _window_held(root, nn):
+        return None, CLEAN_HELD % nn, None
+    return real, "", seen
 
 
 def clean_check(root: Path, mine: Optional[str], raw: str,
@@ -4629,83 +4714,246 @@ def clean_check(root: Path, mine: Optional[str], raw: str,
     """(the path to delete — resolved, or a link in a scratch folder as it stands — and "") when the caller —
     window <mine>, or None for a session holding no window or an operator shell — may delete <raw>; else (None,
     the reason). Takes LOCK_SH for the owner's lease: never call it while the lock is held."""
-    names = build_output_names(root) if names is None else names
-    real, why, nn = _locate(root, raw, names)
-    if real is None:
-        return None, why
-    if nn is not None and nn != mine and _window_held(root, nn):
-        return None, CLEAN_HELD % nn
-    return real, ""
+    real, why, _ = _check(root, mine, raw, build_output_names(root) if names is None else names, _TrackedIndex())
+    return real, why
 
 
-def _delete(real: Path) -> Optional[str]:
-    """Delete <real> (a path the checks passed): a folder with shutil.rmtree, which removes a link inside it as a
-    link and never follows it; a link, or anything else, unlinked. The error's words, or None."""
+# --- Deleting through open folders (task review, round 1) -------------------------------------------------------
+# A check on a path and a delete of the same path are two moments: the review swapped worktrees/<NN>/scratch for a
+# link between them, and shutil.rmtree(".../scratch/d") deleted d in the folder the link named, outside the home —
+# rmtree guards only the last component. So the delete never walks a path again. From the home's real path down,
+# each folder is opened relative to the one above with O_NOFOLLOW | O_DIRECTORY (a link or a non-folder anywhere
+# refuses the whole path); the target is compared, device and inode, with what its check saw; then, with its parent
+# open, it is renamed into a private quarantine folder the cleaner made and holds open (state/.cleaning-<pid>-<id>,
+# inside the home), and deleted there bottom-up through descriptors (os.fwalk with dir_fd; unlink and rmdir with
+# dir_fd), never following a link. shutil.rmtree(dir_fd=) would do the last part, but it needs Python 3.11 and the
+# system Python here is 3.9.
+QUARANTINE_PREFIX = ".cleaning-"
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+CLEAN_LINK_ON_WAY = "a folder on the way to it is a link or not a folder (%s)"
+CLEAN_CHANGED = "it changed between the check and the delete"
+
+
+def _open_dirs(base: Path, parts: Tuple[str, ...]) -> int:
+    """A descriptor of base/parts..., each component opened relative to the one before it with O_NOFOLLOW |
+    O_DIRECTORY and confirmed a folder by fstat. Refused naming the component that is a link or not a folder."""
+    fd = os.open(str(base), _DIR_FLAGS)
     try:
-        if real.is_dir() and not real.is_symlink():
-            shutil.rmtree(str(real))
-        else:
-            os.unlink(str(real))
-    except OSError as e:
-        return e.strerror or str(e)
-    return None
+        here = base
+        for name in parts:
+            here = here / name
+            try:
+                nfd = os.open(name, _DIR_FLAGS, dir_fd=fd)
+            except OSError:
+                raise Refused(CLEAN_LINK_ON_WAY % here)
+            os.close(fd)
+            fd = nfd
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise Refused(CLEAN_LINK_ON_WAY % here)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
-def _clean_one(real: Path, dry: bool, lines: list) -> Tuple[int, bool]:
-    """(bytes freed, or that would be; False when the delete failed), its line appended."""
-    link = real.is_symlink()
-    n = tree_bytes(real)
-    what = "a link; its target was not touched" if link else size_words(n)
-    if dry:
-        lines.append("would delete: %s (%s)" % (real, "a link; its target would not be touched" if link else what))
-        return n, True
-    err = _delete(real)
-    if err:
-        lines.append("failed: %s: %s. Part of it may remain." % (real, err))
-        return 0, False
-    lines.append("deleted: %s (%s)" % (real, what))
-    return n, True
+def _remove_entry(dir_fd: int, name: str) -> int:
+    """Remove <name> inside the open folder <dir_fd>, bottom-up through descriptors, never following a link: (the
+    bytes it took). Raises OSError on the first entry that will not go."""
+    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    total = getattr(st, "st_blocks", 0) * 512 if hasattr(st, "st_blocks") else st.st_size
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(name, dir_fd=dir_fd)
+        return total
+    fd = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
+    try:
+        for _, dirs, files, rfd in os.fwalk(".", topdown=False, dir_fd=fd, follow_symlinks=False):
+            for f in files:
+                s = os.stat(f, dir_fd=rfd, follow_symlinks=False)
+                total += s.st_blocks * 512 if hasattr(s, "st_blocks") else s.st_size
+                os.unlink(f, dir_fd=rfd)
+            for d in dirs:
+                s = os.stat(d, dir_fd=rfd, follow_symlinks=False)
+                total += s.st_blocks * 512 if hasattr(s, "st_blocks") else s.st_size
+                # fwalk lists a link to a folder among the folders and never enters it: it goes as a link
+                if stat.S_ISLNK(s.st_mode):
+                    os.unlink(d, dir_fd=rfd)
+                else:
+                    os.rmdir(d, dir_fd=rfd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=dir_fd)
+    return total
+
+
+class _Quarantine:
+    """A private folder in the home's state/, made by this run (mode 0700) and held open; made at the first take,
+    removed at close when empty."""
+
+    def __init__(self, base: Path) -> None:
+        self.base = base
+        self.state_fd: Optional[int] = None
+        self.fd: Optional[int] = None
+        self.name = ""
+        self.n = 0
+
+    def _open(self) -> None:
+        if self.fd is not None:
+            return
+        self.state_fd = _open_dirs(self.base, ("state",))
+        self.name = "%s%d-%s" % (QUARANTINE_PREFIX, os.getpid(), uuid_hex()[:8])
+        os.mkdir(self.name, 0o700, dir_fd=self.state_fd)
+        self.fd = os.open(self.name, _DIR_FLAGS, dir_fd=self.state_fd)
+
+    @property
+    def path(self) -> Path:
+        return self.base / "state" / self.name
+
+    def take(self, target: Path, seen: Optional[os.stat_result]) -> Optional[str]:
+        """Rename <target> (a path under the home, checked) into the quarantine: its name there, or None when it
+        is gone. Refused when a folder on the way is a link or not a folder, when it is no longer what its check
+        saw (<seen>), or when the rename would cross filesystems."""
+        rel = target.relative_to(self.base).parts
+        parent_fd = _open_dirs(self.base, rel[:-1])
+        try:
+            try:
+                now = os.stat(rel[-1], dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            if seen is None or (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino):
+                raise Refused(CLEAN_CHANGED)
+            self._open()
+            self.n += 1
+            qname = "%03d-%s" % (self.n, rel[-1])
+            try:
+                os.rename(rel[-1], qname, src_dir_fd=parent_fd, dst_dir_fd=self.fd)
+            except OSError as e:
+                if e.errno == errno.EXDEV:
+                    raise Refused("it is on another filesystem from the home's state folder, where deletes are "
+                                  "staged, so it was not moved")
+                raise
+            return qname
+        finally:
+            os.close(parent_fd)
+
+    def destroy(self, qname: str) -> int:
+        return _remove_entry(self.fd, qname)
+
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+        if self.state_fd is not None:
+            try:
+                os.rmdir(self.name, dir_fd=self.state_fd)
+            except OSError:
+                pass             # not empty: what is left in it is named in the failed lines
+            os.close(self.state_fd)
+            self.state_fd = None
+
+
+def quarantine(root: Path, path: Path) -> Optional[Path]:
+    """Move <path> (inside the home) aside, in one rename through open folders, into a new private quarantine
+    folder, state/.cleaning-<pid>-<id>/, and return where it went (state/.cleaning-…/001-<name>); None when <path>
+    does not exist. The rename-first step for a caller inside a hook's time budget: what it returns is deleted
+    later (shutil.rmtree on that path, or the next sweep), and the folder is left for it. Raises Refused when a
+    folder on the way is a link or not a folder, when <path> is not inside the home, or when the rename would cross
+    filesystems. No lock, no check of what <path> is: the caller has judged it."""
+    base = root.resolve()
+    path = Path(os.path.abspath(str(path)))
+    if not _strictly_inside(path, base):
+        raise Refused("%s is not inside the home %s" % (path, base))
+    q = _Quarantine(base)
+    qname: Optional[str] = None
+    try:
+        qname = q.take(path, _lstat(path))
+        return None if qname is None else q.path / qname
+    finally:
+        if q.fd is not None:
+            os.close(q.fd)
+            q.fd = None
+        if q.state_fd is not None:
+            if qname is None:            # made, then the rename did not happen: nothing is left in it
+                try:
+                    os.rmdir(q.name, dir_fd=q.state_fd)
+                except OSError:
+                    pass
+            os.close(q.state_fd)
+            q.state_fd = None
 
 
 def _refused_line(path: object, why: str) -> str:
     return "refused: %s: %s. Nothing was deleted for it." % (path, why)
 
 
+def _clean_one(real: Path, seen: Optional[os.stat_result], dry: bool, lines: list,
+               q: "_Quarantine") -> Tuple[int, bool]:
+    """(bytes freed, or that would be; False when it was refused or failed), its line appended. Measured in the
+    quarantine, after the rename."""
+    link = seen is not None and stat.S_ISLNK(seen.st_mode)
+    if dry:
+        n = tree_bytes(real)
+        lines.append("would delete: %s (%s)" % (real, "a link; its target would not be touched" if link
+                                                 else size_words(n)))
+        return n, True
+    seam = os.environ.get("LEASE_TEST_CLEAN_BETWEEN")     # test seam: runs between a path's check and its delete
+    if seam:
+        subprocess.run(["bash", "-c", seam], stdin=subprocess.DEVNULL, check=False)
+    try:
+        qname = q.take(real, seen)
+    except Refused as e:
+        lines.append(_refused_line(real, str(e)))
+        return 0, False
+    except OSError as e:
+        lines.append("failed: %s: %s. Part of it may remain." % (real, e.strerror or e))
+        return 0, False
+    if qname is None:
+        lines.append(_refused_line(real, CLEAN_CHANGED))
+        return 0, False
+    try:
+        n = q.destroy(qname)
+    except OSError as e:
+        lines.append("failed: %s: %s. What is left is in %s." % (real, e.strerror or e, q.path / qname))
+        return 0, False
+    lines.append("deleted: %s (%s)" % (real, "a link; its target was not touched" if link else size_words(n)))
+    return n, True
+
+
 def clean_paths(root: Path, mine: Optional[str], raws: List[str], dry: bool) -> Tuple[List[str], int, int]:
     """`core/lease.sh clean PATH ...`: (one line per path, bytes freed — or that would be, on a dry run — and the
     exit status: 0 when every path went, 1 when one was refused or failed). Never under the lock."""
     names = build_output_names(root)
+    index = _TrackedIndex()
+    q = _Quarantine(root.resolve())
     lines: List[str] = []
     freed, status = 0, 0
-    for raw in raws:
-        real, why = clean_check(root, mine, raw, names=names)
-        if real is None:
-            lines.append(_refused_line(raw, why))
-            status = 1
-            continue
-        n, ok = _clean_one(real, dry, lines)
-        freed += n
-        if not ok:
-            status = 1
+    try:
+        for raw in raws:
+            real, why, seen = _check(root, mine, raw, names, index)
+            if real is None:
+                lines.append(_refused_line(raw, why))
+                status = 1
+                continue
+            n, ok = _clean_one(real, seen, dry, lines, q)
+            freed += n
+            if not ok:
+                status = 1
+    finally:
+        q.close()
     return lines, freed, status
 
 
-def _window_build_output(win: Path, names: List[str]) -> Tuple[List[Tuple[Path, Optional[Path]]], List[Path]]:
+def _window_build_output(win: Path, names: List[str]) -> Tuple[List[Path], List[Path]]:
     """Every folder named in <names> under the window's checkouts (worktrees/<NN>/ less its scratch), outermost
-    first — one inside another goes with it — each with the checkout it stands in (the nearest folder above it
-    holding a .git; None when there is none), and the links carrying such a name (refused, never followed). No
-    link is followed and no .git is entered."""
-    found: List[Tuple[Path, Optional[Path]]] = []
+    first — one inside another goes with it — and the links carrying such a name (refused, never followed). No link
+    is followed and no .git is entered."""
+    found: List[Path] = []
     links: List[Path] = []
     try:
         tops = sorted(p for p in win.iterdir() if p.name != "scratch" and not p.is_symlink() and p.is_dir())
     except OSError:
         return found, links
     for top in tops:
-        checkouts: Dict[str, Path] = {}
-        for dirpath, dirnames, filenames in os.walk(str(top), followlinks=False):
-            if ".git" in dirnames or ".git" in filenames:
-                checkouts[dirpath] = Path(dirpath)
+        for dirpath, dirnames, _ in os.walk(str(top), followlinks=False):
             keep = []
             for d in sorted(dirnames):
                 p = Path(dirpath) / d
@@ -4716,57 +4964,11 @@ def _window_build_output(win: Path, names: List[str]) -> Tuple[List[Tuple[Path, 
                         links.append(p)
                     continue
                 if d in names:
-                    owner, probe = None, Path(dirpath)
-                    while True:
-                        if str(probe) in checkouts:
-                            owner = probe
-                            break
-                        if probe == top or probe.parent == probe:
-                            break
-                        probe = probe.parent
-                    found.append((p, owner))
+                    found.append(p)
                     continue
                 keep.append(d)
             dirnames[:] = keep
     return found, links
-
-
-def _path_key(rel: str) -> str:
-    """A repository-relative path compared as one name whatever its Unicode form or case: matching too much only
-    keeps a folder, matching too little would delete a tracked file (macOS stores NFD names, git may record NFC,
-    and a case-insensitive disk lets the index and the folder differ in case)."""
-    return unicodedata.normalize("NFC", rel).casefold()
-
-
-def _tracked_by_checkout(checkout: Path, window: Path,
-                         cands: List[Path]) -> Tuple[Dict[Path, bool], str]:
-    """Which of <cands> (folders inside <checkout>) hold a file git tracks, asking git twice whatever their number
-    (v0.13.3 task review, ruling 3: a large Python tree holds hundreds of __pycache__ folders, and the sweep calls
-    this). ({cand: tracked}, "") or ({}, why git cannot say) — then every candidate stays. `git rev-parse
-    --show-toplevel` must name the checkout itself, inside the window; then one `git ls-files -z` with no pathspec
-    lists the index, and each candidate is tracked when an entry is the folder or under it. ls-files takes no
-    pathspec from a file (git 2.54: no --pathspec-from-file), and hundreds of pathspecs would not fit an argument
-    list, so the whole index is read once and matched here."""
-    code, out, _ = _git(checkout, "rev-parse", "--show-toplevel", timeout=CLEAN_GIT_SECS)
-    if code != 0 or not out.strip():
-        return {}, "git could not say whether it tracks anything here"
-    top = Path(out.strip()).resolve()
-    if top != checkout.resolve() or not _strictly_inside(top, window):
-        return {}, "git does not know it as part of a checkout in worktrees/%s" % window.name
-    code, out, _ = _git(checkout, "ls-files", "-z", timeout=CLEAN_GIT_SECS)
-    if code != 0:
-        return {}, "git could not say whether it tracks anything here"
-    prefixes = set()
-    for entry in out.split("\0"):
-        if not entry:
-            continue
-        parts = _path_key(entry).split("/")
-        for i in range(1, len(parts) + 1):
-            prefixes.add("/".join(parts[:i]))
-    res: Dict[Path, bool] = {}
-    for c in cands:
-        res[c] = _path_key(c.relative_to(checkout).as_posix()) in prefixes
-    return res, ""
 
 
 def _clean_window(root: Path, nn: str, dry: bool) -> Tuple[List[str], int, int, List[str], int]:
@@ -4782,78 +4984,69 @@ def _clean_window(root: Path, nn: str, dry: bool) -> Tuple[List[str], int, int, 
         return lines, 0, 0, [str(win)], 1
     if not win.is_dir():
         return lines, 0, 0, [], 0
-    sd = win / "scratch"
-    if sd.is_symlink():
-        lines.append(_refused_line(sd, CLEAN_SYMLINK))
-        failed.append(str(sd))
-    elif sd.is_dir() and not (sd / ".git").exists():
-        try:
-            scratch = sorted(sd.iterdir())
-        except OSError as e:
-            lines.append("failed: %s: %s. Part of it may remain." % (sd, e.strerror or e))
+    index = _TrackedIndex()
+    q = _Quarantine(base)
+    try:
+        sd = win / "scratch"
+        if sd.is_symlink():
+            lines.append(_refused_line(sd, CLEAN_SYMLINK))
             failed.append(str(sd))
-            scratch = []
-        for p in scratch:
-            # a link in the scratch folder is scratch: removed as a link, its target never touched (ruling 2)
-            real = p if p.is_symlink() else p.resolve()
-            if not p.is_symlink():
-                real, why, owner = _judge(base, real, names)
-                if real is None or owner != nn:
-                    lines.append(_refused_line(p, why or "it is not window %s's" % nn))
-                    refused += 1
-                    continue
-            n, ok = _clean_one(real, dry, lines)
-            if ok:
-                sbytes += n
-            else:
-                failed.append(str(real))
-    elif sd.is_dir():
-        lines.append(_refused_line(sd, "worktrees/%s/scratch is a git checkout, not a scratch folder" % nn))
-        refused += 1
-    found, links = _window_build_output(win, names)
-    for p in links:
-        lines.append(_refused_line(p, CLEAN_SYMLINK))
-        refused += 1
-    # the checks that need no git, per folder; then git twice per checkout, however many folders it holds
-    by_checkout: Dict[Optional[Path], List[Path]] = {}
-    for p, checkout in found:
-        real, why, owner = _judge(base, p.resolve(), names, git_check=False)
-        if real is None or owner != nn:
-            lines.append(_refused_line(p, why or "it is not window %s's" % nn))
+        elif sd.is_dir() and not (sd / ".git").exists():
+            try:
+                scratch = sorted(sd.iterdir())
+            except OSError as e:
+                lines.append("failed: %s: %s. Part of it may remain." % (sd, e.strerror or e))
+                failed.append(str(sd))
+                scratch = []
+            for p in scratch:
+                seen = _lstat(p)
+                # a link in the scratch folder is scratch: removed as a link, its target never touched (ruling 2)
+                real: Optional[Path] = p
+                if not p.is_symlink():
+                    real, why, owner = _judge(base, p.resolve(), names, index)
+                    if real is None or owner != nn:
+                        lines.append(_refused_line(p, why or "it is not window %s's" % nn))
+                        refused += 1
+                        continue
+                n, ok = _clean_one(real, seen, dry, lines, q)
+                if ok:
+                    sbytes += n
+                else:
+                    failed.append(str(real))
+        elif sd.is_dir():
+            lines.append(_refused_line(sd, "worktrees/%s/scratch is a git checkout, not a scratch folder" % nn))
             refused += 1
-            continue
-        by_checkout.setdefault(checkout, []).append(real)
-    for checkout, cands in by_checkout.items():
-        if checkout is None:
-            tracked, why = {}, "git could not say whether it tracks anything here"
-        else:
-            tracked, why = _tracked_by_checkout(checkout.resolve(), win, cands)
-        for c in cands:
-            if c not in tracked:
-                lines.append(_refused_line(c, why))
+        found, links = _window_build_output(win, names)
+        for p in links:
+            lines.append(_refused_line(p, CLEAN_SYMLINK))
+            refused += 1
+        for p in found:
+            seen = _lstat(p)
+            real, why, owner = _judge(base, p.resolve(), names, index)
+            if real is None or owner != nn:
+                lines.append(_refused_line(p, why or "it is not window %s's" % nn))
                 refused += 1
                 continue
-            if tracked[c]:
-                lines.append(_refused_line(c, "git tracks files in it; that is work, not build output"))
-                refused += 1
-                continue
-            n, ok = _clean_one(c, dry, lines)
+            n, ok = _clean_one(real, seen, dry, lines, q)
             if ok:
                 bbytes += n
             else:
-                failed.append(str(c))
+                failed.append(str(real))
+    finally:
+        q.close()
     return lines, sbytes, bbytes, failed, refused
 
 
 def clean_window(root: Path, nn: str, dry: bool = False) -> Tuple[int, int]:
     """Empty window <nn>'s scratch folder (the folder itself stays; a link in it goes as a link) and delete every
-    build-output folder in its checkouts that the cleaner's checks pass: (scratch bytes, build bytes), measured
-    before the delete. A folder the checks refuse (git tracks a file in it, or git cannot say) is kept and is not
-    a failure. Git runs twice per checkout, however many folders it holds. Raises CleanFailed — after doing
-    everything else — when something could not be removed. No owner check (the caller decides whose window it
-    is) and NO LOCK: the sweep calls it holding LOCK_EX, as it calls clear_swept_trees_locked; it reads no lease
-    file and never calls lock(), resolve() or lib.sh target_path (build_output_names runs lib.sh cfg, which reads
-    config.yaml alone). Deletes in place: a caller inside a hook's time budget renames first."""
+    build-output folder in its checkouts that the cleaner's checks pass: (scratch bytes, build bytes), measured in
+    the quarantine after the rename. A folder the checks refuse (git tracks a file in it, or git cannot say) is
+    kept and is not a failure. Git runs twice per checkout, however many folders it holds. Raises CleanFailed —
+    after doing everything else — when something could not be removed. No owner check (the caller decides whose
+    window it is) and NO LOCK: the sweep calls it holding LOCK_EX, as it calls clear_swept_trees_locked; it reads
+    no lease file and never calls lock(), resolve() or lib.sh target_path (build_output_names runs lib.sh cfg,
+    which reads config.yaml alone). Deletes in place, through open folders: a caller inside a hook's time budget
+    uses quarantine() and deletes later."""
     _, sbytes, bbytes, failed, _ = _clean_window(root, nn, dry)
     if failed:
         raise CleanFailed("could not remove %s" % ", ".join(failed), sbytes, bbytes, failed)
@@ -4886,8 +5079,10 @@ def clean_cli(root: Path, args: List[str]) -> int:
         if sid and leases_dir(root).is_dir():
             with lock(root, shared=True):
                 # another window's unreadable file does not stop this one cleaning its own; an unreadable file of
-                # its own leaves it holding no window here, and its window then counts as held (_window_held)
-                mine, _ = lease_of_session(read_all(root, errors=[]), sid)
+                # its own leaves it holding no window here, and its window then counts as held (_window_held).
+                # prune_empty=False: an empty lease file is a reservation that counts as held (round 1); the default
+                # would unlink it here, under a shared lock, and then let the clean through
+                mine, _ = lease_of_session(read_all(root, prune_empty=False, errors=[]), sid)
         if paths:
             lines, _, status = clean_paths(root, mine, paths, dry)
         elif mine is None:

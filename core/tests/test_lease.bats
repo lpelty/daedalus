@@ -2972,20 +2972,24 @@ PY
       if [ $((i % 10)) -eq 0 ]; then printf 't\n' > "$W/d$i/__pycache__/kept.txt"; git -C "$W" add -f "d$i/__pycache__/kept.txt"; fi
     done
   }
-  G="$(count_git)"
+  # a counting git that reads no environment variable (the cleaner runs git with every GIT_* removed): it logs to
+  # the file named in its own text, and fails ls-files while $G/fail exists
+  G="$BATS_TEST_TMPDIR/cgit"; mkdir -p "$G"; real="$(command -v git)"
+  printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "%s/log"\nif [ -e "%s/fail" ]; then case " $* " in *" ls-files "*) exit 128 ;; esac; fi\nexec "%s" "$@"\n' "$G" "$G" "$real" > "$G/git"
+  chmod +x "$G/git"
   mkbuild 1 6
-  GIT_LOG="$BATS_TEST_TMPDIR/git6.log" PATH="$G:$PATH" run CA
-  [ -f "$BATS_TEST_TMPDIR/git6.log" ] || { echo "the counting git was not used: $output"; return 1; }
-  n6="$(wc -l < "$BATS_TEST_TMPDIR/git6.log" | tr -d ' ')"
+  PATH="$G:$PATH" run CA
+  [ -f "$G/log" ] || { echo "the counting git was not used: $output"; return 1; }
+  n6="$(wc -l < "$G/log" | tr -d ' ')"; rm "$G/log"
   for i in 1 2 3 4 5 6; do [ ! -e "$W/d$i/__pycache__" ] || { echo "d$i left: $output"; return 1; }; done
   mkbuild 11 70
   # the same two checkouts as the first run: thing, and the nested sub with one folder
   mkdir -p "$W/sub/__pycache__"; printf 'c\n' > "$W/sub/__pycache__/m.pyc"
-  GIT_LOG="$BATS_TEST_TMPDIR/git60.log" PATH="$G:$PATH" run CA
-  n60="$(wc -l < "$BATS_TEST_TMPDIR/git60.log" | tr -d ' ')"
+  PATH="$G:$PATH" run CA
+  n60="$(wc -l < "$G/log" | tr -d ' ')"; rm "$G/log"
   [ "$status" -eq 1 ] || { echo "$output"; return 1; }       # the tracked folders are refused and named
-  [ "$n6" -eq "$n60" ] || { echo "git calls: $n6 for 6 folders, $n60 for 60"; cat "$BATS_TEST_TMPDIR/git60.log"; return 1; }
-  [ "$n60" -le 4 ] || { echo "$n60 git calls for two checkouts"; cat "$BATS_TEST_TMPDIR/git60.log"; return 1; }
+  [ "$n6" -eq "$n60" ] || { echo "git calls: $n6 for 6 folders, $n60 for 60"; return 1; }
+  [ "$n60" -le 4 ] || { echo "$n60 git calls for two checkouts"; return 1; }
   for i in $(seq 11 70); do
     if [ $((i % 10)) -eq 0 ]; then
       [ -f "$W/d$i/__pycache__/kept.txt" ] && [ -f "$W/d$i/__pycache__/x.pyc" ] || { echo "tracked d$i lost"; return 1; }
@@ -2995,9 +2999,119 @@ PY
     fi
   done
   # a checkout git cannot answer for keeps every candidate, and says why
-  mkdir -p "$W/d99/__pycache__"; printf 'c\n' > "$W/d99/__pycache__/x.pyc"
-  GIT_LOG="$BATS_TEST_TMPDIR/gitf.log" FAKE_GIT_FAIL_ON=ls-files FAKE_GIT_FAIL_IN=/thing PATH="$G:$PATH" run CA
+  mkdir -p "$W/d99/__pycache__"; printf 'c\n' > "$W/d99/__pycache__/x.pyc"; : > "$G/fail"
+  PATH="$G:$PATH" run CA
   [ "$status" -eq 1 ]
   case "$output" in *"refused: $W/d99/__pycache__: git could not say whether it tracks anything here"*) : ;; *) echo "$output"; return 1 ;; esac
   [ -f "$W/d99/__pycache__/x.pyc" ]
+}
+
+# --- v0.13.3 task review, round 1: tracked files reached by case, through a nested repository, or with git's
+# environment pointed elsewhere were deleted; and a folder on the way swapped for a link sent the delete outside
+@test "round 1: a folder whose name differs only in case from a tracked one is refused — the tracked file stays" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  : > "$BATS_TEST_TMPDIR/CaseProbe"
+  if [ ! -e "$BATS_TEST_TMPDIR/caseprobe" ]; then skip "this test filesystem is case-sensitive: .Build and .build are two folders"; fi
+  rm -rf "$W/.build"; mkdir -p "$W/.Build"; printf 't\n' > "$W/.Build/t.txt"; git -C "$W" add -f .Build/t.txt
+  run CA "$W/.build"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $W/.build: git tracks files in it; that is work, not build output. Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$W/.Build/t.txt" ]; [ -z "$(git -C "$W" status --porcelain -- .Build)" ] || git -C "$W" status --porcelain
+}
+
+@test "round 1: a file the outer checkout tracks under a later git init (a nested repository) is kept on both routes, and the line says why" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  mkdir -p "$W/inner/.build"; printf 'x\n' > "$W/inner/.build/x"; git -C "$W" add -f inner/.build/x
+  git init -q "$W/inner"
+  run CA "$W/inner/.build"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $W/inner/.build: git tracks files in it; that is work, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
+  run CA
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $W/inner/.build: git tracks files in it; that is work, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$W/inner/.build/x" ]
+}
+
+@test "round 1: git's environment is not inherited — with GIT_INDEX_FILE or GIT_DIR pointed elsewhere a .build holding a tracked file is refused on both routes" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  printf 't\n' > "$W/.build/t"; git -C "$W" add -f .build/t
+  git init -q --bare "$BATS_TEST_TMPDIR/empty.git"
+  for e in "GIT_INDEX_FILE=/nonexistent" "GIT_DIR=$BATS_TEST_TMPDIR/empty.git"; do
+    run env "$e" CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean --dry-run "$W/.build"
+    [ "$status" -eq 1 ] || { echo "$e: $output"; return 1; }
+    case "$output" in *"refused: $W/.build: git tracks files in it"*) : ;; *) echo "$e: $output"; return 1 ;; esac
+    run env "$e" CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean "$W/.build"
+    [ "$status" -eq 1 ] || { echo "$e: $output"; return 1; }
+    run env "$e" CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean
+    case "$output" in *"refused: $W/.build: git tracks files in it"*) : ;; *) echo "$e: $output"; return 1 ;; esac
+    [ -f "$W/.build/t" ] && [ -f "$W/.build/x/o" ] || { echo "$e: .build went"; return 1; }
+  done
+}
+
+@test "round 1: a scratch folder swapped for a link between the check and the delete sends nothing outside — the path is refused and the other folder is intact; a target swapped for another folder is refused too" {
+  clean_home
+  S="$H/worktrees/01/scratch"; V="$BATS_TEST_TMPDIR/victim"
+  mkdir -p "$V/copy"; printf 'v\n' > "$V/copy/keep"
+  # LEASE_TEST_CLEAN_BETWEEN: a test seam, run between a path's check and its delete
+  run env LEASE_TEST_CLEAN_BETWEEN="mv '$S' '$S.gone' && ln -s '$V' '$S'" CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean "$S/copy"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $S/copy: "*"Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"deleted:"*) echo "$output"; return 1 ;; *) : ;; esac
+  [ -f "$V/copy/keep" ]; [ -f "$S.gone/copy/big" ]
+  rm "$S"; mv "$S.gone" "$S"
+  run env LEASE_TEST_CLEAN_BETWEEN="mv '$S/copy' '$S/copy.old' && mkdir '$S/copy'" CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean "$S/copy"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $S/copy: it changed between the check and the delete. Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$S/copy" ]; [ -f "$S/copy.old/big" ]
+  # an ordinary delete leaves no quarantine folder behind
+  run CA "$S/copy.old"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -z "$(ls -A "$H/state" | grep -- '\.cleaning-' || true)" ] || { ls -A "$H/state"; return 1; }
+}
+
+@test "round 1: quarantine moves a path aside into the home's state folder and returns where it went; a link on the way refuses it" {
+  clean_home
+  S="$H/worktrees/01/scratch"
+  run python3 - "$H" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+q = L.quarantine(root, root / "worktrees/01/scratch/copy")
+print(q)
+print(L.quarantine(root, root / "worktrees/01/scratch/none-such"))
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  q="$(printf '%s\n' "$output" | sed -n 1p)"
+  case "$q" in "$H/state/.cleaning-"*/001-copy) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$q/big" ]; [ ! -e "$S/copy" ]; [ "$(printf '%s\n' "$output" | sed -n 2p)" = None ]
+  mkdir -p "$BATS_TEST_TMPDIR/v/x"; mv "$S" "$S.gone"; ln -s "$BATS_TEST_TMPDIR/v" "$S"
+  run python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1] + "/core"); import leaselib as L; L.quarantine(Path(sys.argv[1]), Path(sys.argv[1]) / "worktrees/01/scratch/x")' "$H"
+  [ "$status" -ne 0 ]; case "$output" in *"Refused"*"link or not a folder"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$BATS_TEST_TMPDIR/v/x" ]
+}
+
+@test "round 1: an empty lease file counts as held — window 01 is refused window 05's scratch, and the empty file stays" {
+  clean_home
+  mkdir -p "$H/worktrees/05/scratch/d"; : > "$H/state/leases/05.json"
+  run CA "$H/worktrees/05/scratch/d"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"window 05 holds that; only it may clean it"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$H/worktrees/05/scratch/d" ]; [ -f "$H/state/leases/05.json" ]
+}
+
+@test "round 1: leases.build_output written as a YAML list, quoted, or space-separated is refused naming the key and showing the comma-separated form" {
+  clean_home
+  for val in "[.build, out]" "'.build', 'out'" ".build out"; do
+    if grep -q '^leases:' "$H/config.yaml"; then sed -i '' "s|^  build_output: .*|  build_output: $val|" "$H/config.yaml"
+    else printf 'leases:\n  build_output: %s\n' "$val" >> "$H/config.yaml"; fi
+    run CA "$H/worktrees/01/thing/.build"
+    [ "$status" -eq 1 ] || { echo "$val: $output"; return 1; }
+    case "$output" in *"leases.build_output"*"comma-separated"*"build_output: .build, __pycache__, .pytest_cache"*) : ;; *) echo "$val: $output"; return 1 ;; esac
+    [ -d "$H/worktrees/01/thing/.build" ]
+  done
 }
