@@ -445,10 +445,26 @@ if [ "$mode" = promote ]; then
 $(python3 "$DAEDALUS_HOME/core/review-inputs.py" nested "$run_json")
 EOF
 else
+  # PROP-048 cause 1 (field report, v0.13.1): with promote.commits_must_be_on set, a window is cut from the staging
+  # branch, which can be a whole release ahead of trunk. Measured against trunk, the staged release counted as the
+  # window's change: a 3-line fix was "large" and got four lenses. So the primary repo's base is origin/<staging
+  # branch>; a checkout without it cannot certify the run (exit 2) — falling back to trunk would bring the bug back
+  # silently. A sibling or nested repo tries origin/<staging branch> first, then today's candidates, and is never
+  # refused. No fetch: a stale origin/<staging branch> only makes the diff larger, the safe direction.
+  stage="$(staging_branch 2>/dev/null || true)"
   if [ "$repo_kind_now" = primary ]; then
-    outer_base="$(base_ref "$target" "origin/$base" "$base" || true)"
+    if [ -n "$stage" ]; then
+      outer_base="$(base_ref "$target" "origin/$stage" || true)"
+      if [ -z "$outer_base" ]; then
+        rm -f "$paths" "$names_raw" "$diff_file"
+        printf 'config promote.commits_must_be_on names %s, but this checkout has no origin/%s — cannot certify the run; no reviewer was started. Fetch it, or fix the config.\n' "$stage" "$stage" >&2
+        exit 2
+      fi
+    else
+      outer_base="$(base_ref "$target" "origin/$base" "$base" || true)"
+    fi
   else   # a sibling's trunk is its origin/HEAD, as a nested repo's is
-    outer_base="$(base_ref "$target" "$(nested_head "$target" || true)" "@{u}" "origin/$base" "$base" || true)"
+    outer_base="$(base_ref "$target" ${stage:+"origin/$stage"} "$(nested_head "$target" || true)" "@{u}" "origin/$base" "$base" || true)"
   fi
   printf '### . (against %s)\n' "${outer_base:-HEAD only — no base ref resolves}" >> "$diff_file"
   repo_diff "$target" "" "$names_raw" "$diff_file" "$outer_base" ${outer_excl[@]+"${outer_excl[@]}"}
@@ -456,7 +472,7 @@ else
     nrepo="$target/$rel"
     [ -d "$nrepo" ] || continue
     git -C "$nrepo" rev-parse --git-dir >/dev/null 2>&1 || continue
-    nbase="$(base_ref "$nrepo" "$(nested_head "$nrepo" || true)" "@{u}" "origin/$base" "$base" || true)"
+    nbase="$(base_ref "$nrepo" ${stage:+"origin/$stage"} "$(nested_head "$nrepo" || true)" "@{u}" "origin/$base" "$base" || true)"
     printf '\n### %s (against %s)\n' "$rel" "${nbase:-HEAD only — no base ref resolves}" >> "$diff_file"
     repo_diff "$nrepo" "$rel/" "$names_raw" "$diff_file" "$nbase"
   done
@@ -523,7 +539,7 @@ if [ "$mode" = branch ]; then
     exit 2
   fi
   lens_list="$(python3 "$RL" lenses "$(cfg verify.lenses 2>/dev/null || true)")" || { rm -f "$paths" "$diff_file"; exit 2; }
-  why="$(plural "$n_lines" line) in $(plural "$n_files" file); lenses from $lens_lines lines or $lens_files files"
+  why="$(plural "$n_lines" line) in $(plural "$n_files" file) against ${outer_base:-HEAD only}; lenses from $lens_lines lines or $lens_files files"
   if [ "$n_lines" -ge "$lens_lines" ] || [ "$n_files" -ge "$lens_files" ]; then
     while IFS= read -r l; do [ -n "$l" ] && lenses+=("$l"); done < <(printf '%s\n' "$lens_list")
     printf 'review-plan: %s lenses (%s) — the change is large (%s)\n' "${#lenses[@]}" "$(printf '%s\n' "${lenses[@]}" | paste -sd, - | sed 's/,/, /g')" "$why" >&2
@@ -612,7 +628,8 @@ prompt="$(mktemp)"
       printf 'Nothing changed since that review: check the earlier findings. A new finding is labelled missed earlier and does not refute, unless it is an observed HIGH with the data or trust flag; report it all the same, as a backlog candidate.\n'
     fi
   fi
-  printf '\n## Diff against %s\n' "$base"
+  # The ref the diff below was actually measured against (the staging branch when promote.commits_must_be_on is set).
+  if [ "$mode" = branch ]; then printf '\n## Diff against %s\n' "${outer_base:-$base}"; else printf '\n## Diff against %s\n' "$base"; fi
   # One section per repository (assembled above). Branch: committed work since
   # the merge base, then uncommitted and untracked work against HEAD. Promote:
   # the merge, trunk_sha_at_prepare..merge_sha.

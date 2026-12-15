@@ -82,6 +82,51 @@ json.dump({"lease": out.rsplit("/", 1)[1][:2], "session_id": "s-lens", "created"
 PY
 }
 
+# staged_fixture — what the staging-branch tests (PROP-048 cause 1) build, in the primary checkout $T: a staging branch
+# `next` cut from main with a 120-line file committed on it (a large release already staged); a bare clone of it as
+# `origin`, so origin/main and origin/next both resolve; the window's branch lease/03 cut from next, with one 3-line
+# commit on top. Against trunk that branch is 123 lines in 2 files; against the staging branch it is 3 lines in 1.
+staged_fixture() {
+  git -C "$T" checkout -q -b next main
+  seq 1 120 > "$T/staged.txt"
+  git -C "$T" add -A; git -C "$T" -c user.email=t@x -c user.name=t commit -q -m staged
+  git clone -q --bare "$T" "$BATS_TEST_TMPDIR/origin.git"
+  git -C "$T" remote add origin "$BATS_TEST_TMPDIR/origin.git"
+  git -C "$T" fetch -q origin
+  git -C "$T" checkout -q -B lease/03 next
+  printf 'a\nb\nc\n' >> "$T/marker.txt"
+  git -C "$T" add -A; git -C "$T" -c user.email=t@x -c user.name=t commit -q -m small
+}
+
+@test "PROP-048 cause 1: with promote.commits_must_be_on set, a small branch on top of a large staged release is reviewed as small, by one reviewer, against the staging branch" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"; staged_fixture
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'review: one reviewer' || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'against origin/next' || { echo "$output"; return 1; }
+  [ "$(count_prompts all)" -eq 1 ]
+  grep -q 'marker.txt' "$STUB/prompt-all-1"
+  ! grep -q 'staged.txt' "$STUB/prompt-all-1"
+  grep -q '^## Diff against origin/next$' "$STUB/prompt-all-1"
+}
+
+@test "without promote.commits_must_be_on the same branch is reviewed against trunk, by the lenses, as in v0.13.0" {
+  write_config; staged_fixture
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'review: [0-9]* lenses' || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'against origin/main' || { echo "$output"; return 1; }
+  ls "$STUB" | grep -q '^prompt-' && grep -q 'staged.txt' "$(ls "$STUB"/prompt-* | head -1)"
+}
+
+@test "a staging branch the checkout does not have stops the review: exit 2, the sentence names promote.commits_must_be_on, no reviewer starts" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: ghost')"; staged_fixture
+  gates
+  [ "$status" -ne 0 ]
+  printf '%s\n' "$output" | grep -q 'config promote.commits_must_be_on names ghost, but this checkout has no origin/ghost' || { echo "$output"; return 1; }
+  ! ls "$STUB" | grep -q '^prompt-'
+}
+
 @test "a small change gets one reviewer, and the run says so and why" {
   write_config; small_change
   gates
@@ -102,7 +147,7 @@ PY
     [ "$(count_prompts "$l")" -eq 1 ] || { echo "lens $l: $(ls "$STUB")"; return 1; }
   done
   [ "$(count_prompts all)" -eq 0 ]
-  printf '%s\n' "$output" | grep -q 'review: 4 lenses (criteria, trust, upgrade, failure) — the change is large (120 lines in 1 file; lenses from 50 lines or 10 files)' || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'review: 4 lenses (criteria, trust, upgrade, failure) — the change is large (120 lines in 1 file against main; lenses from 50 lines or 10 files)' || { echo "$output"; return 1; }
   id="$(run_id)"; m="$DAEDALUS_HOME/vault/evidence/$id-review.md"
   [ -f "$m" ]
   # One finding at big.txt:7, with one reviewer's labels, naming both lenses; the other kept.

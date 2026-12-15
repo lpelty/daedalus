@@ -431,6 +431,18 @@ refute_timeout() {
   return 1
 }
 
+# staging_branch — promote.commits_must_be_on (v0.12.9): the branch every commit promote merges must already be on. A
+# branch review is measured against it (PROP-048 cause 1, v0.13.2): a window cut from a staging branch that is far
+# ahead of trunk was reviewed against trunk, so the whole staged release counted as its change and a 3-line fix got the
+# lenses. Prints the branch and returns 0; prints nothing and returns 1 when the key is unset or empty. Callers
+# decide what an unset key means (it must behave as v0.13.0).
+staging_branch() {
+  local s
+  s="$(cfg promote.commits_must_be_on 2>/dev/null)" || return 1
+  [ -n "$s" ] || return 1
+  printf '%s\n' "$s"
+}
+
 scaffold_repo() {
   local url="$1" dest="$2" tmp d existing
   [ -n "$url" ] || die "scaffold_repo: url is required"

@@ -466,3 +466,14 @@ r = Path(sys.argv[2])
 print(v.sibling_names(r), v.repo_kind(r, "thing"), v.repo_kind(r, "thing/sub"), v.repo_kind(r, "portico"), repr(v.repo_kind(r, "nope")), v.tree_rels(r, "thing"), v.tree_rels(r, "portico"))' "$H/core" "$H")"
   [ "$got" = "['portico'] primary nested sibling '' ['sub'] []" ]
 }
+
+@test "staging_branch prints the configured branch, and returns 1 printing nothing when the key is unset" {
+  printf 'promote:\n  commits_must_be_on: next\n' >> "$TESTCFG"
+  run staging_branch
+  [ "$status" -eq 0 ]
+  [ "$output" = "next" ]
+  grep -v 'promote:\|commits_must_be_on' "$TESTCFG" > "$TESTCFG.new"; mv "$TESTCFG.new" "$TESTCFG"
+  run staging_branch
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+}
