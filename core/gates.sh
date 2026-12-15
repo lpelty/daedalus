@@ -268,6 +268,19 @@ fingerprint() {
 }
 
 config_sha="$(shasum -a 256 "$DAEDALUS_CONFIG" | awk '{print $1}')"
+# PROP-048 cause 8, PROP-047 (field report, 2026-12): config_sha hashes the whole file, so setting promote.confirm — a
+# key neither the gates nor the review read — made the next run of an unchanged tree run the full suite again, twice in
+# one deployment. gates_config_sha hashes only what they can read (verifylib.gates_config_sha: comments, blank lines,
+# the recall, memory, leases and proposals blocks and promote.confirm left out); reuse compares it. config_sha keeps its
+# meaning. Empty when it cannot be computed (no verifylib.py beside this script): the run then records none, and a
+# later run can only be reused by a record's whole-file hash, as before this release.
+gates_config_sha="$(python3 -c 'import sys
+sys.dont_write_bytecode = True          # a new core/__pycache__ would itself be a modified core/
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+import verifylib
+print(verifylib.gates_config_sha(Path(sys.argv[2])))' "$DAEDALUS_HOME/core" "$DAEDALUS_CONFIG" 2>/dev/null)" || gates_config_sha=""
+printf '%s\n' "$gates_config_sha" | grep -qxE '[0-9a-f]{64}' || gates_config_sha=""
 fp_before="$(fingerprint)"
 fp_secs="$(sed -n 's/^fingerprint_secs=//p' "$ev_state/fingerprint.err" 2>/dev/null | tail -1)"
 [ -n "$fp_secs" ] || fp_secs=0
@@ -278,19 +291,22 @@ fp_secs="$(sed -n 's/^fingerprint_secs=//p' "$ev_state/fingerprint.err" 2>/dev/n
 # --skip-review away. Nothing asked "has this exact tree already passed?" although every run.json records what it
 # takes to answer: the tree's content fingerprint (fingerprint.sh — independent of HEAD and the index, untracked
 # content included), the config_sha of the gate definition and the outcome. So, before any setup step or gate: an
-# earlier run with the same fingerprint, the same config_sha and the same distribution core/ tree, whose gates all
+# earlier run with the same fingerprint, the same gate-relevant config (gates_config_sha since PROP-048 cause 8; the
+# whole-file config_sha for a record without it) and the same distribution core/ tree, whose gates all
 # passed, makes this run PASS by reuse — a normal record and summary, manifested the same way, carrying reused_from
 # and the earlier run's gate rows, and no setup or gate command executed. Here, so every caller gets it unchanged:
 # promote's prepare, --skip-review's prepare, a window re-running gates on a tree it has not changed.
 #
 # What counts as "passed its gates": gates_result PASS — the gates' outcome before the reviewer spoke. A run whose
-# review REFUTED it, or that the reviewer could not certify, is result FAIL, but its gates passed, and the same tree
-# passes them again; the reviewer is a separate rung and still runs on this run as on any PASS (verify.refute).
+# review REFUTED it is result FAIL, and one whose review gave no verdict is result UNREVIEWED (PROP-048 cause 7), but
+# the gates of both passed, and the same tree passes them again; the reviewer is a separate rung and still runs on
+# this run as on any PASS (verify.refute) — after an UNREVIEWED run, running again costs only the review.
 # Never reused: a null fingerprint (fingerprint.sh's own rule — null is never citable, so it matches nothing), a
 # gates FAIL, an INVALID or RUNNING run, a run from before this release (it records no core_tree), and a run.json the
 # manifest does not list: the boundary hook sanctions evidence only when it is manifested and has its state-side
 # record, and a hand-written run.json at a path gates.sh never manifested is not evidence gates.sh wrote. The vault
-# summary must be manifested too and name the same fingerprint and config-sha.
+# summary must be manifested too and name the same fingerprint and the same config hash (gates-config-sha, or
+# config-sha for a record without it).
 #
 # The distribution core/ tree is HEAD:core of this home (distcheck.committed_dist), recorded only while core/ on
 # disk is exactly HEAD's (distcheck.distribution_state): a modified core/ records null and matches nothing, since
@@ -320,7 +336,7 @@ home_config_sha="$(shasum -a 256 "$DAEDALUS_HOME/config.yaml" 2>/dev/null | awk 
 core_tree="null"; reused_from=""; reused_gates="$(mktemp)" || die "cannot create a temp file for the reuse lookup"
 IFS= read -r -d '' reuse_script <<'PY'
 import json, os, re, sys
-home, fp, config_sha, own, out, mode, lease, home_config_sha, tree_repo, primary = sys.argv[1:11]
+home, fp, config_sha, own, out, mode, lease, home_config_sha, tree_repo, primary, gates_config_sha = sys.argv[1:12]
 core_tree = None
 try:
     sys.dont_write_bytecode = True          # a new core/__pycache__ would itself be a modified core/
@@ -367,9 +383,14 @@ for name in names:
     # v0.13.0: a run stands only for the tree it tested; a record from before v0.13.0 has no tree_repo and is the primary's
     if (rec.get("tree_repo") or primary) != tree_repo:
         continue
-    if (rec.get("run_id") != name or rec.get("fingerprint") != fp or rec.get("config_sha") != config_sha
+    # PROP-048 cause 8: the gate-relevant hash when the record has one (verifylib.same_gates_config, with this run's
+    # hash passed in); a record without it (v0.13.0 or earlier) on the whole file, exactly as v0.13.0 reused it.
+    recorded = rec.get("gates_config_sha")
+    same_config = (bool(gates_config_sha) and recorded == gates_config_sha) if recorded else rec.get("config_sha") == config_sha
+    if (rec.get("run_id") != name or rec.get("fingerprint") != fp or not same_config
             or rec.get("core_tree") != core_tree or rec.get("gates_result") != "PASS"
-            or rec.get("result") not in ("PASS", "FAIL") or rec.get("invalid_reason") or rec.get("setup_failed")
+            or rec.get("result") not in ("PASS", "FAIL", "UNREVIEWED")    # PROP-048 cause 7: no verdict, gates passed
+            or rec.get("invalid_reason") or rec.get("setup_failed")
             or rec.get("quick")                                   # v0.12.9: a quick promote's run stands for nothing
             or not isinstance(gates, list) or not gates
             or not all(isinstance(g, dict) and g.get("exit") == 0 for g in gates)):
@@ -384,7 +405,7 @@ for name in names:
     summary = os.path.join(ev_vault, name + ".md")
     fm = frontmatter(summary)
     if (os.path.realpath(summary) not in manifest or fm.get("fingerprint") != fp
-            or fm.get("config-sha") != config_sha):
+            or (fm.get("gates-config-sha") != gates_config_sha if recorded else fm.get("config-sha") != config_sha)):
         continue
     with open(out, "w") as fh:
         json.dump({"gates": gates, "tree": rec.get("tree"), "commit": rec.get("commit"),
@@ -393,7 +414,7 @@ for name in names:
     break
 PY
 reuse_out="$(python3 -c "$reuse_script" "$DAEDALUS_HOME" "$fp_before" "$config_sha" "$run_id" "$reused_gates" \
-  "$tree_mode" "$lease_nn" "$home_config_sha" "$repo_key" "$(target_name)" 2>/dev/null)"
+  "$tree_mode" "$lease_nn" "$home_config_sha" "$repo_key" "$(target_name)" "$gates_config_sha" 2>/dev/null)"
 core_tree="$(printf '%s\n' "$reuse_out" | sed -n 1p)"
 reused_from="$(printf '%s\n' "$reuse_out" | sed -n 2p)"
 [ -n "$core_tree" ] || core_tree="null"
@@ -648,8 +669,8 @@ result=PASS
 if [ "$fp_before" = "null" ] || [ "$fp_after" = "null" ] || [ "$fp_before" != "$fp_after" ]; then
   result=INVALID
 fi
-# The gates' own outcome, kept apart from `result`, which the reviewer may still turn to FAIL below: reuse (A above)
-# asks whether this tree passed its gates, not whether a review stood.
+# The gates' own outcome, kept apart from `result`, which the reviewer may still turn to FAIL or UNREVIEWED below:
+# reuse (A above) asks whether this tree passed its gates, not whether a review stood.
 gates_result="$result"
 
 # The evidence summary — no output excerpt; the vault is a pushed
@@ -666,8 +687,11 @@ gates_result="$result"
 # summary from the path passed as its third argument.
 write_summary() {   # write_summary <path> <result>
   {
-    printf -- '---\ntype: evidence\nrun-id: %s\nresult: %s\nfingerprint: %s\nconfig-sha: %s\ncreated: %s\n---\n' \
-      "$run_id" "$2" "$fp_before" "$config_sha" "$started"
+    # gates-config-sha (PROP-048 cause 8): the gate-relevant config hash the reuse lookup compares; absent when it
+    # could not be computed, and the summary then reads as one from before this release.
+    printf -- '---\ntype: evidence\nrun-id: %s\nresult: %s\nfingerprint: %s\nconfig-sha: %s\n' "$run_id" "$2" "$fp_before" "$config_sha"
+    [ -z "$gates_config_sha" ] || printf 'gates-config-sha: %s\n' "$gates_config_sha"
+    printf 'created: %s\n---\n' "$started"
     printf '# Gate run %s — %s\n\n' "$run_id" "$2"
     if [ -n "$promote_id" ]; then printf 'Reviewer: runs on the merged diff in this promotion\n\n'; fi
     printf '| # | command | exit | seconds | log |\n|---|---|---|---|---|\n'
@@ -701,6 +725,10 @@ write_summary() {   # write_summary <path> <result>
       done
     fi
     [ -z "$invalid_reason" ] || printf '\nINVALID: %s\n' "$invalid_reason"
+    # PROP-048 cause 7: a fixed sentence, never the reviewer tool's own words (they stay in the state-side run.json).
+    # Cause-neutral (final review of v0.13.2): what to do depends on why (gates.sh's last sentence, PROP-048 I2), and
+    # "run the gates again" was false when there was nothing to review.
+    [ "$2" != UNREVIEWED ] || printf '\nThe gates passed; the review gave no verdict. Why, and what to do next, is in the terminal output of this run and in its state-side record.\n'
   } > "$1"
 }
 summary_tmp="$(mktemp)" || die "cannot create a temp file for the evidence summary"
@@ -729,13 +757,26 @@ write_summary "$summary_tmp" "$result"
 # operator's. The count lives in state/refutations/<NN>.json and starts again when the window's lease is new (its
 # created time changed: released and taken again) or has promoted since (its promoted list grew); an unleased run
 # counts against the target's checked-out branch. Never fails the run: a count it cannot keep is a count not shown.
+# PROP-048 cause 5 (field report, v0.13.1): with releases staged on promote.commits_must_be_on, a window's branch goes
+# to the staging branch release after release under one lease, and a release's first refutation said "refuted 3
+# times" and showed the three choices. So each record keeps the reviewed tree's HEAD ("head") and whether that tree
+# was clean ("clean": this run's clean-copy tree mode), and when a staging branch is set, the record was clean and its
+# head is an ancestor of origin/<staging branch>, the work it counted is staged: the count starts again at 1. A
+# judgement of uncommitted or untracked work was not a judgement of HEAD, so it never counts as staged (task 4 review,
+# fix round 1: a window whose HEAD was already on the staging branch, its change uncommitted, stayed at 1 forever and
+# never showed the choices). A rebase onto the staging branch that did not stage the work leaves the head off it and
+# the count goes on. A record with no head or no "clean" (v0.13.0, or before the flag) counts on, as before; no
+# staging branch: as v0.13.0.
 refuted_choices() {
-  local n script branch
+  local n script branch head stage clean=dirty
+  [ "$tree_mode" != clean-copy ] || clean=clean
   branch="$(git -C "$(target_path 2>/dev/null || printf .)" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+  head="$(git -C "${run_dir:-$target}" rev-parse HEAD 2>/dev/null || true)"
+  stage="$(staging_branch 2>/dev/null || true)"
   # read, not a heredoc inside $(...): bash 3.2 mis-parses quotes in a heredoc body there
   IFS= read -r -d '' script <<'PY'
-import json, os, sys
-home, nn, branch = sys.argv[1:4]
+import json, os, subprocess, sys
+home, nn, branch, head, repo, ref, clean = sys.argv[1:8]
 key = {"lease": nn or None, "branch": branch or None}
 if nn:
     try:
@@ -750,14 +791,25 @@ try:
     rec = json.load(open(path))
 except (OSError, ValueError):
     rec = {}
-count = (rec.get("count") or 0) + 1 if rec.get("key") == key else 1
+staged = False
+if ref and rec.get("head") and rec.get("clean") is True:
+    try:
+        staged = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", rec["head"], ref],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        staged = False
+count = (rec.get("count") or 0) + 1 if rec.get("key") == key and not staged else 1
+out = {"key": key, "count": count, "clean": clean == "clean"}
+if head:
+    out["head"] = head
 tmp = path + ".tmp"
 with open(tmp, "w") as fh:
-    json.dump({"key": key, "count": count}, fh)
+    json.dump(out, fh)
 os.replace(tmp, path)
 print(count)
 PY
-  n="$(python3 -c "$script" "$DAEDALUS_HOME" "${1:-}" "$branch" 2>/dev/null)" || return 0
+  n="$(python3 -c "$script" "$DAEDALUS_HOME" "${1:-}" "$branch" "$head" "$target" "${stage:+origin/$stage}" "$clean" 2>/dev/null)" || return 0
   case "$n" in ''|*[!0-9]*) return 0 ;; esac
   [ "$n" -ge 2 ] || return 0
   local who="this branch"
@@ -805,8 +857,9 @@ if [ "$result" = PASS ] && [ "$refute_on" -eq 1 ]; then
   fi
 fi
 [ -z "$invalid_reason" ] || [ "$result" != PASS ] || result=INVALID
+unreviewed=0; no_verdict=""; nv_kind=""
 if [ "$result" = PASS ] && [ "$refute_on" -eq 1 ]; then
-  refute_msg="$(bash "$DAEDALUS_HOME/core/refute.sh" "$run_id" "$criteria" "$summary_tmp" --repo "$repo_key" ${review_copy[@]+"${review_copy[@]}"} 2>&1 >/dev/null)"
+  refute_msg="$(bash "$DAEDALUS_HOME/core/refute.sh" "$run_id" "$criteria" "$summary_tmp" --repo "$repo_key" ${review_copy[@]+"${review_copy[@]}"} --tree "$([ "$tree_mode" = clean-copy ] && printf clean || printf dirty)" 2>&1 >/dev/null)"
   refute_code=$?
   # How the change was reviewed — one reviewer or several lenses, and why; how the earlier findings fared — shown
   # whatever the verdict, and kept out of the message a failure shows (review-lenses.py, refute.sh).
@@ -814,27 +867,36 @@ if [ "$result" = PASS ] && [ "$refute_on" -eq 1 ]; then
   # C1 (review 2026-10-22): the verdict and every reviewer call id, as refute.sh read them, go into this run's
   # state-side run.json — what promote later requires before it reuses this run's review.
   review_json="$(printf '%s\n' "$refute_msg" | sed -n 's/^review-record: //p' | tail -1)"
-  refute_msg="$(printf '%s\n' "$refute_msg" | grep -v '^review-plan: ' | grep -v '^review-record: ')"
-  if [ "$refute_code" -ne 0 ]; then
+  # PROP-048 I2: why the review gave no verdict, as refute.sh classed it (empty when it did not), for the last sentence.
+  nv_kind="$(printf '%s\n' "$refute_msg" | sed -n 's/^review-no-verdict: //p' | tail -1)"
+  refute_msg="$(printf '%s\n' "$refute_msg" | grep -v '^review-plan: ' | grep -v '^review-record: ' | grep -v '^review-no-verdict: ')"
+  if [ "$refute_code" -eq 1 ]; then
+    # Exit 1 = REFUTED; the review file is the fail_log.
     result=FAIL; failed=1
-    if [ "$refute_code" -eq 1 ]; then
-      # Exit 1 = REFUTED; the review file is the fail_log.
-      fail_log="$ev_vault/$run_id-review.md"
-      notes="$(printf '%s\n' "$refute_msg" | sed -n 's/^verdict-note: //p')"
-      [ -z "$notes" ] || log "review REFUTED; $notes"
-      refuted_choices "$lease_nn"
-    else
-      # Exit 2 = the refuter could not certify: CLI missing, python3 missing,
-      # CLI failed or timed out and was killed (no review file was written),
-      # nothing to review, or a reply with no VERDICT line (review file
-      # exists; the refuter's message carries its path). Any other code =
-      # refute.sh itself died — a signal, a die — and there is no verdict
-      # either. Only 0 is STANDS; an allow-list of failure codes once let
-      # 143 stay PASS. Either way the refuter's own message is the honest
-      # fail_log.
-      log "refute: $refute_msg"
-      fail_log="$refute_msg"
-    fi
+    fail_log="$ev_vault/$run_id-review.md"
+    notes="$(printf '%s\n' "$refute_msg" | sed -n 's/^verdict-note: //p')"
+    [ -z "$notes" ] || log "review REFUTED; $notes"
+    refuted_choices "$lease_nn"
+  elif [ "$refute_code" -ne 0 ]; then
+    # Exit 2 = the refuter could not certify: CLI missing, python3 missing,
+    # CLI failed twice or timed out and was killed (no review file was written),
+    # a prompt over verify.review_max_bytes, nothing to review, or a reply with
+    # no VERDICT line (review file exists; the refuter's message carries its
+    # path). Any other code = refute.sh itself died — a signal, a die — and
+    # there is no verdict either. Only 0 is STANDS; an allow-list of failure
+    # codes once let 143 stay PASS.
+    # PROP-048 cause 7 (field report, v0.13.1): every one of these used to end the run as FAIL — "one or more gates
+    # failed" — though every gate had passed. Of 22 field failures, 9 were one reviewer outage, 2 an expired login and
+    # 11 a prompt too large for the reviewer; the operator read a failed change, and the run was counted beside the
+    # REFUTED ones. A review that gave no verdict is now its own result, UNREVIEWED: not a pass (every reader that is
+    # not handed PASS refuses it), not a refutation (it is not counted towards the operator's three choices), and its
+    # passing gates are reused by the next run on the same tree, so running again costs only the review. The reason,
+    # which may carry the reviewer tool's own error text, goes to the state-side run.json (no_verdict) and to the
+    # terminal only: the vault is a pushed repository, and its summary says just that the review gave no verdict.
+    result=UNREVIEWED; unreviewed=1
+    no_verdict="$(printf '%s\n' "$refute_msg" | sed -n '/[^[:space:]]/{p;q;}')"
+    [ -n "$no_verdict" ] || no_verdict="the reviewer exited $refute_code and said nothing"
+    log "refute: $refute_msg"
   fi
 fi
 
@@ -868,12 +930,12 @@ rerun_tmp="$(mktemp)" || die "cannot create a temp file for gate rows"
 printf '%s' "$rerun_rows" > "$rerun_tmp"
 GATES_REPO_KEY="$repo_key" python3 - "$ev_state/run.json" "$run_id" "$started" "$fp_before" "$fp_secs" "$config_sha" "$result" "$rows_tmp" "$lease_nn" "$session_id" "$promo_ctx" "$setup_failed" "$invalid_reason" \
     "$gates_result" "$core_tree" "$reused_from" "$reused_gates" "$rerun_tmp" \
-    "$tree_mode" "$clean_commit" "$clean_nested" "$refute_on" "${review_json:-}" "$quick" "$quick_cmd" "$quick_why" <<'PY'
+    "$tree_mode" "$clean_commit" "$clean_nested" "$refute_on" "${review_json:-}" "$quick" "$quick_cmd" "$quick_why" "$no_verdict" "$gates_config_sha" <<'PY'
 import json, os, sys, time
 out, run_id, started, fp, fp_secs, config_sha, result, rows_path, lease, sid, ctx, setup_failed, invalid = sys.argv[1:14]
 gates_result, core_tree, reused_from, reused_gates, rerun_path = sys.argv[14:19]
 tree_mode, commit, nested_commits, refute_on, review_json = sys.argv[19:24]
-quick, quick_cmd, quick_why = sys.argv[24:27]
+quick, quick_cmd, quick_why, no_verdict, gates_config_sha = sys.argv[24:29]
 gates, setup = [], []
 with open(rows_path) as fh:
     gate_part, _, setup_part = fh.read().partition("\n\n")
@@ -906,6 +968,9 @@ if reused_from:
     tree = {k: src.get(k) for k in ("tree", "commit", "nested_commits") if src.get(k) is not None}
 rec = {"run_id": run_id, "started": started, "fingerprint": fp, "fingerprint_secs": int(fp_secs or 0),
        "config_sha": config_sha, "core_tree": None if core_tree in ("", "null") else core_tree,
+       # PROP-048 cause 8: the gate-relevant config hash (verifylib.gates_config_sha); left out when it could not be
+       # computed, so the record is then reused, and a citation of it checked, on config_sha alone, as before
+       **({"gates_config_sha": gates_config_sha} if gates_config_sha else {}),
        "setup": setup, "gates": gates, "gates_result": gates_result, "result": result,
        "lease": lease or None, "session_id": sid or None, "refuter": "on" if refute_on == "1" else "off",
        # v0.13.0: repo = the repo this run is for; tree_repo = the repo whose tree was tested (a nested promote tests
@@ -926,6 +991,8 @@ if int(setup_failed or 0):
     rec["setup_failed"] = int(setup_failed)
 if invalid:
     rec["invalid_reason"] = invalid
+if result == "UNREVIEWED":
+    rec["no_verdict"] = no_verdict          # why the review gave no verdict; state-side only (PROP-048 cause 7)
 if ctx:
     c = json.load(open(ctx))
     rec.update({k: c.get(k) for k in ("promote_id", "merge_sha", "trunk_sha_at_prepare", "repo", "nested")})
@@ -952,6 +1019,29 @@ if [ "$failed" -ne 0 ]; then
   log "run-id: $run_id"
   log "log: $fail_log"
   die "one or more gates failed"
+fi
+# PROP-048 cause 7: an UNREVIEWED run names itself as a failed run does (run-id first) and exits 1, but never ends on
+# the bare run id a pass prints, so nothing can cite it as one.
+# PROP-048 I2 (final review of v0.13.2): the closing sentence depends on why there was no verdict (refute.sh's
+# review-no-verdict line). "Run the gates again" was said every time, and with a staging branch set a window whose work
+# was all on it re-ran into the same empty diff, again and again, or asked for --skip-review. The result is UNREVIEWED
+# whatever the cause; only the sentence changes.
+if [ "$unreviewed" -eq 1 ]; then
+  log "run-id: $run_id"
+  again="Run the gates again: on the same tree the passing gates are reused and only the review runs."
+  case "$nv_kind" in
+    nothing*)
+      nv_ref="${nv_kind#nothing}"; nv_ref="${nv_ref# }"
+      nv_stage="$(staging_branch 2>/dev/null || true)"
+      if [ -n "$nv_stage" ] && [ "$nv_ref" = "origin/$nv_stage" ]; then
+        die "the gates passed; the review gave no verdict ($no_verdict). There is no change against $nv_ref to review: this branch's work is already on origin/$nv_stage (config promote.commits_must_be_on). An earlier run of this same tree is the one to cite, and promote reviews what goes to trunk."
+      fi
+      die "the gates passed; the review gave no verdict ($no_verdict). There is no change against ${nv_ref:-trunk} to review." ;;
+    config)
+      die "the gates passed; the review gave no verdict ($no_verdict). Fix what that names, then run the gates again: on the same tree the passing gates are reused and only the review runs." ;;
+    *)
+      die "the gates passed; the review gave no verdict ($no_verdict). $again" ;;
+  esac
 fi
 if [ "$result" = INVALID ]; then
   log "run INVALID — do not cite"

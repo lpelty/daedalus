@@ -166,6 +166,90 @@ def sha256_file(p: Path) -> str:
         return ""
 
 
+# PROP-048 cause 8, PROP-047 (field report, 2026-12): reuse of a passing run, promote's reuse of a window's review and
+# a claim's citation all compared a hash of the whole config.yaml, so setting promote.confirm: tty — read by nothing
+# the gates or the review do — threw a reusable pass away twice in one deployment, a full suite each time. What they
+# compare now is the config with the keys known to be irrelevant left out. The list is short on purpose: a key not on
+# it counts, unknown blocks included, so any doubt falls toward running the suite. promote.commits_must_be_on stays:
+# the review reads it.
+GATES_IRRELEVANT_BLOCKS = ("recall", "memory", "leases", "proposals")
+GATES_IRRELEVANT_PROMOTE_KEYS = ("confirm",)
+# awk's [[:space:]] in the C locale: what lib.sh treats as whitespace at the start of a line.
+_AWK_SPACE = " \t\n\v\f\r"
+
+
+def _block_start(line: str) -> bool:
+    """Whether a config line starts a top-level block, as lib.sh decides it. These two must stay in step with lib.sh:
+    cfg_list ends a block at /^[^[:space:]#-]/ and starts one at "^"key":" (cfg, for a dotted key, ends one at
+    /^[^[:space:]#]/ — a column-0 "- item" ends it there, where cfg_list reads it as an item of the block it is in; the
+    hash follows cfg_list, which reads the gate lists, and a line kept that cfg cannot see only errs toward running
+    the suite). So any line whose first character is not whitespace, not # and not - starts a block, named by the
+    text before its first ":". Review finding, Task 7 round 1: the narrower ^[A-Za-z_][A-Za-z0-9_]*: missed a
+    sibling's gates_my-lib: (sibling names may hold - or .), folded it into the block before it, and when that was
+    an irrelevant block the sibling's gate commands left the hash — a changed sibling gate reused a stale PASS."""
+    return bool(line) and line[0] not in _AWK_SPACE and line[0] not in "#-"
+
+
+def gates_config_sha(path: Path) -> str:
+    """sha256 of config.yaml as the gates, the fingerprint and the review read it: blank and comment-only lines
+    dropped, every line of the top-level blocks in GATES_IRRELEVANT_BLOCKS dropped, and inside the top-level block
+    promote, the line whose key is confirm (at the block's own indent) — and the bare "promote:" line itself when
+    nothing else in that block is kept. Blocks start and end where lib.sh sees them (_block_start). Everything else
+    is kept, byte for byte: lines are split on "\n" only, so a carriage return stays on its line as cfg_list leaves
+    it on a gate command — a CRLF config runs different commands and hashes differently. "" when the file cannot be
+    read."""
+    try:
+        text = path.read_bytes().decode("utf-8", errors="surrogateescape")
+    except OSError:
+        return ""
+    kept: List[str] = []
+    block = None
+    child_indent: Optional[int] = None
+    promote_header: Optional[str] = None     # a bare "promote:" waits until the block keeps a line of its own
+    for line in text.split("\n"):
+        bare = line.strip(_AWK_SPACE)        # only for the blank-or-comment test; the line itself is hashed as read
+        if not bare or bare.startswith("#"):
+            continue
+        starts = _block_start(line)
+        if starts:
+            # Review finding (Task 7, deferred to v0.13.2): a column-0 line with no ":" reading exactly "leases" (or
+            # another irrelevant block's name) was taken as that block, and the lines after it left the hash — a
+            # malformed config, but it failed open; a bare "promote" line raised IndexError. lib.sh opens a named
+            # block only at "key:", so a line with no colon ends the block before it and names none: what follows
+            # it counts.
+            block = line.split(":", 1)[0] if ":" in line else None
+            child_indent = None
+            promote_header = None
+            if block == "promote" and not line.split(":", 1)[1].split("#", 1)[0].strip(_AWK_SPACE):
+                # A promote block that holds only confirm is no block at all to the gates: adding
+                # "promote:\n  confirm: tty" to a config without one (the field case) must not move the hash.
+                promote_header = line
+                continue
+        if block in GATES_IRRELEVANT_BLOCKS:
+            continue
+        if block == "promote" and not starts:
+            indent = len(line) - len(line.lstrip(_AWK_SPACE))
+            if child_indent is None:
+                child_indent = indent
+            if indent == child_indent and bare.split(":", 1)[0].strip(_AWK_SPACE) in GATES_IRRELEVANT_PROMOTE_KEYS:
+                continue
+            if promote_header is not None:
+                kept.append(promote_header)
+                promote_header = None
+        kept.append(line)
+    return hashlib.sha256("\n".join(kept).encode("utf-8", errors="surrogateescape")).hexdigest()
+
+
+def same_gates_config(rec: dict, config: Path) -> bool:
+    """Whether a run record was made under the config that `config` holds now, as far as the gates and the review
+    can tell. A record with gates_config_sha is compared on it; one without (written by v0.13.0 or earlier, or by a
+    home that could not compute it) on the whole file, exactly as v0.13.0 compared it."""
+    recorded = rec.get("gates_config_sha")
+    if recorded:
+        return recorded == gates_config_sha(config)
+    return bool(rec.get("config_sha")) and rec.get("config_sha") == sha256_file(config)
+
+
 CONFIG_CHANGES = Path("state") / "config-changes.json"
 
 
@@ -524,8 +608,15 @@ def claims(root: Path, since_sha: Optional[str], since_time: Optional[float],
             continue
         if lease != "*" and doc_lease(fm) != (lease or ""):
             continue
-        created = fm.get("created", "")[:19]
-        if created and created < first:
+        # Compared by day. The proposal template writes a date only
+        # (created: YYYY-MM-DD) while the first evidence carries a time of day,
+        # and as strings "2026-12-15" sorts before "2026-12-15T09:00:00": a
+        # claim made on the day of a deployment's first gate run read as older
+        # than that run and was never checked (found 2026-12-15, while
+        # repairing the hook's tests). A claim from that day counts; one from
+        # an earlier day is still left alone.
+        created = fm.get("created", "").strip()[:10]
+        if created and created < first[:10]:
             continue
         out.append((p, fm))
     return out
@@ -566,8 +657,11 @@ def run_record(root: Path, run_id: str) -> Optional[dict]:
         return None
     if not fm:
         return None
-    return {"result": fm.get("result", ""), "fingerprint": fm.get("fingerprint", ""),
-            "config_sha": fm.get("config-sha", ""), "gates": [], "source": "vault"}
+    rec = {"result": fm.get("result", ""), "fingerprint": fm.get("fingerprint", ""),
+           "config_sha": fm.get("config-sha", ""), "gates": [], "source": "vault"}
+    if fm.get("gates-config-sha"):
+        rec["gates_config_sha"] = fm["gates-config-sha"]     # PROP-048 cause 8
+    return rec
 
 
 PROMO_REFUSED = "%s cites a promotion's gate run (%s); a window's claim needs its own core/gates.sh run"

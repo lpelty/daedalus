@@ -61,6 +61,10 @@ E='[*[:space:].!]*$'
 # observed HIGH with a flag. Everything else is a backlog candidate, listed on stderr with its labels; the review
 # file keeps the reasoning. The reviewer's own VERDICT line is still required — it is how a truncated review is
 # told from a finished one — but in a labelled review the labels decide, in both directions.
+# A merged review (several lenses) gives each finding one reviewer's labels whole, never a mix of two reviewers' (v0.13.2,
+# PROP-048 cause 2: a deployment's merged files refuted six times on a finding no reviewer's own labels counted, though
+# every reviewer's file alone stood): core/review-lenses.py's pick_labels takes the strongest counting reviewer's, else
+# the strongest that counts once its live-only flag is dropped (a live check), else the strongest; this reads the result.
 #
 # Fail closed: a labelled review in which any finding heading lacks a label, carries an unknown one or two of one
 # kind, or that has no verdict line, is NONE (exit 2) — never STANDS. A heading without its reach is unlabelled too,
@@ -236,9 +240,14 @@ fi
 # (state/clean-copy/<run-id>/<target>, gates.sh). The diff, the reviewer's tree and the paths the prompt names are the
 # copy's, so the review is of the commit the gates tested, whatever the worktree does meanwhile; the window's branch,
 # which keys the findings ledger, is still read from this session's own tree.
-mode=branch; render_only=0; pos=(); review_copy=""
+# --tree clean|dirty (branch mode): whether the tree this review judges had nothing uncommitted or untracked, as
+# gates.sh decided it (its clean-copy tree mode). Without it (refute.sh run on its own) a --review-copy is clean (a
+# checkout of one commit), and otherwise the reviewed tree is clean by gates.sh's own rule (repo_heads): every
+# repository of it a work tree with nothing in `git status --porcelain --untracked-files=all` and a HEAD.
+mode=branch; render_only=0; pos=(); review_copy=""; judged_tree=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --tree) judged_tree="${2:-}"; shift; [ "$#" -gt 0 ] && shift ;;
     --mode) mode="${2:-}"; shift; [ "$#" -gt 0 ] && shift ;;
     --render-only) render_only=1; shift ;;
     --review-copy) review_copy="${2:-}"; shift; [ "$#" -gt 0 ] && shift ;;
@@ -248,10 +257,19 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 case "$mode" in branch|promote) : ;; *) printf 'refute.sh: --mode is branch or promote (got: %s)\n' "$mode" >&2; exit 2 ;; esac
+case "$judged_tree" in ''|clean|dirty) : ;; *) printf 'refute.sh: --tree is clean or dirty (got: %s)\n' "$judged_tree" >&2; exit 2 ;; esac
 if [ "$render_only" -eq 1 ] && [ "$mode" != promote ]; then
   printf 'refute.sh: --render-only re-renders a promote review; pass --mode promote\n' >&2; exit 2
 fi
 run_id="${pos[0]:-}"; criteria="${pos[1]:-}"
+# PROP-048 I2 (final review of v0.13.2): every no-verdict run told the operator "run the gates again", even when no
+# run could ever give a verdict — with a staging branch set, a window whose work is all on it re-ran, its diff was
+# empty, and an agent following the sentence looped or asked for --skip-review. So a branch review that ends without a
+# verdict says why on a marked line of its own, `review-no-verdict: <kind> [<ref>]`, which gates.sh strips and reads to
+# choose its closing sentence: `reviewer` (it failed, timed out or wrote no usable verdict), `nothing <ref>` (no change
+# against <ref>), `config` (a config value, a missing ref, a prompt over verify.review_max_bytes: something to fix
+# first). Anything unmarked is unclassified. Promote mode prints none: its stderr's last line is promote's message.
+no_verdict_kind() { if [ "$mode" = branch ]; then printf 'review-no-verdict: %s\n' "$*" >&2; fi; }
 [ -n "$run_id" ] || { printf 'usage: refute.sh <run-id> [criteria] [evidence-file] [--mode branch|promote] [--render-only]\n' >&2; exit 2; }
 # A run id is what gates.sh makes — date, time, six hex digits — and nothing else, checked before any path is built
 # from it (review 2026-10-21, round 4): "../x" would put the review, its manifest line and unwritten.json elsewhere.
@@ -415,6 +433,23 @@ EOF
 # Exclude pathspecs only for nested paths the outer repo can SEE: naming a
 # gitignored path in an explicit :(exclude) makes `git add` treat it as
 # requested and error ("Use -f") — the trap fingerprint.sh already met.
+# Clean or dirty, for the ledger (PROP-048 cause 5, task 4 review fix round 1): see --tree above. Branch mode only: a
+# promote review keeps no ledger, and its execution stays as it was in v0.13.1.
+if [ "$mode" = branch ] && [ -z "$judged_tree" ]; then
+  if [ -n "$review_copy" ]; then
+    judged_tree=clean
+  else
+    judged_tree=clean
+    for rel in . ${nested_rel[@]+"${nested_rel[@]}"}; do
+      jdir="$target"; [ "$rel" = . ] || jdir="$target/$rel"
+      if ! is_work_tree_root "$jdir" 2>/dev/null \
+         || ! jst="$(git -C "$jdir" status --porcelain --untracked-files=all 2>/dev/null)" || [ -n "$jst" ] \
+         || ! git -C "$jdir" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+        judged_tree=dirty; break
+      fi
+    done
+  fi
+fi
 outer_excl=()
 for rel in ${nested_rel[@]+"${nested_rel[@]}"}; do
   git -C "$target" check-ignore -q "$rel" 2>/dev/null && continue
@@ -441,18 +476,41 @@ if [ "$mode" = promote ]; then
 $(python3 "$DAEDALUS_HOME/core/review-inputs.py" nested "$run_json")
 EOF
 else
+  # PROP-048 cause 1 (field report, v0.13.1): with promote.commits_must_be_on set, a window is cut from the staging
+  # branch, which can be a whole release ahead of trunk. Measured against trunk, the staged release counted as the
+  # window's change: a 3-line fix was "large" and got four lenses. So the primary repo's base is origin/<staging
+  # branch>; a checkout without it cannot certify the run (exit 2) — falling back to trunk would bring the bug back
+  # silently. A sibling or nested repo tries origin/<staging branch> first, then today's candidates, and is never
+  # refused. No fetch: a stale origin/<staging branch> only makes the diff larger, the safe direction.
+  stage="$(staging_branch 2>/dev/null || true)"
   if [ "$repo_kind_now" = primary ]; then
-    outer_base="$(base_ref "$target" "origin/$base" "$base" || true)"
+    if [ -n "$stage" ]; then
+      outer_base="$(base_ref "$target" "origin/$stage" || true)"
+      if [ -z "$outer_base" ]; then
+        rm -f "$paths" "$names_raw" "$diff_file"
+        printf 'config promote.commits_must_be_on names %s, but this checkout has no origin/%s — cannot certify the run; no reviewer was started. Fetch it, or fix the config.\n' "$stage" "$stage" >&2
+        no_verdict_kind config
+        exit 2
+      fi
+    else
+      outer_base="$(base_ref "$target" "origin/$base" "$base" || true)"
+    fi
   else   # a sibling's trunk is its origin/HEAD, as a nested repo's is
-    outer_base="$(base_ref "$target" "$(nested_head "$target" || true)" "@{u}" "origin/$base" "$base" || true)"
+    outer_base="$(base_ref "$target" ${stage:+"origin/$stage"} "$(nested_head "$target" || true)" "@{u}" "origin/$base" "$base" || true)"
   fi
+  # PROP-048 C1 (final review of v0.13.2): what this review was measured against goes into its record (below), since
+  # with a staging branch "the same tree" no longer means "the same diff": promote reused a window's review of
+  # origin/<staging branch>...HEAD as its review of trunk, and a release staged with no review of its own reached trunk
+  # unseen. The ref, and the commit the three-dot diff starts from (the merge base, in the tree reviewed).
+  rec_base_sha=""
+  [ -z "$outer_base" ] || rec_base_sha="$(git -C "$target" merge-base "$outer_base" HEAD 2>/dev/null || true)"
   printf '### . (against %s)\n' "${outer_base:-HEAD only — no base ref resolves}" >> "$diff_file"
   repo_diff "$target" "" "$names_raw" "$diff_file" "$outer_base" ${outer_excl[@]+"${outer_excl[@]}"}
   for rel in ${nested_rel[@]+"${nested_rel[@]}"}; do
     nrepo="$target/$rel"
     [ -d "$nrepo" ] || continue
     git -C "$nrepo" rev-parse --git-dir >/dev/null 2>&1 || continue
-    nbase="$(base_ref "$nrepo" "$(nested_head "$nrepo" || true)" "@{u}" "origin/$base" "$base" || true)"
+    nbase="$(base_ref "$nrepo" ${stage:+"origin/$stage"} "$(nested_head "$nrepo" || true)" "@{u}" "origin/$base" "$base" || true)"
     printf '\n### %s (against %s)\n' "$rel" "${nbase:-HEAD only — no base ref resolves}" >> "$diff_file"
     repo_diff "$nrepo" "$rel/" "$names_raw" "$diff_file" "$nbase"
   done
@@ -462,6 +520,7 @@ if ! grep -q '^diff --git ' "$diff_file"; then
   rm -f "$paths" "$diff_file"
   printf 'nothing to review — %s has no change against %s (committed, uncommitted or untracked%s); cannot certify a run with an empty diff\n' \
     "$target" "${outer_base:-$base}" "$([ "${#nested_rel[@]}" -gt 0 ] && printf ', in it or in %s' "${nested_rel[*]}")" >&2
+  no_verdict_kind nothing "${outer_base:-$base}"
   exit 2
 fi
 # The pitfall selector is an input, not a decoration: a selector that
@@ -516,10 +575,12 @@ if [ "$mode" = branch ]; then
   if [ "$lens_bad" -eq 1 ]; then
     rm -f "$paths" "$diff_file"
     printf 'verify.lens_lines and verify.lens_files must be whole numbers (got: %s, %s) — cannot certify the run\n' "$lens_lines" "$lens_files" >&2
+    no_verdict_kind config
     exit 2
   fi
-  lens_list="$(python3 "$RL" lenses "$(cfg verify.lenses 2>/dev/null || true)")" || { rm -f "$paths" "$diff_file"; exit 2; }
-  why="$(plural "$n_lines" line) in $(plural "$n_files" file); lenses from $lens_lines lines or $lens_files files"
+  lens_list="$(python3 "$RL" lenses "$(cfg verify.lenses 2>/dev/null || true)")" \
+    || { rm -f "$paths" "$diff_file"; no_verdict_kind config; exit 2; }
+  why="$(plural "$n_lines" line) in $(plural "$n_files" file) against ${outer_base:-HEAD only}; lenses from $lens_lines lines or $lens_files files"
   if [ "$n_lines" -ge "$lens_lines" ] || [ "$n_files" -ge "$lens_files" ]; then
     while IFS= read -r l; do [ -n "$l" ] && lenses+=("$l"); done < <(printf '%s\n' "$lens_list")
     printf 'review-plan: %s lenses (%s) — the change is large (%s)\n' "${#lenses[@]}" "$(printf '%s\n' "${lenses[@]}" | paste -sd, - | sed 's/,/, /g')" "$why" >&2
@@ -527,7 +588,15 @@ if [ "$mode" = branch ]; then
     printf 'review-plan: one reviewer — the change is small (%s)\n' "$why" >&2
   fi
   section="$(mktemp)"; heads_prev="$(mktemp)"
-  ledger_out="$(python3 "$RL" open "$DAEDALUS_HOME" "$lease_nn" "$tbranch" "$section" "$heads_prev")" \
+  # PROP-048 cause 5 (field report, v0.13.1): the ledger restarted only on a new lease or a promote, so with releases
+  # staged on promote.commits_must_be_on the next release's first review was handed the staged release's open
+  # findings and narrowed to "new ground". Given the reviewed tree and origin/<staging branch> (the ref the diff above
+  # was measured against), open restarts the ledger once the commit the last review saw is on that branch and that
+  # review judged a clean tree (its run's "clean", from --tree; a run without it never restarts — a judgement of
+  # uncommitted work was not a judgement of HEAD, task 4 review fix round 1): its open findings are kept as
+  # `left open` for promote to list, and this review is a first review. No staging branch: as v0.13.0.
+  ledger_out="$(python3 "$RL" open "$DAEDALUS_HOME" "$lease_nn" "$tbranch" "$section" "$heads_prev" \
+                  ${stage:+"$target" "origin/$stage"})" \
     || { rm -f "$paths" "$diff_file" "$section" "$section.json" "$heads_prev"; exit 2; }
   earlier_n="${ledger_out% *}"; last_run="${ledger_out#* }"
   [ "$earlier_n" -gt 0 ] && earlier_json="$section.json"
@@ -608,7 +677,8 @@ prompt="$(mktemp)"
       printf 'Nothing changed since that review: check the earlier findings. A new finding is labelled missed earlier and does not refute, unless it is an observed HIGH with the data or trust flag; report it all the same, as a backlog candidate.\n'
     fi
   fi
-  printf '\n## Diff against %s\n' "$base"
+  # The ref the diff below was actually measured against (the staging branch when promote.commits_must_be_on is set).
+  if [ "$mode" = branch ]; then printf '\n## Diff against %s\n' "${outer_base:-$base}"; else printf '\n## Diff against %s\n' "$base"; fi
   # One section per repository (assembled above). Branch: committed work since
   # the merge base, then uncommitted and untracked work against HEAD. Promote:
   # the merge, trunk_sha_at_prepare..merge_sha.
@@ -629,9 +699,18 @@ verdict_file="$ev/$run_id-review.md"
 # (write-once) or distribution code changed during the review. Anything else
 # is claude's own failure ("— failed: …"). All of them are exit 2 here:
 # unknown is never STANDS.
-# launch_failure <rc> <launcher-stderr-file> — the one sentence for a launch that did not write its verdict.
+#
+# PROP-048 cause 7 (field report, v0.13.1): any reviewer failure ended the run as FAIL, with no retry and no word of
+# why. Of 22 field failures, 9 were one provider outage and 2 an expired login — a second call minutes later would
+# have answered, and the tool's own error line already said which it was, but the run said only "refuter CLI failed
+# (exit 1, no output)". So a failure of the reviewer's own command (never a timeout, never a refusal: retryable) is
+# run once more after verify.refute_retry_wait seconds (default 20), and a second failure says what the tool said:
+# the last line of its stderr in the receipt (cli_said), with no provider-specific matching. Both modes: 6 of the 22
+# were promote's own review. A promote retry sends the byte-identical prompt, pinned once before the first attempt.
+# launch_failure <rc> <launcher-stderr-file> [twice] — the one sentence for a launch that did not write its verdict;
+# "twice" when the failure is the second of a retried call.
 launch_failure() {
-  local rc="$1" err="$2" refusal
+  local rc="$1" err="$2" refusal said
   if [ "$rc" -eq 124 ] && grep -q 'timed out after' "$err"; then
     printf 'refuter timed out after %ss (verify.refute_timeout) — killed with its process group; cannot certify the run\n' "$(refute_timeout 2>/dev/null || printf '?')"
   elif ! grep -q ' call [0-9a-f-]*.*; receipt ' "$err"; then
@@ -639,22 +718,93 @@ launch_failure() {
   elif refusal="$(sed -n 's/^.* orientation: .*; exit: 2 — //p' "$err" | grep -v '^failed: ' | head -1)" \
        && [ -n "$refusal" ]; then
     printf '%s — cannot certify the run; receipt: %s\n' "$refusal" "$(sed -n 's/^.*; receipt //p' "$err" | head -1)"
+  elif [ "${3:-}" = twice ]; then
+    said="$(cli_said "$err")"
+    printf 'refuter CLI failed twice (exit %s, %s output)%s — cannot certify the run; receipt: %s\n' "$rc" \
+      "$(grep -q '(with output)' "$err" && printf with || printf no)" "${said:+; it said: $said}" \
+      "$(sed -n 's/^.*; receipt //p' "$err" | head -1)"
   else
     printf 'refuter CLI failed (exit %s, %s output) — cannot certify the run; receipt: %s\n' "$rc" \
       "$(grep -q '(with output)' "$err" && printf with || printf no)" "$(sed -n 's/^.*; receipt //p' "$err" | head -1)"
   fi
 }
-# cleanup_branch — the branch review's temporary files; and, when it ends without a verdict, a line saying the earlier
-# findings the reviewers were shown stay as they were (the ledger is written only after a verdict).
-recorded=0
+# retryable <rc> <launcher-stderr-file> — 0 exactly when launch_failure would print the "refuter CLI failed" sentence:
+# the launcher ran the reviewer (a receipt line), it was not killed at the timeout, and nothing refused the call.
+retryable() {
+  local rc="$1" err="$2"
+  [ "$rc" -ne 0 ] || return 1
+  if [ "$rc" -eq 124 ] && grep -q 'timed out after' "$err"; then return 1; fi
+  grep -q ' call [0-9a-f-]*.*; receipt ' "$err" || return 1
+  [ -z "$(sed -n 's/^.* orientation: .*; exit: 2 — //p' "$err" | grep -v '^failed: ' | head -1)" ]
+}
+# cli_said <launcher-stderr-file> — what the reviewer's command said last: the last non-empty line, cut at 300
+# characters, of the newest *-stderr.txt in the receipt directory the launcher named ("; receipt <path>", relative to
+# the home), else of the newest *-stdout.txt; nothing when neither has one.
+cli_said() {
+  local rdir
+  rdir="$(sed -n 's/^.*; receipt //p' "$1" | head -1)"
+  [ -n "$rdir" ] || return 0
+  case "$rdir" in /*) : ;; *) rdir="$DAEDALUS_HOME/$rdir" ;; esac
+  python3 - "$rdir" <<'PY' 2>/dev/null || true
+import glob, os, sys
+for kind in ("stderr", "stdout"):
+    files = sorted(glob.glob(os.path.join(sys.argv[1], "*-%s.txt" % kind)))   # named by start time, UTC
+    if not files:
+        continue
+    text = open(files[-1], "rb").read().decode("utf-8", errors="replace")
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    if lines:
+        print(lines[-1][:300])
+        break
+PY
+}
+# cleanup_branch — the branch review's temporary files; and, when reviewers were started and the review ends without
+# a verdict, a line saying the earlier findings they were shown are still open (no verdict resolves or adds one). Not
+# said when no reviewer started (a size check, a config value): nobody was shown anything. And not "the ledger is
+# unchanged" (final review of v0.13.2): opening the review may already have marked findings unchecked or restarted the
+# ledger once the work was staged; the findings shown are the ones still open after that.
+recorded=0; reviewer_started=0
 cleanup_branch() {
-  if [ "$recorded" -eq 0 ] && [ "${earlier_n:-0}" -gt 0 ]; then
-    printf 'review-plan: %s shown to the reviewers; the ledger is unchanged, as this review gave no verdict\n' \
-      "$(plural "$earlier_n" "earlier finding")" >&2
+  if [ "$recorded" -eq 0 ] && [ "$reviewer_started" -eq 1 ] && [ "${earlier_n:-0}" -gt 0 ]; then
+    printf 'review-plan: %s shown to the reviewers %s open, as this review gave no verdict\n' \
+      "$(plural "$earlier_n" "earlier finding")" "$([ "$earlier_n" -eq 1 ] && printf stays || printf stay)" >&2
   fi
   rm -f "$prompt" ${section:+"$section" "$section.json"} ${heads_now:+"$heads_now"}
   [ "$hunks_json" = "-" ] || rm -f "$hunks_json"
 }
+# The reviewer's input has a size limit (PROP-048 cause 7, field report, v0.13.1): 5 of 22 field failures were a prompt
+# over the reviewer's command line tool's 10 MB input limit, each found only after the tool was started and had failed.
+# So the assembled prompt is measured first, in both modes, against verify.review_max_bytes (default 9500000, under
+# the limit by the room a lens's own preamble takes): over it, no reviewer is started. --render-only (above) is not
+# checked: it prints a prompt that was already reviewed. And the wait before a failed reviewer's one retry,
+# verify.refute_retry_wait, is read here, so a bad value starts nothing either.
+max_bytes="$(cfg verify.review_max_bytes 2>/dev/null || printf 9500000)"
+case "$max_bytes" in
+  ''|*[!0-9]*) max_bad=1 ;;
+  *) if [ "${#max_bytes}" -le 15 ]; then max_bad=0; max_bytes=$((10#$max_bytes)); else max_bad=1; fi ;;
+esac
+if [ "$max_bad" -eq 1 ]; then
+  printf 'verify.review_max_bytes must be a whole number of bytes (got: %s) — cannot certify the run; no reviewer was started\n' "$max_bytes" >&2
+  cleanup_branch; no_verdict_kind config
+  exit 2
+fi
+retry_wait="$(cfg verify.refute_retry_wait 2>/dev/null || printf 20)"
+case "$retry_wait" in
+  ''|*[!0-9]*) wait_bad=1 ;;
+  *) if [ "${#retry_wait}" -le 7 ]; then wait_bad=0; retry_wait=$((10#$retry_wait)); else wait_bad=1; fi ;;
+esac
+if [ "$wait_bad" -eq 1 ]; then
+  printf 'verify.refute_retry_wait must be a whole number of seconds (got: %s) — cannot certify the run; no reviewer was started\n' "$retry_wait" >&2
+  cleanup_branch; no_verdict_kind config
+  exit 2
+fi
+prompt_bytes="$(wc -c < "$prompt" | tr -d ' ')"
+if [ "$prompt_bytes" -gt "$max_bytes" ]; then
+  printf "the review's prompt is %s bytes, over the limit of %s (verify.review_max_bytes; the reviewer's command line tool takes at most 10 MB on its input) — cannot certify the run; no reviewer was started\n" \
+    "$prompt_bytes" "$max_bytes" >&2
+  cleanup_branch; no_verdict_kind config
+  exit 2
+fi
 # A path manifested before its writer ran stands for that writer's output — so a run that ends without a verdict
 # (a launch that failed, a lens that timed out, a merge that could not be written) records each such path with the
 # sha256 its file has at that moment, or "absent", in state/evidence/<run-id>/unwritten.json (review 2026-10-21,
@@ -702,11 +852,30 @@ if [ "${#lenses[@]}" -eq 1 ] && [ "${lenses[0]}" = all ] && [ "$earlier_n" -eq 0
   # One reviewer, no earlier findings to check and no new ground to mark: the launcher writes the review file
   # itself, as it always has. A later review goes through the merge, which labels findings outside the new ground.
   launch_err="$(mktemp)"
-  bash "$DAEDALUS_HOME/core/call-agent.sh" --callee refuter --tree "$target" --repo "$repo_key" --request-file "$prompt" \
-    --tag "$run_id" --verdict-file "$verdict_file" --mode "$mode" >/dev/null 2>"$launch_err"
+  launch_one() {
+    bash "$DAEDALUS_HOME/core/call-agent.sh" --callee refuter --tree "$target" --repo "$repo_key" --request-file "$prompt" \
+      --tag "$run_id" --verdict-file "$verdict_file" --mode "$mode" >/dev/null 2>"$launch_err"
+  }
+  reviewer_started=1
+  launch_one
   launch_rc=$?
+  tries=once
+  # One retry, in both modes (PROP-048 cause 7, above): the launcher refuses a second verdict, never a second call
+  # whose first wrote none, so the same --tag, --verdict-file and prompt file are given again.
+  if retryable "$launch_rc" "$launch_err"; then
+    printf 'review-plan: the reviewer failed once and was run again\n' >&2
+    [ "$retry_wait" -eq 0 ] || sleep "$retry_wait"
+    launch_one
+    launch_rc=$?
+    tries=twice
+  fi
   if [ "$launch_rc" -ne 0 ]; then
-    launch_failure "$launch_rc" "$launch_err" >&2
+    if [ "$tries" = twice ]; then launch_failure "$launch_rc" "$launch_err" twice >&2; else launch_failure "$launch_rc" "$launch_err" >&2; fi
+    # The reviewer's own failure or timeout; a refusal (a charter, distribution code, a review already there) is left
+    # unclassified, which says the same.
+    if retryable "$launch_rc" "$launch_err" || { [ "$launch_rc" -eq 124 ] && grep -q 'timed out after' "$launch_err"; }; then
+      no_verdict_kind reviewer
+    fi
     rm -f "$launch_err"; cleanup_branch
     exit 2
   fi
@@ -730,7 +899,7 @@ else
   if [ "$conc" -lt 1 ]; then
     printf 'verify.lens_concurrency must be a whole number of 1 or more (got: %s) — cannot certify the run\n' \
       "$(cfg verify.lens_concurrency 2>/dev/null)" >&2
-    cleanup_branch
+    cleanup_branch; no_verdict_kind config
     exit 2
   fi
   # Every lens's review path is manifested BEFORE any lens starts, the way gates.sh manifests run.json and the vault
@@ -748,7 +917,12 @@ else
   }
   for l in "${lenses[@]}"; do premanifested+=("$ev/$run_id-lens-$l-review.md"); done
   work="$(mktemp -d)"
-  i=0
+  i=0; reviewer_started=1
+  launch_lens() {   # launch_lens <lens> — in the background; its exit code lands in $work/<lens>.rc
+    ( bash "$DAEDALUS_HOME/core/call-agent.sh" --callee refuter --tree "$target" --repo "$repo_key" --request-file "$work/$1.prompt" \
+        --tag "$run_id-lens-$1" --verdict-file "$ev/$run_id-lens-$1-review.md" --mode "$mode" >/dev/null 2>"$work/$1.err"
+      printf '%s\n' "$?" > "$work/$1.rc" ) &
+  }
   for l in "${lenses[@]}"; do
     {
       if [ "$l" != all ]; then
@@ -757,20 +931,37 @@ else
       fi
       cat "$prompt"
     } > "$work/$l.prompt"
-    ( bash "$DAEDALUS_HOME/core/call-agent.sh" --callee refuter --tree "$target" --repo "$repo_key" --request-file "$work/$l.prompt" \
-        --tag "$run_id-lens-$l" --verdict-file "$ev/$run_id-lens-$l-review.md" --mode "$mode" >/dev/null 2>"$work/$l.err"
-      printf '%s\n' "$?" > "$work/$l.rc" ) &
+    launch_lens "$l"
     i=$((i + 1))
     [ $((i % conc)) -ne 0 ] || wait
   done
   wait
+  # A lens whose reviewer failed (retryable, above) is run once more on its own after the batch, after
+  # verify.refute_retry_wait seconds; the other lenses' reviews are kept, never run again.
+  again=()
+  for l in "${lenses[@]}"; do
+    rc="$(cat "$work/$l.rc" 2>/dev/null || printf 2)"
+    retryable "$rc" "$work/$l.err" && again+=("$l")
+  done
+  if [ "${#again[@]}" -gt 0 ]; then
+    for l in "${again[@]}"; do printf 'review-plan: the %s lens failed once and was run again\n' "$l" >&2; done
+    [ "$retry_wait" -eq 0 ] || sleep "$retry_wait"
+    i=0
+    for l in "${again[@]}"; do
+      : > "$work/$l.retried"
+      launch_lens "$l"
+      i=$((i + 1))
+      [ $((i % conc)) -ne 0 ] || wait
+    done
+    wait
+  fi
   rm -f "$prompt"
   failed=""; sources=()
   for l in "${lenses[@]}"; do
     lf="$ev/$run_id-lens-$l-review.md"
     rc="$(cat "$work/$l.rc" 2>/dev/null || printf 2)"
     if [ "$rc" -ne 0 ] || [ ! -f "$lf" ]; then
-      failed="${failed}the $l lens: $(launch_failure "$rc" "$work/$l.err" | tr '\n' ' ' | sed 's/ *$//'); "
+      failed="${failed}the $l lens: $(launch_failure "$rc" "$work/$l.err" $([ -e "$work/$l.retried" ] && printf twice) | tr '\n' ' ' | sed 's/ *$//'); "
       continue
     fi
     lnotes="$(mktemp)"
@@ -784,7 +975,7 @@ else
   rm -rf "$work"
   if [ -n "$failed" ]; then
     printf '%s\n' "${failed%; } — cannot certify the run" >&2
-    cleanup_branch
+    cleanup_branch; no_verdict_kind reviewer
     exit 2
   fi
   # The merged review — what the run's verdict is read from — written beside the lenses' own.
@@ -809,6 +1000,7 @@ if [ "$rc" -eq 2 ]; then
   fi
   rm -f "$notes"
   [ "$mode" != branch ] || cleanup_branch
+  no_verdict_kind reviewer
   exit 2
 fi
 # Each note marked, so gates.sh shows these lines and nothing else this script happened to say on stderr.
@@ -818,7 +1010,7 @@ rm -f "$notes"
 # and the heads this review saw. A ledger that cannot be written costs the next review its narrowing, never this
 # verdict.
 if [ "$mode" = branch ]; then
-  if tally="$(python3 "$RL" record "$DAEDALUS_HOME" "$lease_nn" "$tbranch" "$run_id" "$verdict_file" "$heads_now" 2>/dev/null)"; then
+  if tally="$(python3 "$RL" record "$DAEDALUS_HOME" "$lease_nn" "$tbranch" "$run_id" "$verdict_file" "$heads_now" "$judged_tree" 2>/dev/null)"; then
     set -- $tally
     if [ "${1:-0}" -gt 0 ]; then
       printf 'review-plan: %s: %s resolved, %s open%s\n' "$(plural "$1" "earlier finding")" "$2" "$3" \
@@ -843,10 +1035,12 @@ verdict_given=1
 # line, which gates.sh writes into the run's state-side run.json. Promote reuses a window's review only when that
 # record is there and agrees with the files: a review some other path called and manifested has no such record,
 # whatever its receipt says. The review file's sha256 goes with it, since a merged review (lenses, or earlier findings)
-# is refute.sh's own writing and no launcher receipt covers its body.
-python3 - "$verdict_file" "$word" <<'PY' >&2 2>/dev/null || true
+# is refute.sh's own writing and no launcher receipt covers its body. A branch review's record also names the ref its
+# diff was taken against and the commit that diff starts from (base_ref, base_sha; PROP-048 C1, above): promote reuses
+# it only when that diff is the one it would push.
+python3 - "$verdict_file" "$word" "$mode" "${outer_base:-}" "${rec_base_sha:-}" <<'PY' >&2 2>/dev/null || true
 import hashlib, json, os, re, sys
-vf, word = sys.argv[1], sys.argv[2]
+vf, word, mode, base_ref, base_sha = sys.argv[1:6]
 def fm(path):
     m = re.match(r"^---\n(.*?)\n---\n", open(path, encoding="utf-8", errors="replace").read(), re.S)
     return dict(l.split(": ", 1) for l in (m.group(1).splitlines() if m else []) if ": " in l)
@@ -854,7 +1048,10 @@ top = fm(vf)
 names = [n.strip() for n in (top.get("sources") or "").split(",") if n.strip()]
 ids = [fm(os.path.join(os.path.dirname(vf), n)).get("call-id") for n in names] if names else [top.get("call-id")]
 sha = hashlib.sha256(open(vf, "rb").read()).hexdigest()     # a merged review has no receipt of its own: this is it
-print("review-record: " + json.dumps({"verdict": word, "call_ids": ids, "file": os.path.basename(vf), "sha256": sha}))
+rec = {"verdict": word, "call_ids": ids, "file": os.path.basename(vf), "sha256": sha}
+if mode == "branch":     # PROP-048 C1: what the diff was taken against (null: no base resolved) — promote reads both
+    rec.update(base_ref=base_ref or None, base_sha=base_sha or None)
+print("review-record: " + json.dumps(rec))
 PY
 printf '%s\n' "$word"
 exit "$rc"

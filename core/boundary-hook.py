@@ -1020,6 +1020,7 @@ def main() -> int:
     try:
         if marker is None:
             marker = {"session_id": sid, "protected_status": [], "config_sha": v.sha256_file(root / "config.yaml"),
+                      "gates_config_sha": v.gates_config_sha(root / "config.yaml"),     # PROP-048 cause 8
                       "local_settings_sha": v.local_settings_sha(root), "local_brief_sha": v.local_brief_sha(root),
                       "started": "",
                       "target_branch": v.target_branch(root), "target_base": "",

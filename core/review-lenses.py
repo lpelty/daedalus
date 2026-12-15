@@ -18,20 +18,27 @@ Verbs (all print to stdout; a failure is a sentence on stderr and exit 2 — ref
   lenses <spec>                                     one valid lens name per line, or refuse
   lens-text <name>                                  the paragraph a reviewer is given for its lens
   key <home> <nn> <branch>                          the ledger key, JSON (same rule as the refutation count)
-  open <home> <nn> <branch> <section-out> <heads-out>
+  open <home> <nn> <branch> <section-out> <heads-out> [<repo-dir> <staging-ref>]
         the "Earlier findings" prompt section (empty when none) and the last review's heads
-        ("<rel>\\t<sha>" per repository); prints "<earlier-count> <last-run-id>"
+        ("<rel>\\t<sha>" per repository); prints "<earlier-count> <last-run-id>". Given the reviewed tree and
+        origin/<staging branch>, a ledger whose last review saw work now on the staging branch restarts first
+        (restart_if_staged)
   hunks <delta-file> <target> <out>
         the part of the change since the last review, as JSON: per target-relative file, its new-side line ranges
         (null: the whole file — a deletion, a binary or a mode change)
   merge <out> <run-id> <ledger-open-json|-> <hunks-json|-> <lens>=<file>...
-        the merged review: findings of every lens, one per file:line with the strongest labels and the lenses
-        that found it, earlier findings re-reported kept by id, unchecked open ones carried, and — given the hunks
+        the merged review: findings of every lens, one per file:line carrying one reviewer's labels whole (PROP-048,
+        never a mix of two) and the lenses that found it, earlier findings re-reported kept by id, open ones neither resolved nor re-reported carried (an
+        `unchecked` finding never is), and — given the hunks
         — a new finding outside them labelled `missed earlier`; prints the plan note
-  record <home> <nn> <branch> <run-id> <review-file> <heads-file>
-        the ledger after a run with a verdict; prints "<earlier> <resolved> <open> <new> <backlog> <live>"
+  record <home> <nn> <branch> <run-id> <review-file> <heads-file> [clean|dirty]
+        the ledger after a run with a verdict; prints "<earlier> <resolved> <open> <new> <backlog> <live>". The run
+        keeps "clean": true only when told `clean` (the judged tree had nothing uncommitted or untracked)
   live <home> <nn> <branch>
         the window's open live checks, JSON: [{"id", "file", "line", "what"}] — promote's decision block lists them
+  unsettled <home> <nn> <branch>
+        the window's findings no review could settle, JSON: [{"id", "file", "line", "what", "why"}] — those marked
+        `unchecked` (recorded with no text) and `left open` (still open when the work went to the staging branch)
 
 Reach and new ground (v0.12.4). Each finding names its reach (user, routine or none) and may carry the flags data,
 trust and live-only; refute.sh's verdict_of says what counts, and counted() here is the same rule. A later review of
@@ -45,6 +52,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -60,6 +68,10 @@ LENS_TEXT = {
     "failure": "Failure handling: what happens when a command, a read, a write, a lock or a timeout fails or is "
                "interrupted part-way; partial writes; error paths that report success.",
 }
+TEXT_MAX = 4000     # characters of a finding's body the ledger keeps
+UNCHECKED_WHY = "it was recorded with no text, so no review could check it"
+STAGED_WHY = "it was still open when its work went to the staging branch"
+UNSETTLED_WHY = {"unchecked": UNCHECKED_WHY, "left open": STAGED_WHY}
 NAME = re.compile(r"^[a-z0-9_]{1,24}$")
 
 # A finding heading, as verdict_of in refute.sh reads it: F<n> after #s or in bold, then a separator.
@@ -150,10 +162,15 @@ def describe(parts, body, honour_missed=False):
         if m:
             what = m.group(1).strip()
             break
+    # The whole body, not only the first line (PROP-048 cause 3, field report 2026-12): the ledger kept `what` alone,
+    # so a later reviewer was handed one line of a finding whose Input and How to confirm it needed, and a finding
+    # recorded with an empty `what` was carried as "(as the earlier review said)", which no review could check and
+    # which refuted every run after it. `text` is what the review file holds under the heading.
+    text = "\n".join(body).strip()[:TEXT_MAX]
     return {"file": f, "line": line, "end": end, "severity": sev[0], "standing": st[0], "scope": sc[0],
             "reach": rc[0] if len(rc) == 1 else None, "flags": sorted(flags_of(parts)),
             "missed": honour_missed and any(p.lower().startswith("missed earlier") for p in parts), "refs": refs,
-            "what": what}
+            "what": what, "text": text}
 
 
 def counted(d):
@@ -251,8 +268,55 @@ def cmd_lens_text(name):
     print(LENS_TEXT.get(name, "Focus on %s, as its name says, wherever it touches this change." % name.replace("_", " ")))
 
 
-def cmd_open(home, nn, branch, section_out, heads_out):
+def restart_if_staged(d, repo, ref):
+    """PROP-048 cause 5 (field report, v0.13.1): the ledger, like the refutation count, started again only on a new
+    lease or a promote. With releases staged on a staging branch (promote.commits_must_be_on), a window's branch goes
+    to that branch and the window carries on with the next piece of work, which inherited the last one's open
+    findings and a review narrowed to "new ground" — the first review of a release was told to check findings on work
+    already staged. So when the last recorded review judged a clean tree ("clean": true — task 4 review, fix round
+    1: a judgement of uncommitted or untracked work was not a judgement of HEAD, and a window whose HEAD was already
+    on the staging branch restarted on every run, its count stuck at 1 and its findings relabelled) and the commit
+    it saw (its head for `.`) is an ancestor of `ref` in `repo`, the work it judged is staged: every `open` finding becomes `left open` (kept, never dropped: `unsettled`
+    lists it and promote names it), and `runs` is emptied, so the next review is a first review. A rebase onto the
+    staging branch that did not stage the work leaves that commit off it, and nothing restarts. Returns how many
+    findings it moved (a staged ledger with none open still has its runs emptied); work not staged, a run with no
+    "clean" key (written before it existed) or a dirty one, or anything git cannot answer, changes nothing and
+    returns 0."""
+    if not repo or not ref or not d["runs"] or d["runs"][-1].get("clean") is not True:
+        return 0
+    sha = (d["runs"][-1].get("heads") or {}).get(".")
+    if not sha:
+        return 0
+    try:
+        rc = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, ref], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    except OSError:
+        return 0
+    if rc != 0:
+        return 0
+    moved = 0
+    for f in d["findings"]:
+        if f.get("status") == "open":
+            f["status"] = "left open"
+            moved += 1
+    d["runs"] = []
+    return moved
+
+
+def cmd_open(home, nn, branch, section_out, heads_out, repo="", ref=""):
     d = load(home, nn, branch)
+    # A finding recorded with no description and no text (a v0.13.0 ledger could hold one) gives a reviewer nothing
+    # to check and the merge nothing to carry but a placeholder it then refutes on, run after run (PROP-048 B13/B15,
+    # field report 2026-12). It is marked `unchecked`, kept in the ledger for the operator (verb `unsettled`), not
+    # shown, not carried, and not counted.
+    gone = [f for f in d["findings"] if f.get("status") == "open" and not f.get("what") and not f.get("text")]
+    for f in gone:
+        f["status"] = "unchecked"
+    # After the unchecked ones are marked, so a finding with no text keeps that reason when its work is staged.
+    had_runs = bool(d["runs"])
+    restarted = restart_if_staged(d, repo, ref) > 0 or (had_runs and not d["runs"])
+    if gone or restarted:
+        save(home, nn, d)
     openf = [f for f in d["findings"] if f.get("status") == "open"]
     last = d["runs"][-1] if d["runs"] else None
     with open(section_out, "w") as fh:
@@ -265,6 +329,8 @@ def cmd_open(home, nn, branch, section_out, heads_out):
                 more = "".join(" — " + x for x in (["reach: " + f["reach"]] if f.get("reach") else []) + (f.get("flags") or []))
                 fh.write("- %s — %s — %s — %s — %s%s — %s\n" % (f["id"], loc, f["standing"], f["scope"], f["severity"],
                                                               more, f.get("what") or "(no description)"))
+                if f.get("text") and f["text"] != f.get("what"):
+                    fh.write("".join("    %s\n" % ln if ln.strip() else "\n" for ln in f["text"].splitlines()))
             fh.write("\nIf one is fixed, name it on a line of its own: `Resolved: L1, L3`. If one is not fixed, report "
                      "it again as a finding with its labels and `earlier L1` as the last part of its heading. If its "
                      "fix broke something, report that as a finding with `regressed L1` as the last part of its "
@@ -355,6 +421,36 @@ def missed_earlier(d, hunks):
     return True
 
 
+def pick_labels(found):
+    """The labels one merged finding carries: those of exactly one reviewer's own finding, whole (PROP-048 cause 2).
+
+    What went wrong in the field (a deployment's evidence reply, 2026-11-04 to 2026-12-14, six runs): the merge took the
+    highest severity from one reviewer, the strongest standing from a second, "in scope" if any said so, the widest
+    reach, every flag, and dropped live-only unless all said it. The result was a finding no reviewer had written, and
+    it counted although no reviewer's own finding did: every reviewer's file alone stood (24 of 24), every merged file
+    refuted. Now the merged finding copies one reviewer's labels and agreement between reviewers strengthens nothing.
+    `found` is each reviewer's own describe() result for the merged key, in the order met. Chosen, in turn:
+      1. one that counts; among several, the highest severity, then the strongest standing;
+      2. else one that would count with its live-only flag removed, so it is recorded as a live check, not lost as a
+         backlog item; same tie-break;
+      3. else the highest severity, then the strongest standing.
+    A tie keeps the first met."""
+    def rank(d):
+        return (SEV.index(d["severity"]), STAND.index(d["standing"]))
+
+    def best(c):
+        return min(c, key=rank)      # min keeps the first of equals
+
+    counting = [d for d in found if counted(d)]
+    if counting:
+        return best(counting)
+    unflagged = [d for d in found if "live-only" in d["flags"]
+                 and counted(dict(d, flags=[x for x in d["flags"] if x != "live-only"]))]
+    if unflagged:
+        return best(unflagged)
+    return best(found)
+
+
 def cmd_merge(out, run_id, open_json, hunks_json, sources):
     """sources: [(lens, file)]. The merged review refute.sh writes as <run-id>-review.md."""
     earlier = json.load(open(open_json)) if open_json != "-" else []
@@ -375,27 +471,24 @@ def cmd_merge(out, run_id, open_json, hunks_json, sources):
             ids = sorted({i for _, i in d["refs"]})
             k = ("ref",) + tuple(ids) if ids else ((d["file"], d["line"]) if d["line"] else (d["file"], d["what"]))
             if k not in merged:
-                merged[k] = {"d": d, "lenses": [], "bodies": []}
+                merged[k] = {"d": d, "lenses": [], "bodies": [], "found": []}
                 order.append(k)
-            m = merged[k]["d"]
-            # The strongest labels: the ones most likely to refute — a defect two lenses saw is judged at its worst.
-            m["severity"] = min((m["severity"], d["severity"]), key=SEV.index)
-            m["standing"] = min((m["standing"], d["standing"]), key=STAND.index)
-            m["scope"] = "in scope" if "in scope" in (m["scope"], d["scope"]) else "out of scope"
-            m["reach"] = min((r for r in (m["reach"], d["reach"]) if r), key=REACH.index, default=None)
-            # live-only only when every lens that found it said so; data and trust whenever any did.
-            live = "live-only" in m["flags"] and "live-only" in d["flags"]
-            m["flags"] = sorted((set(m["flags"]) | set(d["flags"])) - ({"live-only"} if not live else set()))
-            if m["line"] and d["line"]:
-                m["end"] = max(m.get("end") or m["line"], d.get("end") or d["line"])
-            for r in d["refs"]:
-                if r not in m["refs"]:
-                    m["refs"].append(r)
-            if not m["what"]:
-                m["what"] = d["what"]
+            merged[k]["found"].append(d)
             if lens not in merged[k]["lenses"]:
                 merged[k]["lenses"].append(lens)
             merged[k]["bodies"].append((lens, body))
+    for k in order:
+        e = merged[k]
+        d = dict(pick_labels(e["found"]))
+        d["refs"] = []
+        for f in e["found"]:
+            for r in f["refs"]:
+                if r not in d["refs"]:
+                    d["refs"].append(r)
+        if d["line"]:
+            d["end"] = max([d["line"]] + [f.get("end") or f["line"] for f in e["found"] if f["line"]])
+        d["what"] = d["what"] or next((f["what"] for f in e["found"] if f["what"]), "")
+        e["d"] = d
     reported = {i for k in order for _, i in merged[k]["d"]["refs"]}
     multi = len(sources) > 1
     lines = ["---", "type: evidence-review", "run-id: %s" % run_id, "created: %s" % time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -447,9 +540,12 @@ def cmd_merge(out, run_id, open_json, hunks_json, sources):
         if f.get("regressed"):
             extra.append("regressed %s" % f["id"])      # still a regression until a review says it is fixed (review F1)
         lines.append(heading(n, d, extra))
-        lines.append("What is wrong: %s" % (f.get("what") or "(as the earlier review said)"))
-        lines.append("Input: as the earlier review said.")
-        lines.append("How to confirm: the earlier review of this branch.")
+        if f.get("text"):
+            lines.extend(f["text"].splitlines())    # the finding as its review wrote it, so the ledger keeps it whole
+        else:
+            lines.append("What is wrong: %s" % (f.get("what") or "(as the earlier review said)"))
+            lines.append("Input: as the earlier review said.")
+            lines.append("How to confirm: the earlier review of this branch.")
         lines.append("")
         any_counted = True
     for lens, path in bare:
@@ -473,7 +569,7 @@ def cmd_merge(out, run_id, open_json, hunks_json, sources):
     shutil.move(tmp, out)
 
 
-def cmd_record(home, nn, branch, run_id, review, heads_file):
+def cmd_record(home, nn, branch, run_id, review, heads_file, tree=""):
     d = load(home, nn, branch)
     text = open(review, encoding="utf-8", errors="replace").read()
     byid = {f["id"]: f for f in d["findings"]}
@@ -504,7 +600,7 @@ def cmd_record(home, nn, branch, run_id, review, heads_file):
             continue
         f = {"id": "L%d" % nxt, "file": desc["file"], "line": desc["line"], "severity": desc["severity"],
              "standing": desc["standing"], "scope": desc["scope"], "reach": desc["reach"], "flags": desc["flags"],
-             "what": desc["what"], "status": status, "first_run": run_id, "last_run": run_id}
+             "what": desc["what"], "text": desc["text"], "status": status, "first_run": run_id, "last_run": run_id}
         if desc["missed"]:
             f["missed_earlier"] = True
         nxt += 1
@@ -524,6 +620,8 @@ def cmd_record(home, nn, branch, run_id, review, heads_file):
         pick = min(live or reports, key=lambda r: (SEV.index(r["severity"]), STAND.index(r["standing"])))
         f.update(file=pick["file"], line=pick["line"], severity=pick["severity"], standing=pick["standing"],
                  scope=pick["scope"], reach=pick["reach"], flags=pick["flags"], last_run=run_id)
+        if pick["text"]:
+            f["text"] = pick["text"]
         f["regressed"] = any(k == "regressed" for r in reports for k, _ in r["refs"])
         f["status"] = "open" if live else "set aside"
     for f in earlier:
@@ -535,7 +633,7 @@ def cmd_record(home, nn, branch, run_id, review, heads_file):
         rel, _, sha = ln.rstrip("\n").partition("\t")
         if rel and sha:
             heads[rel] = sha
-    d["runs"].append({"run_id": run_id, "heads": heads, "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    d["runs"].append({"run_id": run_id, "heads": heads, "clean": tree == "clean", "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
     d["runs"] = d["runs"][-20:]
     save(home, nn, d)
     ids = {f["id"] for f in earlier}
@@ -552,6 +650,13 @@ def cmd_live(home, nn, branch):
                       for f in d["findings"] if f.get("status") == "live check"]))
 
 
+def cmd_unsettled(home, nn, branch):
+    """The window's findings no review could settle, JSON: [{"id", "file", "line", "what", "why"}]."""
+    d = load(home, nn, branch)
+    print(json.dumps([{"id": f["id"], "file": f.get("file"), "line": f.get("line") or 0, "what": f.get("what") or "",
+                       "why": UNSETTLED_WHY[f["status"]]} for f in d["findings"] if f.get("status") in UNSETTLED_WHY]))
+
+
 def main(argv):
     if not argv:
         die(__doc__)
@@ -565,16 +670,18 @@ def main(argv):
             cmd_lens_text(a[0])
         elif verb == "key" and len(a) == 3:
             print(json.dumps(key(*a)))
-        elif verb == "open" and len(a) == 5:
+        elif verb == "open" and len(a) in (5, 7):
             cmd_open(*a)
         elif verb == "hunks" and len(a) == 3:
             cmd_hunks(*a)
         elif verb == "merge" and len(a) >= 5:
             cmd_merge(a[0], a[1], a[2], a[3], [tuple(s.split("=", 1)) for s in a[4:]])
-        elif verb == "record" and len(a) == 6:
+        elif verb == "record" and (len(a) == 6 or (len(a) == 7 and a[6] in ("clean", "dirty"))):
             cmd_record(*a)
         elif verb == "live" and len(a) == 3:
             cmd_live(*a)
+        elif verb == "unsettled" and len(a) == 3:
+            cmd_unsettled(*a)
         else:
             die("review-lenses.py: unknown verb or arguments: %s" % " ".join(argv))
     except (OSError, ValueError, KeyError) as e:

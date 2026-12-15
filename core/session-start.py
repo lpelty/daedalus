@@ -470,6 +470,9 @@ def main() -> int:
                 "started_epoch": time.time(),
                 "vault_head": v.vault_head(root),
                 "config_sha": v.sha256_file(root / "config.yaml"),
+                # what a citation's run is compared with at Stop: the config the gates and the review read
+                # (PROP-048 cause 8 — a promote.confirm change mid-session no longer voids a passing run)
+                "gates_config_sha": v.gates_config_sha(root / "config.yaml"),
                 # the release this session started on, and the upgrade's record of its config.yaml writes as it
                 # stood: a record is the release's only when a release came in under the session (review, 4)
                 "version": v.home_version(root),

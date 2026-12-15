@@ -45,7 +45,8 @@ EOF
 
 # stub_claude — the reviewer. Each call reads its prompt, finds its lens ("Your lens: <name>", else "all"), saves
 # the prompt as prompt-<lens>-<n>, and prints out-<lens> (or out-all, or a bare STANDS). sleep-<lens> makes that
-# lens hang past the timeout.
+# lens hang past the timeout; fail-<lens> holding N makes that lens's first N calls fail as an outage does (the tool's
+# error line on stderr, exit 1).
 stub_claude() {
   cat > "$STUB/claude" <<STUB
 #!/usr/bin/env bash
@@ -54,6 +55,9 @@ lens="\$(sed -n 's/^Your lens: \([a-z0-9_]*\)\..*/\1/p' "\$p" | head -1)"; lens=
 n=1; while [ -e "$STUB/prompt-\$lens-\$n" ]; do n=\$((n + 1)); done
 cp "\$p" "$STUB/prompt-\$lens-\$n"
 [ -f "$STUB/sleep-\$lens" ] && sleep "\$(cat "$STUB/sleep-\$lens")"
+if [ -f "$STUB/fail-\$lens" ] && [ "\$n" -le "\$(cat "$STUB/fail-\$lens")" ]; then
+  printf 'API Error: 503 upstream is unavailable\n' >&2; exit 1
+fi
 if [ -f "$STUB/out-\$lens" ]; then cat "$STUB/out-\$lens"
 elif [ -f "$STUB/out-all" ]; then cat "$STUB/out-all"
 else printf 'Searched everything.\n\nVERDICT: STANDS\n'; fi
@@ -82,6 +86,51 @@ json.dump({"lease": out.rsplit("/", 1)[1][:2], "session_id": "s-lens", "created"
 PY
 }
 
+# staged_fixture — what the staging-branch tests (PROP-048 cause 1) build, in the primary checkout $T: a staging branch
+# `next` cut from main with a 120-line file committed on it (a large release already staged); a bare clone of it as
+# `origin`, so origin/main and origin/next both resolve; the window's branch lease/03 cut from next, with one 3-line
+# commit on top. Against trunk that branch is 123 lines in 2 files; against the staging branch it is 3 lines in 1.
+staged_fixture() {
+  git -C "$T" checkout -q -b next main
+  seq 1 120 > "$T/staged.txt"
+  git -C "$T" add -A; git -C "$T" -c user.email=t@x -c user.name=t commit -q -m staged
+  git clone -q --bare "$T" "$BATS_TEST_TMPDIR/origin.git"
+  git -C "$T" remote add origin "$BATS_TEST_TMPDIR/origin.git"
+  git -C "$T" fetch -q origin
+  git -C "$T" checkout -q -B lease/03 next
+  printf 'a\nb\nc\n' >> "$T/marker.txt"
+  git -C "$T" add -A; git -C "$T" -c user.email=t@x -c user.name=t commit -q -m small
+}
+
+@test "PROP-048 cause 1: with promote.commits_must_be_on set, a small branch on top of a large staged release is reviewed as small, by one reviewer, against the staging branch" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"; staged_fixture
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'review: one reviewer' || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'against origin/next' || { echo "$output"; return 1; }
+  [ "$(count_prompts all)" -eq 1 ]
+  grep -q 'marker.txt' "$STUB/prompt-all-1"
+  if grep -q 'staged.txt' "$STUB/prompt-all-1"; then echo "the staged release's file is in the diff"; return 1; fi
+  grep -q '^## Diff against origin/next$' "$STUB/prompt-all-1"
+}
+
+@test "without promote.commits_must_be_on the same branch is reviewed against trunk, by the lenses, as in v0.13.0" {
+  write_config; staged_fixture
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'review: [0-9]* lenses' || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'against origin/main' || { echo "$output"; return 1; }
+  ls "$STUB" | grep -q '^prompt-' && grep -q 'staged.txt' "$(ls "$STUB"/prompt-* | head -1)"
+}
+
+@test "a staging branch the checkout does not have stops the review: exit 2, the sentence names promote.commits_must_be_on, no reviewer starts" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: ghost')"; staged_fixture
+  gates
+  [ "$status" -ne 0 ]
+  printf '%s\n' "$output" | grep -q 'config promote.commits_must_be_on names ghost, but this checkout has no origin/ghost' || { echo "$output"; return 1; }
+  if ls "$STUB" | grep -q '^prompt-'; then echo "a reviewer started though the staging branch does not resolve"; return 1; fi
+}
+
 @test "a small change gets one reviewer, and the run says so and why" {
   write_config; small_change
   gates
@@ -91,7 +140,7 @@ PY
   printf '%s\n' "$output" | grep -q 'review: one reviewer — the change is small (1 line in 1 file' || { echo "$output"; return 1; }
 }
 
-@test "a large change gets one reviewer per lens, run in parallel, each told its lens; their findings are merged with duplicates made one, strongest labels kept" {
+@test "a large change gets one reviewer per lens, run in parallel, each told its lens; their findings are merged with duplicates made one, one reviewer's labels kept" {
   write_config; large_change
   # Two lenses find the same defect at the same place with different labels; one finds something else.
   printf '### F1 — big.txt:7 — hypothetical — in scope — LOW — reach: user\nWhat is wrong: the trust view.\nInput: x.\nHow to confirm: y.\n\nVERDICT: STANDS\n' > "$STUB/out-trust"
@@ -102,12 +151,14 @@ PY
     [ "$(count_prompts "$l")" -eq 1 ] || { echo "lens $l: $(ls "$STUB")"; return 1; }
   done
   [ "$(count_prompts all)" -eq 0 ]
-  printf '%s\n' "$output" | grep -q 'review: 4 lenses (criteria, trust, upgrade, failure) — the change is large (120 lines in 1 file; lenses from 50 lines or 10 files)' || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'review: 4 lenses (criteria, trust, upgrade, failure) — the change is large (120 lines in 1 file against main; lenses from 50 lines or 10 files)' || { echo "$output"; return 1; }
   id="$(run_id)"; m="$DAEDALUS_HOME/vault/evidence/$id-review.md"
   [ -f "$m" ]
-  # One finding at big.txt:7, with the strongest labels, naming both lenses; the other kept.
+  # One finding at big.txt:7, with one reviewer's labels, naming both lenses; the other kept.
   [ "$(grep -c '^### F[0-9]* — big.txt:7 ' "$m")" -eq 1 ] || { cat "$m"; return 1; }
+  # PROP-048: the merged finding carries the labels of one reviewer (the failure lens, whose finding counts), whole.
   grep -q '^### F[0-9]* — big.txt:7 — observed — in scope — HIGH — reach: user — found by: trust, failure' "$m" || { cat "$m"; return 1; }
+  if grep -q '^### F[0-9]* — big.txt:7 — hypothetical' "$m"; then echo "the merged finding at big.txt:7 took the hypothetical reviewer's labels"; cat "$m"; return 1; fi
   grep -q 'the trust view' "$m"; grep -q 'the failure view' "$m"
   grep -q '^### F[0-9]* — big.txt:9 — hypothetical — out of scope — LOW' "$m"
   # Each lens's own review is kept and manifested beside the merged one.
@@ -122,6 +173,114 @@ PY
   [ "$status" -eq 1 ]
 }
 
+# lens_out <lens> <heading-rest> [<second-heading-rest>] — the stub reviewer for <lens> reports one finding (two with a
+# second heading), the rubric and VERDICT: STANDS (as each reviewer's own file did in the field).
+lens_out() {
+  local f="$STUB/out-$1"
+  printf '### F1 — %s\nWhat is wrong: the %s view of it.\nInput: x.\nHow to confirm: y.\n\n' "$2" "$1" > "$f"
+  if [ -n "${3:-}" ]; then
+    printf '### F2 — %s\nWhat is wrong: the %s view of something else.\nInput: x.\nHow to confirm: y.\n\n' "$3" "$1" >> "$f"
+  fi
+  printf 'Correctness: PASS\n\nVERDICT: STANDS\n' >> "$f"
+}
+
+# merged_review — the path of the merged review after a run.
+merged_review() { ls -t "$DAEDALUS_HOME"/vault/evidence/*[0-9a-f]-review.md | grep -v -- '-lens-' | head -1; }
+
+@test "PROP-048 A1 (run 20261104-183340-34c642): four reviewers, none of whose finding counts alone, merge to STANDS with one live check" {
+  lease_for 03; write_config; large_change
+  lens_out criteria 'CHANGELOG.md:8 — plausible — in scope — MEDIUM — reach: user — live-only'
+  lens_out trust    'CHANGELOG.md:8 — plausible — in scope — MEDIUM — reach: none'
+  lens_out upgrade  'CHANGELOG.md:8 — observed — in scope — LOW — reach: user'
+  lens_out failure  'CHANGELOG.md:8 — plausible — in scope — MEDIUM — reach: user — live-only'
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  m="$(merged_review)"
+  [ "$(grep -c '^### F' "$m")" -eq 1 ] || { cat "$m"; return 1; }
+  grep -q '^### F1 — CHANGELOG.md:8 — plausible — in scope — MEDIUM — reach: user — live-only — found by: criteria, trust, upgrade, failure$' "$m" || { cat "$m"; return 1; }
+  printf '%s\n' "$output" | grep -q '1 live check' || { echo "$output"; return 1; }
+  python3 -c "
+import json,sys; f=json.load(open(sys.argv[1]))['findings']
+assert [x['status'] for x in f]==['live check'], f" "$DAEDALUS_HOME/state/review-ledger/03.json"
+}
+
+@test "PROP-048 A2 (20261104-185405-f85121): MEDIUM and reach user from a live-only reviewer, observed from LOW reviewers — STANDS" {
+  write_config; large_change
+  lens_out criteria 'CHANGELOG.md:8 — plausible — in scope — LOW — reach: none — live-only'
+  lens_out trust    'CHANGELOG.md:8 — plausible — in scope — MEDIUM — reach: user — live-only'
+  lens_out upgrade  'CHANGELOG.md:8 — observed — in scope — LOW — reach: none'
+  lens_out failure  'CHANGELOG.md:8 — observed — in scope — LOW — reach: none — live-only'
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  grep -q '^### F1 — CHANGELOG.md:8 — plausible — in scope — MEDIUM — reach: user — live-only — found by: ' "$(merged_review)" || { cat "$(merged_review)"; return 1; }
+}
+
+@test "PROP-048 A3 (20261112-074710-17d78c): a trust flag from a hypothetical out-of-scope finding does not attach to another reviewer's plausible in-scope one — STANDS" {
+  write_config; large_change
+  lens_out upgrade 'pkg/brief.py:306 — hypothetical — out of scope — MEDIUM — reach: none — trust'
+  lens_out failure 'pkg/brief.py:306 — plausible — in scope — MEDIUM — reach: none'
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  m="$(merged_review)"
+  grep -q '^### F1 — pkg/brief.py:306 — plausible — in scope — MEDIUM — reach: none — found by: upgrade, failure$' "$m" || { cat "$m"; return 1; }
+}
+
+@test "PROP-048 A4 (20261118-114317-5b6c32): one reviewer's second finding at the same line does not lend its flag to the first — STANDS" {
+  write_config; large_change
+  lens_out criteria 'pkg/cli.py:4758 — plausible — in scope — MEDIUM — reach: none'
+  lens_out trust    'pkg/cli.py:4758 — plausible — in scope — MEDIUM — reach: none' \
+                    'pkg/cli.py:4758 — hypothetical — out of scope — LOW — reach: none — trust'
+  lens_out upgrade  'pkg/cli.py:4758 — plausible — in scope — MEDIUM — reach: none'
+  lens_out failure  'pkg/cli.py:4758 — plausible — in scope — MEDIUM — reach: none'
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  m="$(merged_review)"
+  [ "$(grep -c '^### F' "$m")" -eq 1 ] || { cat "$m"; return 1; }
+  grep -q '^### F1 — pkg/cli.py:4758 — plausible — in scope — MEDIUM — reach: none — found by: criteria, trust, upgrade, failure$' "$m" || { cat "$m"; return 1; }
+}
+
+@test "PROP-048 A5 (20261205-095753-2d7f94): the one reviewer that meets the bar marked it live-only — STANDS, a live check" {
+  write_config; large_change
+  lens_out upgrade 'pkg/dup.py:186-200 — plausible — in scope — MEDIUM — reach: user — live-only'
+  lens_out failure 'pkg/dup.py:186-200 — hypothetical — out of scope — LOW — reach: none'
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  m="$(merged_review)"
+  grep -q '^### F1 — pkg/dup.py:186-200 — plausible — in scope — MEDIUM — reach: user — live-only — found by: upgrade, failure$' "$m" || { cat "$m"; return 1; }
+  printf '%s\n' "$output" | grep -q '1 live check' || { echo "$output"; return 1; }
+}
+
+@test "PROP-048 A6 (20261214-072311-119ed3): in scope and MEDIUM from one reviewer, reach user from another — STANDS" {
+  write_config; large_change
+  lens_out criteria 'CHANGELOG.md:8 — observed — out of scope — LOW — reach: user — live-only'
+  lens_out trust    'CHANGELOG.md:8 — observed — out of scope — LOW — reach: none — live-only'
+  lens_out upgrade  'CHANGELOG.md:8 — observed — in scope — MEDIUM — reach: none'
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  m="$(merged_review)"
+  grep -q '^### F1 — CHANGELOG.md:8 — observed — in scope — MEDIUM — reach: none — found by: criteria, trust, upgrade$' "$m" || { cat "$m"; return 1; }
+}
+
+@test "control: a finding that counts by one reviewer's own labels still refutes after the merge, with that reviewer's labels" {
+  write_config; large_change
+  lens_out criteria 'a.py:3 — observed — in scope — MEDIUM — reach: user'
+  lens_out trust    'a.py:3 — hypothetical — out of scope — LOW — reach: none'
+  gates
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  grep -q '^### F1 — a.py:3 — observed — in scope — MEDIUM — reach: user — found by: criteria, trust$' "$(merged_review)" || { cat "$(merged_review)"; return 1; }
+}
+
+@test "control: two reviewers that each count produce one finding" {
+  write_config; large_change
+  lens_out criteria 'a.py:3 — observed — in scope — MEDIUM — reach: user'
+  lens_out trust    'a.py:3 — plausible — in scope — HIGH — reach: routine'
+  gates
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  m="$(merged_review)"
+  [ "$(grep -c '^### F' "$m")" -eq 1 ] || { cat "$m"; return 1; }
+  grep -q '^### F1 — a.py:3 — plausible — in scope — HIGH — reach: routine — found by: criteria, trust$' "$m" || { cat "$m"; return 1; }
+}
+
 @test "large: all lenses STAND with nothing counted, the run stands; the lenses run at the same time" {
   write_config; large_change
   for l in criteria trust upgrade failure; do echo 2 > "$STUB/sleep-$l"; done
@@ -133,7 +292,7 @@ PY
   [ $(( $(date +%s) - start )) -lt 7 ] || { echo "took $(( $(date +%s) - start ))s"; return 1; }
 }
 
-@test "a lens that times out fails the run closed, naming the lens; a partial review never stands" {
+@test "a lens that times out leaves the run UNREVIEWED, naming the lens; a partial review never stands" {
   write_config "  refute_timeout: 2"; large_change
   echo 30 > "$STUB/sleep-upgrade"
   gates
@@ -143,7 +302,7 @@ PY
   # The lenses that finished are kept and manifested, not left unaccounted for under vault/evidence.
   grep -qF "$DAEDALUS_HOME/vault/evidence/$(run_id)-lens-criteria-review.md" "$DAEDALUS_HOME/vault/evidence/.manifest"
   id="$(run_id)"
-  [ "$(grep -c '"result": "FAIL"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
+  [ "$(grep -c '"result": "UNREVIEWED"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
   [ ! -f "$DAEDALUS_HOME/vault/evidence/$id-review.md" ]
 }
 
@@ -179,7 +338,7 @@ grep -c -- '-[0-9a-f]\\\\{6\\\\}-review.md\$' \"$DAEDALUS_HOME/vault/evidence/.m
 }
 
 @test "review 2026-10-21 round 3 (M-A): a run that ends without a verdict records each pre-manifested path in state/evidence/<run>/unwritten.json — absent when its writer wrote nothing, its sha256 when it did" {
-  write_config; small_change
+  write_config "  refute_retry_wait: 0"; small_change     # the failing reviewer is retried once (PROP-048 cause 7)
   printf '#!/usr/bin/env bash\ncat >/dev/null\nexit 3\n' > "$STUB/claude"; chmod +x "$STUB/claude"
   gates
   [ "$status" -ne 0 ]
@@ -221,6 +380,44 @@ PY
   gates
   [ "$status" -ne 0 ]
   printf '%s\n' "$output" | grep -q 'the criteria lens: review findings without their labels' || { echo "$output"; return 1; }
+}
+
+@test "lenses: one lens that fails once is run again alone; the other lenses are not run twice" {
+  write_config "  refute_retry_wait: 0"; large_change
+  echo 1 > "$STUB/fail-trust"
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -f "$STUB/prompt-trust-2" ]
+  [ ! -e "$STUB/prompt-trust-3" ]
+  [ ! -e "$STUB/prompt-criteria-2" ]
+  [ ! -e "$STUB/prompt-upgrade-2" ]
+  [ ! -e "$STUB/prompt-failure-2" ]
+  printf '%s\n' "$output" | grep -q 'review: the trust lens failed once and was run again' || { echo "$output"; return 1; }
+  id="$(printf '%s\n' "$output" | tail -1)"
+  [ -f "$DAEDALUS_HOME/vault/evidence/$id-review.md" ]
+  grep -q "^sources: .*$id-lens-trust-review.md" "$DAEDALUS_HOME/vault/evidence/$id-review.md"
+}
+
+@test "lenses: a lens that fails twice fails the run closed with what the tool said; the others are not run twice" {
+  write_config "  refute_retry_wait: 0"; large_change
+  echo 2 > "$STUB/fail-trust"
+  gates
+  [ "$status" -ne 0 ]
+  printf '%s\n' "$output" | grep -q 'the trust lens: refuter CLI failed twice (exit 1, no output); it said: API Error: 503 upstream is unavailable — cannot certify the run; receipt: ' \
+    || { echo "$output"; return 1; }
+  [ -f "$STUB/prompt-trust-2" ]
+  [ ! -e "$STUB/prompt-criteria-2" ]
+}
+
+@test "a prompt over verify.review_max_bytes starts no reviewer and says its size and the limit" {
+  write_config "  review_max_bytes: 200"; small_change
+  gates
+  [ "$status" -ne 0 ]
+  printf '%s\n' "$output" | grep -q "the review's prompt is [0-9]* bytes, over the limit of 200 (verify.review_max_bytes; the reviewer's command line tool takes at most 10 MB on its input) — cannot certify the run; no reviewer was started" \
+    || { echo "$output"; return 1; }
+  if ls "$STUB" | grep -q '^prompt-'; then echo "a reviewer started on a prompt over the limit"; return 1; fi
+  id="$(run_id)"
+  [ ! -f "$DAEDALUS_HOME/vault/evidence/$id-review.md" ]
 }
 
 @test "the lens set and thresholds come from config; a bad lens name is refused before any reviewer runs" {
@@ -279,6 +476,72 @@ PY
   printf '%s\n' "$output" | grep -q 'review: 1 earlier finding: 0 resolved, 1 open' || { echo "$output"; return 1; }
 }
 
+# hand_ledger <json-findings> — state/review-ledger/03.json as an earlier run left it: the findings given, under the
+# key review-lenses.py computes for this lease and branch, with no runs.
+hand_ledger() {
+  python3 - "$DAEDALUS_HOME" "$1" <<'PY'
+import json, subprocess, sys
+home, findings = sys.argv[1], json.loads(sys.argv[2])
+key = json.loads(subprocess.check_output(["python3", home + "/core/review-lenses.py", "key", home, "03", "lease/03"]))
+import os
+os.makedirs(home + "/state/review-ledger", exist_ok=True)
+json.dump({"key": key, "runs": [], "findings": findings}, open(home + "/state/review-ledger/03.json", "w"))
+PY
+}
+
+@test "ledger: the next review is shown an earlier finding's full text, not only its first line" {
+  lease_for 03; write_config; small_change
+  printf '### F1 — marker.txt:2 — observed — in scope — HIGH — reach: user\nWhat is wrong: the second line is wrong.\nInput: the string ledger-input-xyzzy.\nHow to confirm: run ledger-confirm-plugh.\n\nVERDICT: REFUTED\n' > "$STUB/out-all"
+  gates
+  [ "$status" -ne 0 ]
+  python3 -c "import json,sys; f=json.load(open(sys.argv[1]))['findings'][0]; assert 'ledger-input-xyzzy' in f['text'] and 'ledger-confirm-plugh' in f['text'], f" \
+    "$DAEDALUS_HOME/state/review-ledger/03.json"
+  printf 'Nothing.\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  printf 'two\n' >> "$T/marker.txt"
+  gates
+  grep -q 'Input: the string ledger-input-xyzzy' "$STUB/prompt-all-2" || { cat "$STUB/prompt-all-2"; return 1; }
+  grep -q 'How to confirm: run ledger-confirm-plugh' "$STUB/prompt-all-2"
+}
+
+@test "PROP-048 B13/B15: an earlier finding recorded with no text is not carried — the run stands and the ledger marks it unchecked" {
+  lease_for 03; write_config; small_change
+  hand_ledger '[{"id": "L1", "file": "marker.txt", "line": 2, "severity": "HIGH", "standing": "observed", "scope": "in scope", "reach": "user", "flags": [], "what": "", "status": "open", "first_run": "r0", "last_run": "r0"}]'
+  printf 'Nothing found.\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  if grep -q 'L1' "$STUB/prompt-all-1"; then echo "the reviewer was shown L1, a finding recorded with no text"; return 1; fi
+  python3 -c "import json,sys; f=json.load(open(sys.argv[1]))['findings']; assert len(f)==1 and f[0]['status']=='unchecked', f" \
+    "$DAEDALUS_HOME/state/review-ledger/03.json"
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$status" -eq 0 ]
+  python3 -c "
+import json,sys; r=json.loads(sys.argv[1])
+assert r==[{'id': 'L1', 'file': 'marker.txt', 'line': 2, 'what': '', 'why': 'it was recorded with no text, so no review could check it'}], r" "$output"
+}
+
+@test "control: an earlier finding with text that the review neither resolves nor reports is still carried and refutes" {
+  lease_for 03; write_config; small_change
+  hand_ledger '[{"id": "L1", "file": "marker.txt", "line": 2, "severity": "HIGH", "standing": "observed", "scope": "in scope", "reach": "user", "flags": [], "what": "", "text": "Input: only the body was kept.", "status": "open", "first_run": "r0", "last_run": "r0"}]'
+  printf 'Nothing found.\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  gates
+  [ "$status" -ne 0 ]
+  grep -q 'Input: only the body was kept' "$STUB/prompt-all-1" || { cat "$STUB/prompt-all-1"; return 1; }
+  grep -q 'carried L1' "$DAEDALUS_HOME/vault/evidence/$(run_id)-review.md"
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$output" = "[]" ]
+}
+
+@test "a ledger from v0.13.0 (what, no text) is read as before" {
+  lease_for 03; write_config; small_change
+  hand_ledger '[{"id": "L1", "file": "marker.txt", "line": 2, "severity": "HIGH", "standing": "observed", "scope": "in scope", "reach": "user", "flags": [], "what": "the second line is wrong.", "status": "open", "first_run": "r0", "last_run": "r0"}]'
+  printf 'Checked L1.\nResolved: L1\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  grep -q 'L1 — marker.txt:2 — observed — in scope — HIGH — reach: user — the second line is wrong.' "$STUB/prompt-all-1"
+  python3 -c "import json,sys; f=json.load(open(sys.argv[1]))['findings']; assert f[0]['status']=='resolved', f" \
+    "$DAEDALUS_HOME/state/review-ledger/03.json"
+}
+
 @test "ledger: a finding its fix broke (regressed) refutes whatever its labels; one reported again keeps its id" {
   lease_for 03; write_config; small_change
   printf '### F1 — marker.txt:2 — observed — in scope — HIGH — reach: user\nWhat is wrong: wrong.\nInput: x.\nHow to confirm: y.\n\nVERDICT: REFUTED\n' > "$STUB/out-all"
@@ -303,6 +566,149 @@ assert f['L1']['status']=='open', d" "$led"
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   ! grep -q '^## Earlier findings' "$STUB/prompt-all-2"
   ! grep -q '^## Changed since the last review' "$STUB/prompt-all-2"
+}
+
+# PROP-048 cause 5 (field report): the refutation count and the ledger restarted only on a new lease or a promote, so
+# with releases staged on a staging branch a release's first refutation said "refuted 3 times". twice_refuted builds a
+# leased window on the staging fixture whose branch two reviews refuted, with L1 and L2 open (the second run carries
+# both). Config is the caller's.
+two_findings() {
+  printf '### F1 — marker.txt:2 — observed — in scope — HIGH — reach: user\nWhat is wrong: the second line is wrong.\nInput: x.\nHow to confirm: y.\n\n### F2 — marker.txt:3 — observed — in scope — HIGH — reach: user\nWhat is wrong: the third line is wrong.\nInput: x.\nHow to confirm: y.\n\nVERDICT: REFUTED\n' > "$STUB/out-all"
+}
+twice_refuted() {
+  staged_fixture; lease_for 03
+  two_findings
+  gates; [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf 'Nothing.\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  printf 'two\n' >> "$T/marker.txt"; git -C "$T" -c user.email=t@x -c user.name=t commit -qam second
+  gates; [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'refuted 2 times' || { echo "$output"; return 1; }
+}
+# third_refuting_run — a new commit, and a review that refutes on a new finding.
+third_refuting_run() {
+  printf 'three\n' >> "$T/marker.txt"; git -C "$T" -c user.email=t@x -c user.name=t commit -qam third
+  printf '### F1 — marker.txt:6 — observed — in scope — HIGH — reach: user\nWhat is wrong: the sixth line is wrong.\nInput: x.\nHow to confirm: y.\n\nVERDICT: REFUTED\n' > "$STUB/out-all"
+  gates
+}
+refutation_count() { python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['count'])" "$DAEDALUS_HOME/state/refutations/03.json"; }
+STAGED_WHY='it was still open when its work went to the staging branch'
+
+@test "PROP-048 cause 5: a window refuted twice whose branch then goes to the staging branch is 'refuted' once on its next refutation, not three times" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"
+  twice_refuted
+  git -C "$T" push -q origin lease/03:next; git -C "$T" fetch -q origin
+  third_refuting_run
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  if printf '%s\n' "$output" | grep -q 'has been refuted'; then echo "the count did not restart: $output"; return 1; fi
+  [ "$(refutation_count)" = 1 ] || { cat "$DAEDALUS_HOME/state/refutations/03.json"; return 1; }
+  python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert len(r.get('head') or '')==40, r" "$DAEDALUS_HOME/state/refutations/03.json"
+}
+
+@test "the ledger restarts with it: findings open when the work was staged become 'left open', the next review is a first review, and unsettled lists them" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"
+  twice_refuted
+  git -C "$T" push -q origin lease/03:next; git -C "$T" fetch -q origin
+  third_refuting_run
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  p="$STUB/prompt-all-3"
+  grep -q "first full review" "$p" || { cat "$p"; return 1; }
+  if grep -q '^## Earlier findings on this branch' "$p"; then echo "the staged work's findings were shown again"; return 1; fi
+  if grep -q '^## Changed since the last review' "$p"; then echo "the review was narrowed to a delta after the restart"; return 1; fi
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  python3 -c "
+import json,sys; r=json.loads(sys.argv[1]); why=sys.argv[2]
+assert [(x['id'], x['file'], x['line'], x['what'], x['why']) for x in r] == [
+    ('L1', 'marker.txt', 2, 'the second line is wrong.', why), ('L2', 'marker.txt', 3, 'the third line is wrong.', why)], r
+" "$output" "$STAGED_WHY"
+  # The third run's own finding is open on the restarted ledger.
+  python3 -c "
+import json,sys; d=json.load(open(sys.argv[1])); s={f['id']: f['status'] for f in d['findings']}
+assert s == {'L1': 'left open', 'L2': 'left open', 'L3': 'open'}, s
+assert len(d['runs']) == 1, d['runs']" "$DAEDALUS_HOME/state/review-ledger/03.json"
+}
+
+@test "a branch rebased onto the staging branch without staging its work keeps its count and its ledger" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"
+  twice_refuted
+  # Someone else's work lands on the staging branch; the window rebases onto it without staging its own.
+  other="$BATS_TEST_TMPDIR/other"
+  git clone -q "$BATS_TEST_TMPDIR/origin.git" "$other"; git -C "$other" checkout -q next
+  printf 'other\n' > "$other/other.txt"; git -C "$other" add -A; git -C "$other" -c user.email=t@x -c user.name=t commit -qm other
+  git -C "$other" push -q origin next
+  git -C "$T" fetch -q origin; git -C "$T" -c user.email=t@x -c user.name=t rebase -q origin/next
+  third_refuting_run
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'refuted 3 times' || { echo "$output"; return 1; }
+  [ "$(refutation_count)" = 3 ]
+  grep -q '^## Earlier findings on this branch' "$STUB/prompt-all-3" || { cat "$STUB/prompt-all-3"; return 1; }
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$output" = "[]" ] || { echo "$output"; return 1; }
+}
+
+@test "without promote.commits_must_be_on the count and ledger restart only on a new lease or a promote, as in v0.13.0" {
+  write_config
+  twice_refuted
+  git -C "$T" push -q origin lease/03:next; git -C "$T" fetch -q origin
+  third_refuting_run
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'refuted 3 times' || { echo "$output"; return 1; }
+  [ "$(refutation_count)" = 3 ]
+  # Measured against trunk the staged release makes the change large: the lenses review it, as in v0.13.0.
+  grep -q '^## Earlier findings on this branch' "$STUB/prompt-criteria-3" || { cat "$STUB/prompt-criteria-3"; return 1; }
+  if grep -q "first full review" "$STUB/prompt-criteria-3"; then echo "a third review was told it is the first"; return 1; fi
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$output" = "[]" ] || { echo "$output"; return 1; }
+}
+
+@test "a dirty-tree window on top of the staging branch is refuted twice: the count reaches 2, the ledger is not restarted, and nothing is listed as unsettled" {
+  # Task 4 review, fix round 1: the window's HEAD is the staging branch's tip and its change is uncommitted, so the
+  # judged work is not HEAD; HEAD being on origin/next must not read as the work having been staged.
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"
+  staged_fixture
+  git -C "$T" reset -q HEAD~1          # the 3-line change, uncommitted; HEAD is origin/next's tip
+  lease_for 03
+  two_findings
+  gates; [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf 'Nothing.\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  printf 'two\n' >> "$T/marker.txt"
+  gates
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'refuted 2 times' || { echo "$output"; return 1; }
+  grep -q '^## Earlier findings on this branch' "$STUB/prompt-all-2" || { cat "$STUB/prompt-all-2"; return 1; }
+  if grep -q "first full review" "$STUB/prompt-all-2"; then echo "the second review of uncommitted work was told it is the first"; return 1; fi
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$output" = "[]" ] || { echo "$output"; return 1; }
+  python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r.get('clean') is False, r" "$DAEDALUS_HOME/state/refutations/03.json"
+  python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert [r.get('clean') for r in d['runs']]==[False, False], d['runs']" \
+    "$DAEDALUS_HOME/state/review-ledger/03.json"
+}
+
+@test "a refutation record or ledger run with no clean flag never restarts" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"
+  staged_fixture; lease_for 03
+  # As a run before the clean flag left them: a refutation record with a head, a ledger run with that head, L1 open.
+  python3 - "$DAEDALUS_HOME" "$(git -C "$T" rev-parse HEAD)" <<'PY'
+import json, os, subprocess, sys
+home, head = sys.argv[1], sys.argv[2]
+key = json.loads(subprocess.check_output(["python3", home + "/core/review-lenses.py", "key", home, "03", "lease/03"]))
+os.makedirs(home + "/state/review-ledger", exist_ok=True); os.makedirs(home + "/state/refutations", exist_ok=True)
+json.dump({"key": key, "count": 1, "head": head}, open(home + "/state/refutations/03.json", "w"))
+json.dump({"key": key, "runs": [{"run_id": "r0", "heads": {".": head}}], "findings": [
+    {"id": "L1", "file": "marker.txt", "line": 2, "severity": "HIGH", "standing": "observed", "scope": "in scope",
+     "reach": "user", "flags": [], "what": "the second line is wrong.", "text": "What is wrong: the second line is wrong.",
+     "status": "open", "first_run": "r0", "last_run": "r0"}]}, open(home + "/state/review-ledger/03.json", "w"))
+PY
+  git -C "$T" push -q origin lease/03:next; git -C "$T" fetch -q origin
+  printf 'three\n' >> "$T/marker.txt"; git -C "$T" -c user.email=t@x -c user.name=t commit -qam third
+  printf 'Nothing.\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  gates
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'refuted 2 times' || { echo "$output"; return 1; }
+  [ "$(refutation_count)" = 2 ]
+  grep -q '^## Earlier findings on this branch' "$STUB/prompt-all-1" || { cat "$STUB/prompt-all-1"; return 1; }
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$output" = "[]" ] || { echo "$output"; return 1; }
 }
 
 @test "lenses and ledger together: each lens gets the earlier findings; a re-report by any lens keeps it open over another's Resolved" {
@@ -391,7 +797,7 @@ assert 'L2' in f and f['L2']['what']=='a new defect.', d" "$DAEDALUS_HOME/state/
   echo 30 > "$STUB/sleep-all"
   printf 'two\n' >> "$T/marker.txt"
   gates; [ "$status" -ne 0 ]
-  printf '%s\n' "$output" | grep -q 'review: 1 earlier finding shown to the reviewers; the ledger is unchanged' || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'review: 1 earlier finding shown to the reviewers stays open, as this review gave no verdict' || { echo "$output"; return 1; }
 }
 
 @test "review F7: verify.lens_concurrency is checked, and bounds how many lenses run at once" {
@@ -569,4 +975,71 @@ assert missed("x.py", 30), "positive control: a line no hunk is near"
 print("ok")
 PY
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+# --- PROP-048 I2 (final review of v0.13.2): what a run with no verdict tells you to do depends on why ---------------
+
+AGAIN='Run the gates again: on the same tree the passing gates are reused and only the review runs.'
+# unreviewed_run — the last gates run ended UNREVIEWED (exit 1), its run.json says so.
+unreviewed_run() {
+  [ "$status" -eq 1 ] || { echo "exit $status: $output"; return 1; }
+  id="$(run_id)"; [ -n "$id" ] || { echo "no run-id: $output"; return 1; }
+  [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["result"])' "$DAEDALUS_HOME/state/evidence/$id/run.json")" = UNREVIEWED ]
+}
+# no_again — the run's message does not tell anyone to run the gates again.
+no_again() {
+  if printf '%s\n' "$output" | grep -qi 'run the gates again'; then echo "told to run the gates again: $output"; return 1; fi
+  if printf '%s\n' "$output" | grep -q '^review-no-verdict:\|review-no-verdict: '; then echo "the marked line leaked: $output"; return 1; fi
+}
+
+@test "PROP-048 I2: a reviewer that fails twice — the run is UNREVIEWED and says to run the gates again" {
+  write_config "  refute_retry_wait: 0"; small_change; echo 2 > "$STUB/fail-all"
+  gates; unreviewed_run
+  printf '%s\n' "$output" | tail -1 | grep -qF "). $AGAIN" || { echo "$output"; return 1; }
+  if printf '%s\n' "$output" | grep -q 'review-no-verdict'; then echo "the marked line leaked: $output"; return 1; fi
+}
+
+@test "PROP-048 I2: nothing to review with no staging branch — the run says there is no change against the ref, and not to run again" {
+  write_config
+  gates; unreviewed_run
+  printf '%s\n' "$output" | tail -1 | grep -qF "). There is no change against main to review." || { echo "$output"; return 1; }
+  no_again
+}
+
+@test "PROP-048 I2: with a staging branch set, a window whose work is all on it — no change against origin/next; the work is already there, an earlier run of this tree is the one to cite, promote reviews what goes to trunk; never run the gates again" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"; staged_fixture
+  git -C "$T" push -q origin lease/03:refs/heads/next; git -C "$T" fetch -q origin
+  gates; unreviewed_run
+  printf '%s\n' "$output" | tail -1 | grep -qF "). There is no change against origin/next to review: this branch's work is already on origin/next (config promote.commits_must_be_on). An earlier run of this same tree is the one to cite, and promote reviews what goes to trunk." \
+    || { echo "$output"; return 1; }
+  no_again
+}
+
+@test "PROP-048 I2: a config cause — a prompt over verify.review_max_bytes, a staging branch the checkout lacks — says to fix what it names, then run the gates again" {
+  write_config "  review_max_bytes: 200"; small_change
+  gates; unreviewed_run
+  printf '%s\n' "$output" | tail -1 | grep -qF "(verify.review_max_bytes; " || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | tail -1 | grep -qF ". Fix what that names, then run the gates again: on the same tree the passing gates are reused and only the review runs." \
+    || { echo "$output"; return 1; }
+  write_config "$(printf 'promote:\n  commits_must_be_on: ghost')"
+  gates; unreviewed_run
+  printf '%s\n' "$output" | tail -1 | grep -qF "config promote.commits_must_be_on names ghost" || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | tail -1 | grep -qF ". Fix what that names, then run the gates again" || { echo "$output"; return 1; }
+}
+
+@test "PROP-048 I2: a cause refute.sh does not classify (its pitfall selector is gone) keeps today's sentence" {
+  write_config; small_change; rm "$DAEDALUS_HOME/core/refute-pitfalls.py"
+  gates; unreviewed_run
+  printf '%s\n' "$output" | tail -1 | grep -qF "pitfall selector failed" || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | tail -1 | grep -qF "). $AGAIN" || { echo "$output"; return 1; }
+}
+
+@test "final review: when no reviewer started (a prompt over verify.review_max_bytes), the run does not say earlier findings were shown to the reviewers" {
+  lease_for 03; write_config; small_change; refute_l1
+  gates; [ "$status" -ne 0 ]
+  printf '%s\n' "$output" | grep -q 'review: 1 counted finding recorded for the next review to check' || { echo "$output"; return 1; }
+  write_config "  review_max_bytes: 200"
+  printf 'two\n' >> "$T/marker.txt"
+  gates; unreviewed_run
+  if printf '%s\n' "$output" | grep -q 'shown to the reviewers'; then echo "said the findings were shown, though no reviewer started: $output"; return 1; fi
 }

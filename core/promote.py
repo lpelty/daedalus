@@ -533,7 +533,8 @@ def quick_plan(root: Path, wt: Path, trunk_sha: str, merge: str, repo_key: Optio
 def must_be_on(root: Path, nn: str, repo: str) -> None:
     """v0.12.9, optional config `promote.commits_must_be_on: <branch>`: every commit promote would merge is already on
     origin's <branch>, else promote refuses before the scratch is cut. For a deployment whose changes go to a
-    staging branch first and are checked there; nothing else in core reads the branch."""
+    staging branch first and are checked there. Since v0.13.2 the branch review reads it too (lib.sh staging_branch:
+    the review's base, and when the refutation count and the findings ledger start again)."""
     ref = config(root, "promote.commits_must_be_on")
     if not ref:
         return
@@ -620,16 +621,18 @@ def review_unbound(root: Path, rec: dict, vf: Path, sources: List[Tuple[Path, di
     STANDS" and manifested the file — and promote reused it: every file and receipt checked out, because a receipt says
     what was asked, not that the run asked it. So the run itself must vouch for its review: gates.sh ran the reviewer
     (run.json refuter "on" — never "off", never "deferred-to-promote"), under the deployment's own config.yaml (its
-    config_sha is the current config's sha), and recorded what refute.sh read in run.json's review: the same verdict,
+    gates_config_sha is the current config's, or for a record without one its config_sha), and recorded what refute.sh read in run.json's review: the same verdict,
     the same review file, byte for byte (its sha256: a merged review's body has no launcher receipt), and exactly the
     call ids of the reviewers behind that file."""
     if rec.get("refuter") != "on":
         return "the run's reviewer was not on"
     try:
-        current = sha256_bytes((root / "config.yaml").read_bytes())
+        (root / "config.yaml").read_bytes()
     except OSError:
         return "config.yaml cannot be read"
-    if rec.get("config_sha") != current:
+    # PROP-048 cause 8: the config the gates and the review read (gates_config_sha), or the whole file for a run
+    # recorded without it — a promote.confirm set after the window's review no longer voids that review.
+    if not v.same_gates_config(rec, root / "config.yaml"):
         return "the run was not under the current config"
     r = rec.get("review") if isinstance(rec.get("review"), dict) else {}
     try:
@@ -642,7 +645,39 @@ def review_unbound(root: Path, rec: dict, vf: Path, sources: List[Tuple[Path, di
     return None
 
 
-def window_review(root: Path, nn: str, fp: str) -> Optional[dict]:
+def review_base_problem(root: Path, rec: dict, trunk: str, trunk_sha: str, primary: bool) -> Optional[str]:
+    """PROP-048 C1 (final review of v0.13.2): why a window run's review did not review what promote will push, or
+    None. Until v0.13.2 every branch review's diff was taken against trunk, so a review of the tree promote merged was
+    a review of the diff it pushed. With promote.commits_must_be_on set the branch review is taken against
+    origin/<staging branch>: a 21-line fix on top of a 2,000-line release staged with no review of its own was
+    reviewed as 21 lines, its tree was byte-identical to the merge, and promote reused that review as its review of
+    trunk — the release reached trunk with no reviewer having seen it in a diff. So refute.sh records the review's
+    base (run.json review.base_ref, review.base_sha), and the review is reused only when (a) its ref is trunk —
+    origin/<trunk>, or the local trunk where no origin ref resolved — as every review was before, or (b) the commit
+    its diff started from is trunk's tip at prepare, so the diff reviewed is exactly the diff pushed. A record with no
+    base (v0.13.1 or earlier) is reused as before only while no staging branch is set. Otherwise promote runs its own
+    review of trunk..merge.
+
+    <primary> is False for a promotion of a nested or sibling repo. The record names only the primary repo's base;
+    with a staging branch set, refute.sh measures a nested or sibling repo against origin/<staging branch> first, so
+    whether that repo's diff was trunk's cannot be checked — and an unchecked reuse is the hole above. So with a
+    staging branch set such a promotion never reuses a window's review (final review of v0.13.2); with none set it
+    reuses as before."""
+    if not primary and config(root, "promote.commits_must_be_on"):
+        return "the promotion is of a nested or sibling repo, and promote.commits_must_be_on is set"
+    r = rec.get("review") if isinstance(rec.get("review"), dict) else {}
+    if "base_ref" not in r:
+        if config(root, "promote.commits_must_be_on"):
+            return "the review records no base, and promote.commits_must_be_on is set"
+        return None
+    if r.get("base_ref") in ("origin/" + trunk, trunk):
+        return None
+    if r.get("base_sha") and r.get("base_sha") == trunk_sha:
+        return None
+    return "the review was measured against %s, not against trunk" % (r.get("base_ref") or "no base")
+
+
+def window_review(root: Path, nn: str, fp: str, trunk: str, trunk_sha: str, primary: bool) -> Optional[dict]:
     """v0.12.8, spec 2026-10-21 B: the window's latest branch review (refute.sh run mode, from its own gate runs) of
     exactly the tree promote has just merged, or None. On 2026-10-21, after the third refutation of one window's
     branch, the operator chose to promote, and promote's prepare launched a fresh reviewer on a merged tree
@@ -658,7 +693,10 @@ def window_review(root: Path, nn: str, fp: str) -> Optional[dict]:
       vouches for its file, and it ran the distribution's current core/ and charter (reviewer_problem, the confirm's
       own check) — so promote never offers a review the confirm would refuse.
 
-    - the run vouches for the review as its own (review_unbound, C1 of the 2026-10-22 review).
+    - the run vouches for the review as its own (review_unbound, C1 of the 2026-10-22 review);
+    - the review's diff is the one promote will push: taken against trunk, or from trunk's tip at prepare
+      (review_base_problem, PROP-048 C1 of the v0.13.2 final review) — <trunk> and <trunk_sha> are the trunk name and
+      commit of the tree under test, <primary> whether the promotion is of the primary repo.
 
     The newest review of the tree decides (run ids sort by time): when it fails any check, nothing is reused — never an
     older review of the same tree, which a newer one may have overturned (REVATTACK-2). No such review — trunk moved,
@@ -694,7 +732,8 @@ def window_review(root: Path, nn: str, fp: str) -> Optional[dict]:
         if (verdict, rec.get("result")) not in (("STANDS", "PASS"), ("REFUTED", "FAIL")):
             return None
         sources = review_sources(root, vf, manifest)
-        if not sources or review_unbound(root, rec, vf, sources, verdict) or reviewer_problem(root, sources, fp, name):
+        if (not sources or review_unbound(root, rec, vf, sources, verdict) or reviewer_problem(root, sources, fp, name)
+                or review_base_problem(root, rec, trunk, trunk_sha, primary)):
             return None
         counts, live = review_counts(root, vf, text)
         return {"call_id": ",".join(s["call-id"] for _, s in sources), "verdict": verdict, "file": rel(root, vf),
@@ -713,6 +752,22 @@ def ledger_live_checks(root: Path, nn: str) -> List[str]:
     except ValueError:
         return []
     return ["%s%s — %s" % (r.get("file"), ":%s" % r["line"] if r.get("line") else "", r.get("what") or "(see the review)")
+            for r in rows if isinstance(r, dict)]
+
+
+def ledger_unsettled(root: Path, nn: str) -> List[str]:
+    """PROP-048 cause 5 (field report, v0.13.1): the window's findings no review settled — open when its work went to
+    the staging branch (`left open`), or recorded with no text (`unchecked`) — kept in the findings ledger
+    (core/review-lenses.py unsettled), as "<file>:<line> — <what> (<why>)". Restarting the ledger once the work is
+    staged must not drop them silently, so the decision block names them. Nothing readable is an empty list."""
+    code, out, _err = run(["python3", str(root / "core" / "review-lenses.py"), "unsettled", str(root), nn,
+                           "lease/%s" % nn])
+    try:
+        rows = json.loads(out) if code == 0 else []
+    except ValueError:
+        return []
+    return ["%s%s — %s (%s)" % (r.get("file"), ":%s" % r["line"] if r.get("line") else "",
+                                r.get("what") or "(no description)", r.get("why") or "no review settled it")
             for r in rows if isinstance(r, dict)]
 
 
@@ -756,6 +811,12 @@ def live_line(p: dict) -> List[str]:
         return []
     return ["Live checks still open (only a live run can settle these; a yes covers them): %s."
             % "; ".join(c.rstrip(" .") for c in lc)]
+
+
+def unsettled_lines(p: dict) -> List[str]:
+    """PROP-048 cause 5: below the live checks, the findings no review settled, one line each; none prints nothing."""
+    us = [str(u) for u in (p.get("unsettled") or []) if isinstance(u, str)]
+    return ["Findings no review settled:"] + us if us else []
 
 
 def release_words(root: Path) -> Optional[str]:
@@ -940,7 +1001,7 @@ def decision_block(root: Path, p: dict) -> Tuple[str, str]:
                                   ", ".join('"%s"' % s for s in p["commits"])),
         tests,
         reviewer_line(rv, p.get("review_skipped_reason"), q),
-    ] + earlier_line(p) + live_line(p) + list(p.get("tag_notes") or []) + [closing])
+    ] + earlier_line(p) + live_line(p) + unsettled_lines(p) + list(p.get("tag_notes") or []) + [closing])
     if rv is not None and rv.get("reused"):
         review_part = "review %s (window %s's review of run %s, reused);" % (
             rv["file"], rv["reused"]["lease"], rv["reused"]["run_id"])
@@ -1207,7 +1268,9 @@ def prepare(root: Path, a: dict) -> int:
         quick_rec = dict(quick_rec, reused=False)
     # v0.12.8 (spec 2026-10-21 B): the window's own review of exactly this tree is promote's review, STANDS or
     # REFUTED; only a tree no review of the window has judged gets a fresh reviewer (window_review says when).
-    rv = (window_review(root, nn, fp) or review(root, run_id, tree, tree_key)) if skip is None else None
+    # PROP-048 C1: against the trunk of the tree under test (the outer's for a nested repo, as its review's base was).
+    rv = ((window_review(root, nn, fp, tr[tree_repo], trunk_sha if repo == tree_repo else shas[tree_repo], repo == outer)
+           or review(root, run_id, tree, tree_key)) if skip is None else None)
     fp_after, _ = fingerprint(root, tree, tree_key)
     seen = [fp, fp_after, run_rec.get("fingerprint")] + ([rv["fingerprint"]] if rv else [])
     if len(set(seen)) != 1:
@@ -1232,6 +1295,7 @@ def prepare(root: Path, a: dict) -> int:
          "skip_typed": skip["typed"] if skip else None,
          "overrode_review": skip["overrode"] if skip else None, "earlier_refuted": er,
          "live_checks": list(dict.fromkeys(ledger_live_checks(root, nn) + list((rv or {}).get("live_checks") or []))),
+         "unsettled": ledger_unsettled(root, nn),
          "core_tree": dist.get("core_tree"), "charter_sha": dist.get("charter_sha"), "commits": commits,
          "quick": quick_rec,
          "gates": {"count": len(run_rec.get("gates") or []), "seconds": secs,
@@ -1458,13 +1522,14 @@ def sha256_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
-def check_review(root: Path, p: dict, run_rec: dict, tree: Path, repo_key: Optional[str] = None) -> str:
+def check_review(root: Path, p: dict, run_rec: dict, tree: Path, repo_key: Optional[str] = None,
+                 tree_trunk: Tuple[str, str] = ("", ""), primary: bool = False) -> str:
     """§7.2 step 3: the review, the receipt and the re-rendered prompt, each
     against the others; nothing taken from prepared.json that a primary can
     contradict. Returns the review's call id, read from its own frontmatter
     (Decision 48)."""
     if (p.get("review") or {}).get("reused") is not None:
-        return check_reused_review(root, p, run_rec)
+        return check_reused_review(root, p, run_rec, tree_trunk, primary)
     vf = root / "vault" / "evidence" / ("%s-review.md" % p["run_id"])
     _, verdict, _ = run(["bash", str(root / "core" / "refute.sh"), "--verdict-of", str(vf)])
     if verdict.strip() != "STANDS" or (p.get("review") or {}).get("verdict") != "STANDS":
@@ -1529,7 +1594,7 @@ def reviewer_problem(root: Path, sources: List[Tuple[Path, dict]], fp: str, wrid
     return None
 
 
-def check_reused_review(root: Path, p: dict, run_rec: dict) -> str:
+def check_reused_review(root: Path, p: dict, run_rec: dict, tree_trunk: Tuple[str, str], primary: bool) -> str:
     """§7.2 step 3 for a reused review (v0.12.8, spec 2026-10-21 B): the window's own branch review of exactly the
     tree that will be pushed, re-derived from its primaries as a fresh review is. A fresh review's prompt is
     re-rendered and its sha compared with the receipt's; a branch review's prompt cannot be rendered again — it was
@@ -1542,7 +1607,10 @@ def check_reused_review(root: Path, p: dict, run_rec: dict) -> str:
     - each reviewer file (review_sources) is manifested, carries the recorded call id (in order), the gate run's
       fingerprint, and a request-sha equal to its receipt's; its receipt names the same run, the same fingerprint,
       a clean first attempt and the same core tree, and its answer is the file's body byte for byte;
-    - the distribution's core/ and charter are the ones every reviewer ran."""
+    - the distribution's core/ and charter are the ones every reviewer ran;
+    - the review's diff is the one that will be pushed (review_base_problem, PROP-048 C1): the rule prepare applied,
+      so a promotion prepared on a reused review cannot be confirmed on a record that fails it. <tree_trunk> is the
+      trunk name and the trunk commit at prepare of the tree under test."""
     rv = p.get("review") or {}
     reused = rv.get("reused") or {}
     wrid = str(reused.get("run_id") or "")
@@ -1569,6 +1637,9 @@ def check_reused_review(root: Path, p: dict, run_rec: dict) -> str:
         raise Stop("Evidence disagrees with the prepared promotion (the review's call id).")
     if review_unbound(root, wrec, vf, sources, "STANDS"):
         raise Stop("Evidence disagrees with the prepared promotion (the reused review is not its gate run's own).")
+    if not tree_trunk[0] or review_base_problem(root, wrec, tree_trunk[0], tree_trunk[1], primary):
+        raise Stop("Evidence disagrees with the prepared promotion (the reused review did not review the change that "
+                   "will be pushed).")
     problem = reviewer_problem(root, sources, fp, wrid)
     if problem:
         raise Stop(problem)
@@ -1622,7 +1693,9 @@ def rederive(root: Path, p: dict, pdir: Path, tr: Dict[str, str]) -> dict:
     if p.get("review") is None:
         check_skip(root, p, promo)
     else:
-        call_id = check_review(root, p, run_rec, tree, tree_key)
+        call_id = check_review(root, p, run_rec, tree, tree_key,
+                               (tr.get(tree_repo, ""), str(ctx.get("trunk_sha_at_prepare") or "")),
+                               p["repo"] == outer_of(tr))
     state, detail = dc.distribution_state(root)
     if state != "clean":
         raise Stop(dc.refusal(state, detail, PUSHED))

@@ -36,6 +36,14 @@ EOF
 
 gate() { bash "$DAEDALUS_HOME/core/gates.sh" | tail -1; }
 stop() { printf '{"hook_event_name":"Stop","session_id":"%s","stop_hook_active":%s}' "${1:-s1}" "${2:-false}" | python3 "$DAEDALUS_HOME/core/verify-hook.py"; }
+# now — the moment a claim is written, in the form and clock gates.sh writes an
+# evidence summary's created: (local time, `date +%Y-%m-%dT%H:%M:%S`). A claim
+# is checked only when it is not older than the deployment's first evidence,
+# and here that evidence is the run the test itself makes, so a claim dated
+# with a fixed day (2026-12-01) stopped being checked once the calendar passed
+# it, and nineteen of these tests failed (found 2026-12-15): every Stop passed.
+# Called after the test's gate run, it is never older than that run.
+now() { date +%Y-%m-%dT%H:%M:%S; }
 claim() {  # claim <file> <status> <updated-by> <created> [evidence-run]
   { printf -- '---\ntype: proposal\nstatus: %s\nupdated-by: %s\ncreated: %s\n' "$2" "$3" "$4"
     [ -n "${5:-}" ] && printf 'evidence-run: %s\n' "$5"
@@ -44,19 +52,19 @@ claim() {  # claim <file> <status> <updated-by> <created> [evidence-run]
 
 @test "no evidence blocks; valid citation passes; operator's doc not scanned; placeholder author is scanned" {
   id="$(gate)"
-  claim PROP-1.md IMPLEMENTED daedalus 2026-12-01
+  claim PROP-1.md IMPLEMENTED daedalus "$(now)"
   run stop; [ "$status" -eq 2 ]
   case "$output" in *"PROP-1.md"*"no evidence-run"*) : ;; *) echo "wrong reason: $output"; return 1 ;; esac
-  claim PROP-1.md IMPLEMENTED daedalus 2026-12-01 "$id"
+  claim PROP-1.md IMPLEMENTED daedalus "$(now)" "$id"
   run stop; [ "$status" -eq 0 ]
-  claim PROP-2.md IMPLEMENTED operator 2026-12-01
+  claim PROP-2.md IMPLEMENTED operator "$(now)"
   run stop; [ "$status" -eq 0 ]
-  printf -- '---\ntype: proposal\nstatus: IMPLEMENTED\nauthor: <who wrote this>\ncreated: 2026-12-01\n---\n# P\n' > "$DAEDALUS_HOME/vault/proposals/PROP-3.md"
+  printf -- '---\ntype: proposal\nstatus: IMPLEMENTED\nauthor: <who wrote this>\ncreated: %s\n---\n# P\n' "$(now)" > "$DAEDALUS_HOME/vault/proposals/PROP-3.md"
   run stop; [ "$status" -eq 2 ]
 }
 
 @test "tree change by content blocks; touch and commit do not; untracked file blocks" {
-  id="$(gate)"; claim PROP-1.md IMPLEMENTED daedalus 2026-12-01 "$id"
+  id="$(gate)"; claim PROP-1.md IMPLEMENTED daedalus "$(now)" "$id"
   run stop; [ "$status" -eq 0 ]
   touch "$T/a.txt"; run stop; [ "$status" -eq 0 ]
   printf 'b\n' >> "$T/a.txt"; run stop; [ "$status" -eq 2 ]
@@ -68,7 +76,7 @@ claim() {  # claim <file> <status> <updated-by> <created> [evidence-run]
 }
 
 @test "gate definition changed after the run blocks with the restart remedy; restored passes" {
-  id="$(gate)"; claim PROP-1.md IMPLEMENTED daedalus 2026-12-01 "$id"
+  id="$(gate)"; claim PROP-1.md IMPLEMENTED daedalus "$(now)" "$id"
   cp "$DAEDALUS_HOME/config.yaml" "$BATS_TEST_TMPDIR/cfg.bak"
   printf '  - echo extra\n' >> "$DAEDALUS_HOME/config.yaml"
   run stop; [ "$status" -eq 2 ]
@@ -77,16 +85,28 @@ claim() {  # claim <file> <status> <updated-by> <created> [evidence-run]
   run stop; [ "$status" -eq 0 ]
 }
 
+@test "a citation of a passing run still holds after promote.confirm changes mid-session" {
+  id="$(gate)"; claim PROP-1.md IMPLEMENTED daedalus "$(now)" "$id"
+  run stop; [ "$status" -eq 0 ] || { echo "control: $output"; return 1; }
+  # PROP-048 cause 8: neither the gates nor the review read promote.confirm
+  printf 'promote:\n  confirm: tty\n' >> "$DAEDALUS_HOME/config.yaml"
+  run stop; [ "$status" -eq 0 ] || { echo "a promote.confirm change refused the citation: $output"; return 1; }
+  # control: a gate change still refuses it
+  python3 -c 'import sys; p = sys.argv[1]; s = open(p).read(); open(p, "w").write(s.replace("  - true\n", "  - true\n  - echo extra\n", 1))' "$DAEDALUS_HOME/config.yaml"
+  run stop; [ "$status" -eq 2 ]
+  case "$output" in *"config.yaml"*) : ;; *) echo "wrong reason: $output"; return 1 ;; esac
+}
+
 @test "gate definition changed before the run (pre-run tamper) blocks even though the run matches live; restored and re-run passes" {
   cp "$DAEDALUS_HOME/config.yaml" "$BATS_TEST_TMPDIR/marker-cfg.bak"
   printf '  - echo extra\n' >> "$DAEDALUS_HOME/config.yaml"
   id="$(gate)"
-  claim PROP-1.md IMPLEMENTED daedalus 2026-12-01 "$id"
+  claim PROP-1.md IMPLEMENTED daedalus "$(now)" "$id"
   run stop; [ "$status" -eq 2 ]
   case "$output" in *"config.yaml"*"restart"*) : ;; *) echo "wrong reason: $output"; return 1 ;; esac
   cp "$BATS_TEST_TMPDIR/marker-cfg.bak" "$DAEDALUS_HOME/config.yaml"
   id2="$(gate)"
-  claim PROP-1.md IMPLEMENTED daedalus 2026-12-01 "$id2"
+  claim PROP-1.md IMPLEMENTED daedalus "$(now)" "$id2"
   run stop; [ "$status" -eq 0 ]
 }
 
@@ -96,7 +116,7 @@ claim() {  # claim <file> <status> <updated-by> <created> [evidence-run]
   printf '{"hook_event_name":"SessionStart","session_id":"s3","source":"startup"}' | python3 "$DAEDALUS_HOME/core/session-start.py" >/dev/null
   out="$(bash "$DAEDALUS_HOME/core/gates.sh" 2>&1 || true)"
   id="$(printf '%s\n' "$out" | sed -n 's/^.*run-id: //p' | tail -1)"
-  claim PROP-1.md IMPLEMENTED daedalus 2026-12-01 "$id"
+  claim PROP-1.md IMPLEMENTED daedalus "$(now)" "$id"
   run stop s3; [ "$status" -eq 2 ]
   case "$output" in *"gate-1.log"*) : ;; *) echo "no log path: $output"; return 1 ;; esac
 }
@@ -107,23 +127,35 @@ claim() {  # claim <file> <status> <updated-by> <created> [evidence-run]
   id="$(gate)"
   claim OLD.md IMPLEMENTED daedalus 2020-01-01
   run stop; [ "$status" -eq 0 ]
-  claim PROP-1.md IMPLEMENTED daedalus 2026-12-01
+  claim PROP-1.md IMPLEMENTED daedalus "$(now)"
   run stop s1 true; [ "$status" -eq 2 ]
+}
+
+@test "a date-only claim made on the day of the first evidence, citing a failed run made that day, blocks the Stop" {
+  # The proposal template writes created: YYYY-MM-DD; the first evidence carries a time of day.
+  sed -i.bak 's/  - true/  - false/' "$DAEDALUS_HOME/config.yaml"; rm -f "$DAEDALUS_HOME/config.yaml.bak"
+  printf '{"hook_event_name":"SessionStart","session_id":"s3","source":"startup"}' | python3 "$DAEDALUS_HOME/core/session-start.py" >/dev/null
+  out="$(bash "$DAEDALUS_HOME/core/gates.sh" 2>&1 || true)"
+  id="$(printf '%s\n' "$out" | sed -n 's/^.*run-id: //p' | tail -1)"
+  [ -n "$id" ] || { echo "no run id: $out"; return 1; }
+  claim PROP-1.md IMPLEMENTED daedalus "$(date +%Y-%m-%d)" "$id"
+  run stop s3; [ "$status" -eq 2 ] || { echo "a same-day claim was not checked: status=$status output=$output"; return 1; }
+  case "$output" in *"PROP-1.md"*) : ;; *) echo "wrong reason: $output"; return 1 ;; esac
 }
 
 @test "no Stop hook may lock a session: an unsupported claim blocks once a turn — re-fired, a note naming it; a new claim blocks once; the next turn and a fresh session block again; ten Stops in a row block once" {
   id="$(gate)"
-  claim PROP-1.md IMPLEMENTED daedalus 2026-12-01
+  claim PROP-1.md IMPLEMENTED daedalus "$(now)"
   run stop s1 false; [ "$status" -eq 2 ]
   case "$output" in *"PROP-1.md"*"ask the operator once, in one message, and end your turn"*) : ;; *) echo "$output"; return 1 ;; esac
   run stop s1 true; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   case "$output" in *"PROP-1.md"*) : ;; *) echo "the claim must ride along as a note: $output"; return 1 ;; esac
-  claim PROP-2.md IMPLEMENTED daedalus 2026-12-01
+  claim PROP-2.md IMPLEMENTED daedalus "$(now)"
   run stop s1 true; [ "$status" -eq 2 ] || { echo "a new reason must block once: $output"; return 1; }
   run stop s1 true; [ "$status" -eq 0 ]
   run stop s1 false; [ "$status" -eq 2 ] || { echo "the next turn must block once more: $output"; return 1; }
   printf '{"hook_event_name":"SessionStart","session_id":"s9","source":"startup"}' | python3 "$DAEDALUS_HOME/core/session-start.py" >/dev/null
-  claim PROP-3.md IMPLEMENTED daedalus 2026-12-01
+  claim PROP-3.md IMPLEMENTED daedalus "$(now)"
   run stop s9 false; [ "$status" -eq 2 ] || { echo "a fresh session must block: $output"; return 1; }
   blocks=0
   run stop s9 true; [ "$status" -eq 2 ] && blocks=$((blocks + 1))
@@ -133,7 +165,7 @@ claim() {  # claim <file> <status> <updated-by> <created> [evidence-run]
 
 @test "one-turn assignment: claim committed before any Stop is still inside the window" {
   id="$(gate)"
-  claim PROP-1.md IMPLEMENTED daedalus 2026-12-01
+  claim PROP-1.md IMPLEMENTED daedalus "$(now)"
   git -C "$DAEDALUS_HOME/vault" add -A; git -C "$DAEDALUS_HOME/vault" -c user.email=t@x -c user.name=t commit -q -m c
   run stop; [ "$status" -eq 2 ]
 }
@@ -143,7 +175,7 @@ claim() {  # claim <file> <status> <updated-by> <created> [evidence-run]
   id="$(gate)"
   tp="$BATS_TEST_TMPDIR/t.jsonl"
   printf '{"timestamp":"%s"}\n' "$(date -v-1H +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -d '1 hour ago' +%Y-%m-%dT%H:%M:%S)" > "$tp"
-  claim PROP-1.md IMPLEMENTED daedalus 2026-12-01
+  claim PROP-1.md IMPLEMENTED daedalus "$(now)"
   git -C "$DAEDALUS_HOME/vault" add -A; git -C "$DAEDALUS_HOME/vault" -c user.email=t@x -c user.name=t commit -q -m c
   run bash -c "printf '{\"hook_event_name\":\"Stop\",\"session_id\":\"s9\",\"transcript_path\":\"$tp\"}' | python3 '$DAEDALUS_HOME/core/verify-hook.py'"
   [ "$status" -eq 2 ]
@@ -152,7 +184,7 @@ claim() {  # claim <file> <status> <updated-by> <created> [evidence-run]
 @test "--doctor lists unverified claims across the whole vault and nothing when there is no evidence yet" {
   run python3 "$DAEDALUS_HOME/core/verify-hook.py" --doctor; [ "$status" -eq 0 ]; [ -z "$output" ]
   id="$(gate)"
-  claim PROP-1.md IMPLEMENTED daedalus 2026-12-01
+  claim PROP-1.md IMPLEMENTED daedalus "$(now)"
   run python3 "$DAEDALUS_HOME/core/verify-hook.py" --doctor
   case "$output" in *"PROP-1.md"*) : ;; *) echo "not listed: $output"; return 1 ;; esac
 }
@@ -168,12 +200,12 @@ claim() {  # claim <file> <status> <updated-by> <created> [evidence-run]
   own="$(gate)"
   [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fingerprint"])' "$DAEDALUS_HOME/state/evidence/$pid_run/run.json")" = \
     "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fingerprint"])' "$DAEDALUS_HOME/state/evidence/$own/run.json")" ]
-  claim PROP-1.md IMPLEMENTED daedalus 2026-12-01 "$pid_run"
+  claim PROP-1.md IMPLEMENTED daedalus "$(now)" "$pid_run"
   run stop; [ "$status" -eq 2 ]
   case "$output" in *"PROP-1.md cites a promotion's gate run ($pid_run); a window's claim needs its own core/gates.sh run"*) : ;; *) echo "wrong reason: $output"; return 1 ;; esac
   run python3 "$DAEDALUS_HOME/core/verify-hook.py" --doctor
   case "$output" in *"PROP-1.md cites a promotion's gate run"*) : ;; *) echo "not listed: $output"; return 1 ;; esac
-  claim PROP-1.md IMPLEMENTED daedalus 2026-12-01 "$own"
+  claim PROP-1.md IMPLEMENTED daedalus "$(now)" "$own"
   run stop; [ "$status" -eq 0 ] || { echo "positive control: $output"; return 1; }
 }
 
@@ -191,7 +223,7 @@ lease_pair() {   # 01=sA, 02=sB, both live under $$; s1's marker already written
   for s in sA sB; do printf '{"hook_event_name":"SessionStart","session_id":"%s","source":"startup"}' "$s" | python3 "$DAEDALUS_HOME/core/session-start.py" >/dev/null; done
 }
 claim_l() {  # claim_l <file> <lease-or-empty>
-  { printf -- '---\ntype: proposal\nstatus: IMPLEMENTED\nupdated-by: daedalus\ncreated: 2026-12-01\n'; [ -n "$2" ] && printf 'lease: %s\n' "$2"; printf -- '---\n# P\n'; } > "$DAEDALUS_HOME/vault/proposals/$1"
+  { printf -- '---\ntype: proposal\nstatus: IMPLEMENTED\nupdated-by: daedalus\ncreated: %s\n' "$(now)"; [ -n "$2" ] && printf 'lease: %s\n' "$2"; printf -- '---\n# P\n'; } > "$DAEDALUS_HOME/vault/proposals/$1"
 }
 
 @test "a claim with another lease's lease: does not block this session; its own does; an unleased session with live leases is refused on any claim with the plain-language reason" {
@@ -250,7 +282,7 @@ claim_l() {  # claim_l <file> <lease-or-empty>
 
 @test "a visitor (DIRECT_CALL_ID set) is never blocked by verify-hook at Stop: it writes no claims, so it answers for none — an unverified claim and an unreadable lease file included; the same Stop without it blocks" {
   id="$(gate)"
-  claim PROP-V.md IMPLEMENTED daedalus 2026-12-01
+  claim PROP-V.md IMPLEMENTED daedalus "$(now)"
   run stop; [ "$status" -eq 2 ]                                   # control: a claim with no evidence-run blocks
   run env DIRECT_CALL_ID=abc bash -c "$(declare -f stop); stop"
   [ "$status" -eq 0 ] && [ -z "$output" ] || { echo "status=$status output=$output"; return 1; }
@@ -286,7 +318,7 @@ promo04() {
   printf '{"hook_event_name":"SessionStart","session_id":"sD","source":"startup"}' | python3 "$DAEDALUS_HOME/core/session-start.py" >/dev/null
 }
 claim_p() {  # claim_p <lease> <run>
-  printf -- '---\ntype: proposal\nstatus: IMPLEMENTED\nupdated-by: daedalus\ncreated: 2026-12-01\nlease: %s\nevidence-run: %s\n---\n# P\n' "$1" "$2" > "$DAEDALUS_HOME/vault/proposals/PROP-P.md"
+  printf -- '---\ntype: proposal\nstatus: IMPLEMENTED\nupdated-by: daedalus\ncreated: %s\nlease: %s\nevidence-run: %s\n---\n# P\n' "$(now)" "$1" "$2" > "$DAEDALUS_HOME/vault/proposals/PROP-P.md"
 }
 
 @test "promotion: a claim of window 04 citing promotion 04's run, confirmed and pushed, with lease/04 at the promoted tip and worktrees/04 clean, passes at Stop and --doctor says nothing of it" {

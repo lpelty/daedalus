@@ -15,7 +15,9 @@ record carrying that text, written after the request, as a Read would),
 FAKE_EXIT, FAKE_IS_ERROR, FAKE_SLEEP (seconds, after starting a child that
 ignores TERM; both pids go to $FAKE_CLAUDE_DIR/pids), FAKE_HOOK (a shell
 command run while the call is running, before the answer: something that
-happens during a real review). The --agents file it was given is kept as
+happens during a real review), FAKE_FAIL_FIRST=<N> (calls 1..N print
+FAKE_FAIL_STDERR, default "API Error: 503 upstream is unavailable", on
+stderr and exit 1 with no answer: an outage). The --agents file it was given is kept as
 <n>.agents.json: the charter that actually ran."""
 import json, os, re, subprocess, sys, time
 from pathlib import Path
@@ -64,6 +66,9 @@ if os.environ.get("FAKE_SLEEP"):
     time.sleep(float(os.environ["FAKE_SLEEP"]))
 if os.environ.get("FAKE_HOOK"):
     subprocess.run(["sh", "-c", os.environ["FAKE_HOOK"]], check=True)
+if n <= int(os.environ.get("FAKE_FAIL_FIRST", "0")):
+    sys.stderr.write(os.environ.get("FAKE_FAIL_STDERR", "API Error: 503 upstream is unavailable") + "\n")
+    sys.exit(1)
 answer = os.environ.get("FAKE_ANSWER", "fake answer")
 if flag("--output-format") == "json":
     print(json.dumps({"type": "result", "subtype": "success", "is_error": bool(os.environ.get("FAKE_IS_ERROR")),

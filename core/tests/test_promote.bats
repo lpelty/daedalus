@@ -156,8 +156,46 @@ VERDICT: REFUTED"
   [ "$(pj review.verdict)" = "REFUTED" ]
   export FAKE_ANSWER="F1 — nothing found.
 VERDICT: STANDS" FAKE_EXIT=1
+  # A failed call is retried once (PROP-048 cause 7); no wait between the two here.
+  sed -i '' 's/^verify:$/verify:\
+  refute_retry_wait: 0/' "$DAEDALUS_HOME/config.yaml"
   run as_prime bash "$PROMOTE" 02; refused "The review could not be completed (" 1
   case "$output" in *"A missing review is not a pass."*) : ;; *) echo "$output"; return 1 ;; esac
+}
+
+@test "PROP-048 cause 7: promote's own reviewer that fails once and then answers is run again on the same prompt, and the prepare goes on with its verdict" {
+  work_on_02
+  sed -i '' 's/^verify:$/verify:\
+  refute_retry_wait: 0/' "$DAEDALUS_HOME/config.yaml"
+  export FAKE_FAIL_FIRST=1
+  run as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(calls)" -eq 2 ]
+  [ "$(pj review.verdict)" = "STANDS" ]
+  # The retry sent the byte-identical prompt.
+  cmp -s "$FAKE_CLAUDE_DIR/1.stdin" "$FAKE_CLAUDE_DIR/2.stdin" || { echo "the retry's prompt differs from the first"; return 1; }
+}
+
+@test "PROP-048 cause 7: promote's own reviewer that fails twice stops the prepare with what the tool said" {
+  work_on_02
+  sed -i '' 's/^verify:$/verify:\
+  refute_retry_wait: 0/' "$DAEDALUS_HOME/config.yaml"
+  export FAKE_FAIL_FIRST=2
+  run as_prime bash "$PROMOTE" 02
+  refused "The review could not be completed (refuter CLI failed twice (exit 1, no output); it said: API Error: 503 upstream is unavailable — cannot certify the run; receipt: state/direct-calls/" 1
+  [ "$(calls)" -eq 2 ]
+}
+
+@test "PROP-048 cause 7: promote's review prompt over verify.review_max_bytes starts no reviewer and says its size and the limit" {
+  work_on_02
+  sed -i '' 's/^verify:$/verify:\
+  review_max_bytes: 200/' "$DAEDALUS_HOME/config.yaml"
+  grep -q '^  review_max_bytes: 200$' "$DAEDALUS_HOME/config.yaml"
+  run as_prime bash "$PROMOTE" 02
+  [ "$status" -ne 0 ]
+  case "$output" in *"the review's prompt is "*" bytes, over the limit of 200 (verify.review_max_bytes; the reviewer's command line tool takes at most 10 MB on its input) — cannot certify the run; no reviewer was started"*) : ;;
+    *) echo "$output"; return 1 ;; esac
+  [ "$(calls)" -eq 0 ]
 }
 
 @test "live checks (v0.12.4): the decision block lists the window's open live checks — its ledger's and the merged review's own — and a backlog candidate is named as one; neither stops the promote" {
@@ -188,6 +226,48 @@ VERDICT: STANDS"
   [ "${lines[4]}" = "Live checks still open (only a live run can settle these; a yes covers them): c.txt:2 — the nightly job may not reach the service; c.txt:1 — the merged hook may not fire on startup." ] || { echo "$output"; return 1; }
   [ "${lines[5]}" = "Nothing has been pushed. Push window 02's work to main?" ]
   [ "$(pj live_checks.0)" = "c.txt:2 — the nightly job may not reach the service." ]
+}
+
+@test "promote's decision block lists the findings no review settled" {
+  # PROP-048 cause 5 (field report): findings still open when a window's work went to the staging branch, and findings
+  # recorded with no text, are kept in the ledger as unsettled; the operator sees them before the yes.
+  work_on_02
+  python3 - "$DAEDALUS_HOME" <<'PY'
+import json, os, sys
+home = sys.argv[1]
+lease = json.load(open(os.path.join(home, "state", "leases", "02.json")))
+key = {"lease": "02", "branch": "lease/02", "created": lease.get("created"), "promoted": len(lease.get("promoted") or [])}
+os.makedirs(os.path.join(home, "state", "review-ledger"), exist_ok=True)
+json.dump({"key": key, "runs": [], "findings": [
+    {"id": "L1", "file": "c.txt", "line": 2, "severity": "HIGH", "standing": "observed", "scope": "in scope",
+     "reach": "user", "flags": [], "what": "the second line is wrong.", "text": "What is wrong: the second line is wrong.",
+     "status": "left open"},
+    {"id": "L2", "file": "c.txt", "line": 1, "severity": "HIGH", "standing": "observed", "scope": "in scope",
+     "reach": "user", "flags": [], "what": "", "status": "unchecked"},
+    {"id": "L3", "file": "c.txt", "line": 3, "severity": "HIGH", "standing": "observed", "scope": "in scope",
+     "reach": "user", "flags": [], "what": "settled.", "status": "resolved"}]},
+    open(os.path.join(home, "state", "review-ledger", "02.json"), "w"))
+PY
+  export FAKE_ANSWER="Nothing found.
+VERDICT: STANDS"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "${lines[4]}" = "Findings no review settled:" ] || { echo "$output"; return 1; }
+  [ "${lines[5]}" = "c.txt:2 — the second line is wrong. (it was still open when its work went to the staging branch)" ] || { echo "$output"; return 1; }
+  [ "${lines[6]}" = "c.txt:1 — (no description) (it was recorded with no text, so no review could check it)" ] || { echo "$output"; return 1; }
+  [ "${lines[7]}" = "Nothing has been pushed. Push window 02's work to main?" ] || { echo "$output"; return 1; }
+  [ "$(pj unsettled.0)" = "c.txt:2 — the second line is wrong. (it was still open when its work went to the staging branch)" ]
+  [ "$(pj unsettled.1)" = "c.txt:1 — (no description) (it was recorded with no text, so no review could check it)" ]
+}
+
+@test "a window whose ledger holds nothing unsettled prints no unsettled heading" {
+  work_on_02
+  export FAKE_ANSWER="Nothing found.
+VERDICT: STANDS"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  case "$output" in *"Findings no review settled"*) echo "an empty list printed its heading: $output"; return 1 ;; esac
+  [ "$(pj unsettled)" = "[]" ] || { pj unsettled; return 1; }
 }
 
 @test "a second prepare of the same change after a REFUTED review says so: the block names the earlier verdict, prepared.json records it (Decision 39)" {
@@ -1311,6 +1391,22 @@ PY
   grep -qF "STANDS (review $wcall)" "$DAEDALUS_HOME/vault/evidence/promotions.log"
 }
 
+@test "promote reuses a window's standing review after promote.confirm changes" {
+  counting_gates refute; work_on_02
+  window_gates; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  wrid="$(printf '%s\n' "$output" | tail -1)"; n0="$(calls)"
+  # PROP-048 cause 8: the operator sets promote.confirm (here to its default, so the prepare reads the same) after the
+  # window's run; neither the gates nor the review read it.
+  if grep -q '^promote:' "$DAEDALUS_HOME/config.yaml"; then echo "fixture already has a promote: block"; return 1; fi
+  printf 'promote:\n  confirm: transcribed\n' >> "$DAEDALUS_HOME/config.yaml"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$(ran)" = 1 ] || { echo "promote re-ran the gates after a promote.confirm change"; return 1; }
+  [ "$(calls)" = "$n0" ] || { echo "promote launched a reviewer after a promote.confirm change"; return 1; }
+  [ "${lines[3]}" = "Review STANDS — window 02's review of this exact tree, not repeated; no high findings." ] || { echo "$output"; return 1; }
+  [ "$(pj review.reused.run_id)" = "$wrid" ]
+}
+
 @test "2026-10-21: a reused review is checked at the confirm as a fresh one is — a review whose fingerprint, call id or receipt no longer agrees refuses the push" {
   counting_gates refute; work_on_02
   window_gates; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
@@ -1632,4 +1728,141 @@ PY
   git -C "$W2" push -q origin lease/02:refs/heads/next
   run --separate-stderr as_prime bash "$PROMOTE" 02; [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
   [ "${lines[0]}" = "Ready to promote window 02's work onto main." ]
+}
+
+# --- v0.13.2 (PROP-048, final review C1): a window's review is reused only when it reviewed what will be pushed ------
+
+# stage_on_next [release] — origin gets a staging branch `next`: trunk, plus (with "release") a 40-line release R1 that
+# no review has seen; window 02 is reset onto it, so its branch is cut from the staging branch, and config names it in
+# promote.commits_must_be_on. Then fix_on_02 adds the window's small fix on top.
+stage_on_next() {
+  local o="$BATS_TEST_TMPDIR/stager"
+  git clone -q "$BATS_TEST_TMPDIR/origin.git" "$o"
+  if [ "${1:-}" = release ]; then
+    seq 1 40 > "$o/release.txt"
+    git -C "$o" add -A; git -C "$o" -c user.email=t@x -c user.name=t commit -q -m "release R1"
+  fi
+  git -C "$o" push -q origin HEAD:refs/heads/next
+  git -C "$T" fetch -q origin
+  git -C "$W2" reset -q --hard origin/next
+  printf 'promote:\n  commits_must_be_on: next\n' >> "$DAEDALUS_HOME/config.yaml"
+}
+fix_on_02() { printf 'fix\n' > "$W2/c.txt"; git -C "$W2" add -A; git -C "$W2" commit -q -m "fix: one line"; }
+# window_review_field <run-id> <key> — the base the window run's review record names ("None" when absent or null).
+window_review_field() { python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("review") or {}).get(sys.argv[2]))' \
+  "$DAEDALUS_HOME/state/evidence/$1/run.json" "$2"; }
+# drop_review_base <run-id> — the window run's review record as v0.13.1 wrote it: no base_ref, no base_sha.
+drop_review_base() { python3 - "$DAEDALUS_HOME/state/evidence/$1/run.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1])); r["review"].pop("base_ref", None); r["review"].pop("base_sha", None)
+json.dump(r, open(sys.argv[1], "w"), indent=2)
+PY
+}
+
+@test "PROP-048 C1: a window cut from a staging branch that carries an unreviewed release — its small fix's review STANDS against origin/next; promote does not reuse it as trunk's review, and runs its own review of trunk..merge" {
+  counting_gates refute; stage_on_next release; fix_on_02
+  window_gates; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  wrid="$(printf '%s\n' "$output" | tail -1)"
+  [ "$(window_review_field "$wrid" base_ref)" = origin/next ]
+  [ "$(window_review_field "$wrid" base_sha)" = "$(git -C "$T" rev-parse origin/next)" ]
+  git -C "$W2" push -q origin lease/02:refs/heads/next
+  n0="$(calls)"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$(calls)" = "$((n0 + 1))" ] || { echo "promote reused a review of the staging branch's diff as its review of trunk"; return 1; }
+  grep -q '^mode: promote$' "$DAEDALUS_HOME/vault/evidence/$(pj run_id)-review.md"
+  [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["review"].get("reused"))' "$(prepared)")" = None ]
+  if printf '%s\n' "$output" | grep -q "window 02's review"; then echo "the block says the window's review was reused: $output"; return 1; fi
+  [ "${lines[3]}" = "Reviewer on the merged change: STANDS — no high findings." ] || { echo "$output"; return 1; }
+}
+
+@test "PROP-048 C1: a window cut from a staging branch that equals trunk — its review's base commit is trunk's tip, so promote reuses it, and the confirm refuses a record whose base was changed after" {
+  counting_gates refute; stage_on_next; work_on_02
+  window_gates; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  wrid="$(printf '%s\n' "$output" | tail -1)"
+  [ "$(window_review_field "$wrid" base_ref)" = origin/next ]
+  [ "$(window_review_field "$wrid" base_sha)" = "$(git -C "$T" rev-parse origin/main)" ]
+  git -C "$W2" push -q origin lease/02:refs/heads/next
+  n0="$(calls)"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$(calls)" = "$n0" ] || { echo "promote launched a reviewer though the window's review saw exactly trunk..merge"; return 1; }
+  [ "$(pj review.reused.run_id)" = "$wrid" ]
+  shown_then_said "yes"
+  rj="$DAEDALUS_HOME/state/evidence/$wrid/run.json"; cp "$rj" "$BATS_TEST_TMPDIR/run.bak"
+  python3 - "$rj" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1])); r["review"]["base_sha"] = "0" * 40
+json.dump(r, open(sys.argv[1], "w"), indent=2)
+PY
+  run as_prime bash "$PROMOTE" 02 --confirm --operator-said "yes"
+  refused "Evidence disagrees with the prepared promotion (the reused review did not review the change that will be pushed)."
+  [ "$(origin_main)" != "$(pj merge_sha)" ]
+  cp "$BATS_TEST_TMPDIR/run.bak" "$rj"
+  run as_prime bash "$PROMOTE" 02 --confirm --operator-said "yes"; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(origin_main)" = "$(pj merge_sha)" ]
+}
+
+@test "PROP-048 C1: with no staging branch, a review record as v0.13.1 wrote it (no base) is still reused, as before" {
+  counting_gates refute; work_on_02
+  window_gates; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  wrid="$(printf '%s\n' "$output" | tail -1)"
+  [ "$(window_review_field "$wrid" base_ref)" = origin/main ]
+  drop_review_base "$wrid"
+  n0="$(calls)"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$(calls)" = "$n0" ] || { echo "a v0.13.1 record was not reused with no staging branch set"; return 1; }
+  [ "$(pj review.reused.run_id)" = "$wrid" ]
+}
+
+@test "PROP-048 C1: with a staging branch set, a review record with no base is never reused — promote runs its own review" {
+  counting_gates refute; stage_on_next; work_on_02
+  window_gates; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  wrid="$(printf '%s\n' "$output" | tail -1)"
+  git -C "$W2" push -q origin lease/02:refs/heads/next
+  drop_review_base "$wrid"
+  n0="$(calls)"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$(calls)" = "$((n0 + 1))" ] || { echo "a record with no base was reused with a staging branch set"; return 1; }
+  [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["review"].get("reused"))' "$(prepared)")" = None ]
+}
+
+# nested_staged_review [staging] — window 02 commits in its nested repo and runs its gates (reviewed, STANDS); with
+# "staging", both origins first get a `next` equal to their trunk and config names it in promote.commits_must_be_on,
+# and after the review the nested work is pushed to next, as the deployment does.
+nested_staged_review() {
+  if [ "${1:-}" = staging ]; then
+    git -C "$T" push -q origin origin/main:refs/heads/next
+    git -C "$T/sub" push -q origin origin/main:refs/heads/next
+    git -C "$T" fetch -q origin; git -C "$T/sub" fetch -q origin; git -C "$W2/sub" fetch -q origin
+    printf 'promote:\n  commits_must_be_on: next\n' >> "$DAEDALUS_HOME/config.yaml"
+  fi
+  printf 'n\n' >> "$W2/sub/n.txt"; git -C "$W2/sub" commit -q -am "nested work"
+  window_gates; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  wrid="$(printf '%s\n' "$output" | tail -1)"
+  [ "$(window_review_field "$wrid" verdict)" = STANDS ]
+  [ "${1:-}" != staging ] || git -C "$W2/sub" push -q origin HEAD:refs/heads/next
+}
+
+@test "PROP-048 C1: with a staging branch set, a nested repo's promote never reuses the window's review — the record names only the primary's base — and runs promote's own reviewer" {
+  counting_gates refute; nested_staged_review staging
+  n0="$(calls)"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$(pj repo)" = thing/sub ]
+  [ "$(calls)" = "$((n0 + 1))" ] || { echo "a nested repo's promote reused the window's review with a staging branch set"; return 1; }
+  [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["review"].get("reused"))' "$(prepared)")" = None ]
+  if printf '%s\n' "$output" | grep -q "window 02's review"; then echo "the block says the window's review was reused: $output"; return 1; fi
+}
+
+@test "PROP-048 C1: with no staging branch, a nested repo's promote reuses the window's review of the same tree, as before" {
+  counting_gates refute; nested_staged_review
+  n0="$(calls)"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$(pj repo)" = thing/sub ]
+  [ "$(calls)" = "$n0" ] || { echo "a nested repo's promote did not reuse the window's review with no staging branch"; return 1; }
+  [ "$(pj review.reused.run_id)" = "$wrid" ]
 }

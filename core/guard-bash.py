@@ -1192,6 +1192,12 @@ def check_git(seg: List[str], cwd: Path, target: Optional[Path], branch_created:
     for a, b in DESTRUCTIVE:
         if sub == a and (b in rest or (b == "-f" and any(r.startswith("-f") for r in rest))):
             if not (sub == "checkout" and rest and rest[-1] != "."):
+                # PROP-048 (field report, v0.13.1): an agent refused on `git reset --hard` had no way to
+                # learn that `git reset --keep <commit>` moves a branch and keeps uncommitted work, and is
+                # allowed. The refusal for reset --hard names it. No rule changed; other forms keep their text.
+                if (a, b) == ("reset", "--hard"):
+                    return ("`git reset --hard` destroys work; ask the operator. To move a branch and keep "
+                            "uncommitted work, `git reset --keep <commit>` is allowed."), None
                 return "`git %s %s` destroys work; ask the operator." % (a, b), None
     # a work tree named without a git directory: git still finds the repository from where it runs, so
     # `git -C <home> --work-tree=<elsewhere> pull` moves the home's HEAD (Task 9 review, finding 2)
