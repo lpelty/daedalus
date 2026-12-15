@@ -425,8 +425,9 @@ EOF
 # Exclude pathspecs only for nested paths the outer repo can SEE: naming a
 # gitignored path in an explicit :(exclude) makes `git add` treat it as
 # requested and error ("Use -f") — the trap fingerprint.sh already met.
-# Clean or dirty, for the ledger (PROP-048 cause 5, task 4 review fix round 1): see --tree above.
-if [ -z "$judged_tree" ]; then
+# Clean or dirty, for the ledger (PROP-048 cause 5, task 4 review fix round 1): see --tree above. Branch mode only: a
+# promote review keeps no ledger, and its execution stays as it was in v0.13.1.
+if [ "$mode" = branch ] && [ -z "$judged_tree" ]; then
   if [ -n "$review_copy" ]; then
     judged_tree=clean
   else
@@ -680,9 +681,18 @@ verdict_file="$ev/$run_id-review.md"
 # (write-once) or distribution code changed during the review. Anything else
 # is claude's own failure ("— failed: …"). All of them are exit 2 here:
 # unknown is never STANDS.
-# launch_failure <rc> <launcher-stderr-file> — the one sentence for a launch that did not write its verdict.
+#
+# PROP-048 cause 7 (field report, v0.13.1): any reviewer failure ended the run as FAIL, with no retry and no word of
+# why. Of 22 field failures, 9 were one provider outage and 2 an expired login — a second call minutes later would
+# have answered, and the tool's own error line already said which it was, but the run said only "refuter CLI failed
+# (exit 1, no output)". So a failure of the reviewer's own command (never a timeout, never a refusal: retryable) is
+# run once more after verify.refute_retry_wait seconds (default 20), and a second failure says what the tool said:
+# the last line of its stderr in the receipt (cli_said), with no provider-specific matching. Branch mode only: promote's
+# own review is unchanged in this release (its prompt's size check, below, is the one exception).
+# launch_failure <rc> <launcher-stderr-file> [twice] — the one sentence for a launch that did not write its verdict;
+# "twice" when the failure is the second of a retried call.
 launch_failure() {
-  local rc="$1" err="$2" refusal
+  local rc="$1" err="$2" refusal said
   if [ "$rc" -eq 124 ] && grep -q 'timed out after' "$err"; then
     printf 'refuter timed out after %ss (verify.refute_timeout) — killed with its process group; cannot certify the run\n' "$(refute_timeout 2>/dev/null || printf '?')"
   elif ! grep -q ' call [0-9a-f-]*.*; receipt ' "$err"; then
@@ -690,10 +700,45 @@ launch_failure() {
   elif refusal="$(sed -n 's/^.* orientation: .*; exit: 2 — //p' "$err" | grep -v '^failed: ' | head -1)" \
        && [ -n "$refusal" ]; then
     printf '%s — cannot certify the run; receipt: %s\n' "$refusal" "$(sed -n 's/^.*; receipt //p' "$err" | head -1)"
+  elif [ "${3:-}" = twice ]; then
+    said="$(cli_said "$err")"
+    printf 'refuter CLI failed twice (exit %s, %s output)%s — cannot certify the run; receipt: %s\n' "$rc" \
+      "$(grep -q '(with output)' "$err" && printf with || printf no)" "${said:+; it said: $said}" \
+      "$(sed -n 's/^.*; receipt //p' "$err" | head -1)"
   else
     printf 'refuter CLI failed (exit %s, %s output) — cannot certify the run; receipt: %s\n' "$rc" \
       "$(grep -q '(with output)' "$err" && printf with || printf no)" "$(sed -n 's/^.*; receipt //p' "$err" | head -1)"
   fi
+}
+# retryable <rc> <launcher-stderr-file> — 0 exactly when launch_failure would print the "refuter CLI failed" sentence:
+# the launcher ran the reviewer (a receipt line), it was not killed at the timeout, and nothing refused the call.
+retryable() {
+  local rc="$1" err="$2"
+  [ "$rc" -ne 0 ] || return 1
+  if [ "$rc" -eq 124 ] && grep -q 'timed out after' "$err"; then return 1; fi
+  grep -q ' call [0-9a-f-]*.*; receipt ' "$err" || return 1
+  [ -z "$(sed -n 's/^.* orientation: .*; exit: 2 — //p' "$err" | grep -v '^failed: ' | head -1)" ]
+}
+# cli_said <launcher-stderr-file> — what the reviewer's command said last: the last non-empty line, cut at 300
+# characters, of the newest *-stderr.txt in the receipt directory the launcher named ("; receipt <path>", relative to
+# the home), else of the newest *-stdout.txt; nothing when neither has one.
+cli_said() {
+  local rdir
+  rdir="$(sed -n 's/^.*; receipt //p' "$1" | head -1)"
+  [ -n "$rdir" ] || return 0
+  case "$rdir" in /*) : ;; *) rdir="$DAEDALUS_HOME/$rdir" ;; esac
+  python3 - "$rdir" <<'PY' 2>/dev/null || true
+import glob, os, sys
+for kind in ("stderr", "stdout"):
+    files = sorted(glob.glob(os.path.join(sys.argv[1], "*-%s.txt" % kind)))   # named by start time, UTC
+    if not files:
+        continue
+    text = open(files[-1], "rb").read().decode("utf-8", errors="replace")
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    if lines:
+        print(lines[-1][:300])
+        break
+PY
 }
 # cleanup_branch — the branch review's temporary files; and, when it ends without a verdict, a line saying the earlier
 # findings the reviewers were shown stay as they were (the ledger is written only after a verdict).
@@ -706,6 +751,42 @@ cleanup_branch() {
   rm -f "$prompt" ${section:+"$section" "$section.json"} ${heads_now:+"$heads_now"}
   [ "$hunks_json" = "-" ] || rm -f "$hunks_json"
 }
+# The reviewer's input has a size limit (PROP-048 cause 7, field report, v0.13.1): 5 of 22 field failures were a prompt
+# over the reviewer's command line tool's 10 MB input limit, each found only after the tool was started and had failed.
+# So the assembled prompt is measured first, in both modes, against verify.review_max_bytes (default 9500000, under
+# the limit by the room a lens's own preamble takes): over it, no reviewer is started. --render-only (above) is not
+# checked: it prints a prompt that was already reviewed. And the wait before a failed reviewer's one retry,
+# verify.refute_retry_wait (branch mode, which retries), is read here, so a bad value starts nothing either.
+max_bytes="$(cfg verify.review_max_bytes 2>/dev/null || printf 9500000)"
+case "$max_bytes" in
+  ''|*[!0-9]*) max_bad=1 ;;
+  *) if [ "${#max_bytes}" -le 15 ]; then max_bad=0; max_bytes=$((10#$max_bytes)); else max_bad=1; fi ;;
+esac
+if [ "$max_bad" -eq 1 ]; then
+  printf 'verify.review_max_bytes must be a whole number of bytes (got: %s) — cannot certify the run; no reviewer was started\n' "$max_bytes" >&2
+  cleanup_branch
+  exit 2
+fi
+retry_wait=0
+if [ "$mode" = branch ]; then
+  retry_wait="$(cfg verify.refute_retry_wait 2>/dev/null || printf 20)"
+  case "$retry_wait" in
+    ''|*[!0-9]*) wait_bad=1 ;;
+    *) if [ "${#retry_wait}" -le 7 ]; then wait_bad=0; retry_wait=$((10#$retry_wait)); else wait_bad=1; fi ;;
+  esac
+  if [ "$wait_bad" -eq 1 ]; then
+    printf 'verify.refute_retry_wait must be a whole number of seconds (got: %s) — cannot certify the run; no reviewer was started\n' "$retry_wait" >&2
+    cleanup_branch
+    exit 2
+  fi
+fi
+prompt_bytes="$(wc -c < "$prompt" | tr -d ' ')"
+if [ "$prompt_bytes" -gt "$max_bytes" ]; then
+  printf "the review's prompt is %s bytes, over the limit of %s (verify.review_max_bytes; the reviewer's command line tool takes at most 10 MB on its input) — cannot certify the run; no reviewer was started\n" \
+    "$prompt_bytes" "$max_bytes" >&2
+  cleanup_branch
+  exit 2
+fi
 # A path manifested before its writer ran stands for that writer's output — so a run that ends without a verdict
 # (a launch that failed, a lens that timed out, a merge that could not be written) records each such path with the
 # sha256 its file has at that moment, or "absent", in state/evidence/<run-id>/unwritten.json (review 2026-10-21,
@@ -753,11 +834,24 @@ if [ "${#lenses[@]}" -eq 1 ] && [ "${lenses[0]}" = all ] && [ "$earlier_n" -eq 0
   # One reviewer, no earlier findings to check and no new ground to mark: the launcher writes the review file
   # itself, as it always has. A later review goes through the merge, which labels findings outside the new ground.
   launch_err="$(mktemp)"
-  bash "$DAEDALUS_HOME/core/call-agent.sh" --callee refuter --tree "$target" --repo "$repo_key" --request-file "$prompt" \
-    --tag "$run_id" --verdict-file "$verdict_file" --mode "$mode" >/dev/null 2>"$launch_err"
+  launch_one() {
+    bash "$DAEDALUS_HOME/core/call-agent.sh" --callee refuter --tree "$target" --repo "$repo_key" --request-file "$prompt" \
+      --tag "$run_id" --verdict-file "$verdict_file" --mode "$mode" >/dev/null 2>"$launch_err"
+  }
+  launch_one
   launch_rc=$?
+  tries=once
+  # One retry, branch mode only (PROP-048 cause 7, above): the launcher refuses a second verdict, never a second call
+  # whose first wrote none, so the same --tag and --verdict-file are given again.
+  if [ "$mode" = branch ] && retryable "$launch_rc" "$launch_err"; then
+    printf 'review-plan: the reviewer failed once and was run again\n' >&2
+    [ "$retry_wait" -eq 0 ] || sleep "$retry_wait"
+    launch_one
+    launch_rc=$?
+    tries=twice
+  fi
   if [ "$launch_rc" -ne 0 ]; then
-    launch_failure "$launch_rc" "$launch_err" >&2
+    if [ "$tries" = twice ]; then launch_failure "$launch_rc" "$launch_err" twice >&2; else launch_failure "$launch_rc" "$launch_err" >&2; fi
     rm -f "$launch_err"; cleanup_branch
     exit 2
   fi
@@ -800,6 +894,11 @@ else
   for l in "${lenses[@]}"; do premanifested+=("$ev/$run_id-lens-$l-review.md"); done
   work="$(mktemp -d)"
   i=0
+  launch_lens() {   # launch_lens <lens> — in the background; its exit code lands in $work/<lens>.rc
+    ( bash "$DAEDALUS_HOME/core/call-agent.sh" --callee refuter --tree "$target" --repo "$repo_key" --request-file "$work/$1.prompt" \
+        --tag "$run_id-lens-$1" --verdict-file "$ev/$run_id-lens-$1-review.md" --mode "$mode" >/dev/null 2>"$work/$1.err"
+      printf '%s\n' "$?" > "$work/$1.rc" ) &
+  }
   for l in "${lenses[@]}"; do
     {
       if [ "$l" != all ]; then
@@ -808,20 +907,37 @@ else
       fi
       cat "$prompt"
     } > "$work/$l.prompt"
-    ( bash "$DAEDALUS_HOME/core/call-agent.sh" --callee refuter --tree "$target" --repo "$repo_key" --request-file "$work/$l.prompt" \
-        --tag "$run_id-lens-$l" --verdict-file "$ev/$run_id-lens-$l-review.md" --mode "$mode" >/dev/null 2>"$work/$l.err"
-      printf '%s\n' "$?" > "$work/$l.rc" ) &
+    launch_lens "$l"
     i=$((i + 1))
     [ $((i % conc)) -ne 0 ] || wait
   done
   wait
+  # A lens whose reviewer failed (retryable, above) is run once more on its own after the batch, after
+  # verify.refute_retry_wait seconds; the other lenses' reviews are kept, never run again.
+  again=()
+  for l in "${lenses[@]}"; do
+    rc="$(cat "$work/$l.rc" 2>/dev/null || printf 2)"
+    retryable "$rc" "$work/$l.err" && again+=("$l")
+  done
+  if [ "${#again[@]}" -gt 0 ]; then
+    for l in "${again[@]}"; do printf 'review-plan: the %s lens failed once and was run again\n' "$l" >&2; done
+    [ "$retry_wait" -eq 0 ] || sleep "$retry_wait"
+    i=0
+    for l in "${again[@]}"; do
+      : > "$work/$l.retried"
+      launch_lens "$l"
+      i=$((i + 1))
+      [ $((i % conc)) -ne 0 ] || wait
+    done
+    wait
+  fi
   rm -f "$prompt"
   failed=""; sources=()
   for l in "${lenses[@]}"; do
     lf="$ev/$run_id-lens-$l-review.md"
     rc="$(cat "$work/$l.rc" 2>/dev/null || printf 2)"
     if [ "$rc" -ne 0 ] || [ ! -f "$lf" ]; then
-      failed="${failed}the $l lens: $(launch_failure "$rc" "$work/$l.err" | tr '\n' ' ' | sed 's/ *$//'); "
+      failed="${failed}the $l lens: $(launch_failure "$rc" "$work/$l.err" $([ -e "$work/$l.retried" ] && printf twice) | tr '\n' ' ' | sed 's/ *$//'); "
       continue
     fi
     lnotes="$(mktemp)"

@@ -160,6 +160,18 @@ VERDICT: STANDS" FAKE_EXIT=1
   case "$output" in *"A missing review is not a pass."*) : ;; *) echo "$output"; return 1 ;; esac
 }
 
+@test "PROP-048 cause 7: promote's review prompt over verify.review_max_bytes starts no reviewer and says its size and the limit" {
+  work_on_02
+  sed -i '' 's/^verify:$/verify:\
+  review_max_bytes: 200/' "$DAEDALUS_HOME/config.yaml"
+  grep -q '^  review_max_bytes: 200$' "$DAEDALUS_HOME/config.yaml"
+  run as_prime bash "$PROMOTE" 02
+  [ "$status" -ne 0 ]
+  case "$output" in *"the review's prompt is "*" bytes, over the limit of 200 (verify.review_max_bytes; the reviewer's command line tool takes at most 10 MB on its input) — cannot certify the run; no reviewer was started"*) : ;;
+    *) echo "$output"; return 1 ;; esac
+  [ "$(calls)" -eq 0 ]
+}
+
 @test "live checks (v0.12.4): the decision block lists the window's open live checks — its ledger's and the merged review's own — and a backlog candidate is named as one; neither stops the promote" {
   work_on_02
   python3 - "$DAEDALUS_HOME" <<'PY'

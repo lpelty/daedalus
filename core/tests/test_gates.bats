@@ -355,12 +355,105 @@ exit 1
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin4/claude"
   git_target
-  write_config "  - true" "  refute: true"
+  # A failed call is retried once (PROP-048 cause 7); no wait between the two here.
+  write_config "  - true" "  refute: true
+  refute_retry_wait: 0"
   PATH="$BATS_TEST_TMPDIR/bin4:$PATH" run bash "$DAEDALUS_HOME/core/gates.sh"
   [ "$status" -ne 0 ]
   id="$(printf '%s\n' "$output" | sed -n 's/^.*run-id: //p' | tail -1)"
   [ "$(grep -c '"result": "FAIL"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
   case "$output" in *"refuter CLI failed"*) : ;; *) echo "expected a loud refuter failure; got: $output"; return 1 ;; esac
+}
+
+# flaky_claude <failures> — a reviewer that, on each of its first <failures> calls, prints the tool's own error line
+# to stderr and exits 1 (an outage), then answers STANDS. Every call is counted in $BATS_TEST_TMPDIR/calls.
+flaky_claude() {
+  mkdir -p "$BATS_TEST_TMPDIR/flaky"
+  cat > "$BATS_TEST_TMPDIR/flaky/claude" <<STUB
+#!/usr/bin/env bash
+cat > /dev/null
+n=\$(( \$(cat "$BATS_TEST_TMPDIR/calls" 2>/dev/null || printf 0) + 1 )); printf '%s\n' "\$n" > "$BATS_TEST_TMPDIR/calls"
+if [ "\$n" -le $1 ]; then printf 'working...\n\nAPI Error: 503 upstream is unavailable\n\n' >&2; exit 1; fi
+printf 'Searched everything.\n\nVERDICT: STANDS\n'
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/flaky/claude"
+}
+calls() { cat "$BATS_TEST_TMPDIR/calls" 2>/dev/null || printf 0; }
+
+@test "PROP-048 cause 7: a reviewer that fails once and then answers gives a normal verdict; the run says it retried" {
+  install_refuter; flaky_claude 1; git_target
+  write_config "  - true" "  refute: true
+  refute_retry_wait: 2"
+  t0="$(date +%s)"
+  PATH="$BATS_TEST_TMPDIR/flaky:$PATH" run bash "$DAEDALUS_HOME/core/gates.sh"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(calls)" -eq 2 ]
+  # The retry waited verify.refute_retry_wait seconds first.
+  [ $(( $(date +%s) - t0 )) -ge 2 ] || { echo "the retry did not wait"; return 1; }
+  id="$(printf '%s\n' "$output" | tail -1)"
+  [ "$(grep -c '"result": "PASS"' "$DAEDALUS_HOME/state/evidence/$id/run.json")" -eq 1 ]
+  printf '%s\n' "$output" | grep -q 'review: the reviewer failed once and was run again' || { echo "$output"; return 1; }
+}
+
+@test "a reviewer that fails twice gives no verdict, and the message carries what the tool said" {
+  install_refuter; flaky_claude 2; git_target
+  write_config "  - true" "  refute: true
+  refute_retry_wait: 0"
+  PATH="$BATS_TEST_TMPDIR/flaky:$PATH" run bash "$DAEDALUS_HOME/core/gates.sh"
+  [ "$status" -ne 0 ]
+  [ "$(calls)" -eq 2 ]
+  printf '%s\n' "$output" | grep -q 'refuter CLI failed twice (exit 1, no output); it said: API Error: 503 upstream is unavailable — cannot certify the run; receipt: state/direct-calls/' \
+    || { echo "$output"; return 1; }
+  id="$(printf '%s\n' "$output" | sed -n 's/^.*run-id: //p' | tail -1)"
+  [ ! -f "$DAEDALUS_HOME/vault/evidence/$id-review.md" ]
+}
+
+@test "a reviewer that fails and leaves no stderr says nothing it did not say: the 'it said' part is left out" {
+  install_refuter; mkdir -p "$BATS_TEST_TMPDIR/mute"
+  printf '#!/usr/bin/env bash\ncat > /dev/null\nexit 1\n' > "$BATS_TEST_TMPDIR/mute/claude"; chmod +x "$BATS_TEST_TMPDIR/mute/claude"
+  git_target
+  write_config "  - true" "  refute: true
+  refute_retry_wait: 0"
+  PATH="$BATS_TEST_TMPDIR/mute:$PATH" run bash "$DAEDALUS_HOME/core/gates.sh"
+  [ "$status" -ne 0 ]
+  printf '%s\n' "$output" | grep -q 'refuter CLI failed twice (exit 1, no output) — cannot certify the run; receipt: ' || { echo "$output"; return 1; }
+  if printf '%s\n' "$output" | grep -q 'it said'; then echo "an empty 'it said' part was printed: $output"; return 1; fi
+}
+
+@test "a timeout is not retried" {
+  install_refuter; mkdir -p "$BATS_TEST_TMPDIR/slow"
+  cat > "$BATS_TEST_TMPDIR/slow/claude" <<STUB
+#!/usr/bin/env bash
+cat > /dev/null
+n=\$(( \$(cat "$BATS_TEST_TMPDIR/calls" 2>/dev/null || printf 0) + 1 )); printf '%s\n' "\$n" > "$BATS_TEST_TMPDIR/calls"
+sleep 30
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/slow/claude"
+  git_target
+  write_config "  - true" "  refute: true
+  refute_timeout: 1
+  refute_retry_wait: 0"
+  PATH="$BATS_TEST_TMPDIR/slow:$PATH" run bash "$DAEDALUS_HOME/core/gates.sh"
+  [ "$status" -ne 0 ]
+  printf '%s\n' "$output" | grep -q 'refuter timed out after 1s' || { echo "$output"; return 1; }
+  [ "$(calls)" -eq 1 ]
+  if printf '%s\n' "$output" | grep -q 'run again'; then echo "a timeout was retried: $output"; return 1; fi
+}
+
+@test "verify.refute_retry_wait and verify.review_max_bytes must be whole numbers" {
+  install_refuter; flaky_claude 0; git_target
+  write_config "  - true" "  refute: true
+  refute_retry_wait: soon"
+  PATH="$BATS_TEST_TMPDIR/flaky:$PATH" run bash "$DAEDALUS_HOME/core/gates.sh"
+  [ "$status" -ne 0 ]
+  printf '%s\n' "$output" | grep -q 'verify.refute_retry_wait must be a whole number of seconds (got: soon)' || { echo "$output"; return 1; }
+  [ "$(calls)" -eq 0 ]
+  write_config "  - true" "  refute: true
+  review_max_bytes: 9MB"
+  PATH="$BATS_TEST_TMPDIR/flaky:$PATH" run bash "$DAEDALUS_HOME/core/gates.sh"
+  [ "$status" -ne 0 ]
+  printf '%s\n' "$output" | grep -q 'verify.review_max_bytes must be a whole number of bytes (got: 9MB)' || { echo "$output"; return 1; }
+  [ "$(calls)" -eq 0 ]
 }
 
 @test "a refuter reply with no VERDICT line fails the run instead of defaulting to STANDS" {

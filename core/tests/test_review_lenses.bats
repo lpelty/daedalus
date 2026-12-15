@@ -45,7 +45,8 @@ EOF
 
 # stub_claude — the reviewer. Each call reads its prompt, finds its lens ("Your lens: <name>", else "all"), saves
 # the prompt as prompt-<lens>-<n>, and prints out-<lens> (or out-all, or a bare STANDS). sleep-<lens> makes that
-# lens hang past the timeout.
+# lens hang past the timeout; fail-<lens> holding N makes that lens's first N calls fail as an outage does (the tool's
+# error line on stderr, exit 1).
 stub_claude() {
   cat > "$STUB/claude" <<STUB
 #!/usr/bin/env bash
@@ -54,6 +55,9 @@ lens="\$(sed -n 's/^Your lens: \([a-z0-9_]*\)\..*/\1/p' "\$p" | head -1)"; lens=
 n=1; while [ -e "$STUB/prompt-\$lens-\$n" ]; do n=\$((n + 1)); done
 cp "\$p" "$STUB/prompt-\$lens-\$n"
 [ -f "$STUB/sleep-\$lens" ] && sleep "\$(cat "$STUB/sleep-\$lens")"
+if [ -f "$STUB/fail-\$lens" ] && [ "\$n" -le "\$(cat "$STUB/fail-\$lens")" ]; then
+  printf 'API Error: 503 upstream is unavailable\n' >&2; exit 1
+fi
 if [ -f "$STUB/out-\$lens" ]; then cat "$STUB/out-\$lens"
 elif [ -f "$STUB/out-all" ]; then cat "$STUB/out-all"
 else printf 'Searched everything.\n\nVERDICT: STANDS\n'; fi
@@ -376,6 +380,44 @@ PY
   gates
   [ "$status" -ne 0 ]
   printf '%s\n' "$output" | grep -q 'the criteria lens: review findings without their labels' || { echo "$output"; return 1; }
+}
+
+@test "lenses: one lens that fails once is run again alone; the other lenses are not run twice" {
+  write_config "  refute_retry_wait: 0"; large_change
+  echo 1 > "$STUB/fail-trust"
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -f "$STUB/prompt-trust-2" ]
+  [ ! -e "$STUB/prompt-trust-3" ]
+  [ ! -e "$STUB/prompt-criteria-2" ]
+  [ ! -e "$STUB/prompt-upgrade-2" ]
+  [ ! -e "$STUB/prompt-failure-2" ]
+  printf '%s\n' "$output" | grep -q 'review: the trust lens failed once and was run again' || { echo "$output"; return 1; }
+  id="$(printf '%s\n' "$output" | tail -1)"
+  [ -f "$DAEDALUS_HOME/vault/evidence/$id-review.md" ]
+  grep -q "^sources: .*$id-lens-trust-review.md" "$DAEDALUS_HOME/vault/evidence/$id-review.md"
+}
+
+@test "lenses: a lens that fails twice fails the run closed with what the tool said; the others are not run twice" {
+  write_config "  refute_retry_wait: 0"; large_change
+  echo 2 > "$STUB/fail-trust"
+  gates
+  [ "$status" -ne 0 ]
+  printf '%s\n' "$output" | grep -q 'the trust lens: refuter CLI failed twice (exit 1, no output); it said: API Error: 503 upstream is unavailable — cannot certify the run; receipt: ' \
+    || { echo "$output"; return 1; }
+  [ -f "$STUB/prompt-trust-2" ]
+  [ ! -e "$STUB/prompt-criteria-2" ]
+}
+
+@test "a prompt over verify.review_max_bytes starts no reviewer and says its size and the limit" {
+  write_config "  review_max_bytes: 200"; small_change
+  gates
+  [ "$status" -ne 0 ]
+  printf '%s\n' "$output" | grep -q "the review's prompt is [0-9]* bytes, over the limit of 200 (verify.review_max_bytes; the reviewer's command line tool takes at most 10 MB on its input) — cannot certify the run; no reviewer was started" \
+    || { echo "$output"; return 1; }
+  if ls "$STUB" | grep -q '^prompt-'; then echo "a reviewer started on a prompt over the limit"; return 1; fi
+  id="$(run_id)"
+  [ ! -f "$DAEDALUS_HOME/vault/evidence/$id-review.md" ]
 }
 
 @test "the lens set and thresholds come from config; a bad lens name is refused before any reviewer runs" {
