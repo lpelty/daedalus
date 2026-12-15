@@ -1695,7 +1695,7 @@ UNREVIEWED_TAIL='Run the gates again: on the same tree the passing gates are reu
   # The vault summary says UNREVIEWED and a fixed sentence; the vault is pushed, so the tool's own words stay out of it.
   s="$DAEDALUS_HOME/vault/evidence/$id.md"
   grep -q '^result: UNREVIEWED$' "$s" || { cat "$s"; return 1; }
-  grep -qF 'The gates passed; the review gave no verdict.' "$s" || { cat "$s"; return 1; }
+  grep -qxF 'The gates passed; the review gave no verdict. Why, and what to do next, is in the terminal output of this run and in its state-side record.' "$s" || { cat "$s"; return 1; }
   if grep -q 'API Error\|refuter CLI\|receipt' "$s"; then echo "the tool's own text reached the vault summary:"; cat "$s"; return 1; fi
   # Not a refutation: nothing is counted towards the operator's three choices.
   if [ -n "$(ls "$DAEDALUS_HOME/state/refutations" 2>/dev/null)" ]; then echo "an unreviewed run was counted: $(ls "$DAEDALUS_HOME/state/refutations")"; return 1; fi

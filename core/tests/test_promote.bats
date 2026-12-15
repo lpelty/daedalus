@@ -1828,3 +1828,41 @@ PY
   [ "$(calls)" = "$((n0 + 1))" ] || { echo "a record with no base was reused with a staging branch set"; return 1; }
   [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["review"].get("reused"))' "$(prepared)")" = None ]
 }
+
+# nested_staged_review [staging] — window 02 commits in its nested repo and runs its gates (reviewed, STANDS); with
+# "staging", both origins first get a `next` equal to their trunk and config names it in promote.commits_must_be_on,
+# and after the review the nested work is pushed to next, as the deployment does.
+nested_staged_review() {
+  if [ "${1:-}" = staging ]; then
+    git -C "$T" push -q origin origin/main:refs/heads/next
+    git -C "$T/sub" push -q origin origin/main:refs/heads/next
+    git -C "$T" fetch -q origin; git -C "$T/sub" fetch -q origin; git -C "$W2/sub" fetch -q origin
+    printf 'promote:\n  commits_must_be_on: next\n' >> "$DAEDALUS_HOME/config.yaml"
+  fi
+  printf 'n\n' >> "$W2/sub/n.txt"; git -C "$W2/sub" commit -q -am "nested work"
+  window_gates; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  wrid="$(printf '%s\n' "$output" | tail -1)"
+  [ "$(window_review_field "$wrid" verdict)" = STANDS ]
+  [ "${1:-}" != staging ] || git -C "$W2/sub" push -q origin HEAD:refs/heads/next
+}
+
+@test "PROP-048 C1: with a staging branch set, a nested repo's promote never reuses the window's review — the record names only the primary's base — and runs promote's own reviewer" {
+  counting_gates refute; nested_staged_review staging
+  n0="$(calls)"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$(pj repo)" = thing/sub ]
+  [ "$(calls)" = "$((n0 + 1))" ] || { echo "a nested repo's promote reused the window's review with a staging branch set"; return 1; }
+  [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["review"].get("reused"))' "$(prepared)")" = None ]
+  if printf '%s\n' "$output" | grep -q "window 02's review"; then echo "the block says the window's review was reused: $output"; return 1; fi
+}
+
+@test "PROP-048 C1: with no staging branch, a nested repo's promote reuses the window's review of the same tree, as before" {
+  counting_gates refute; nested_staged_review
+  n0="$(calls)"
+  run --separate-stderr as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$(pj repo)" = thing/sub ]
+  [ "$(calls)" = "$n0" ] || { echo "a nested repo's promote did not reuse the window's review with no staging branch"; return 1; }
+  [ "$(pj review.reused.run_id)" = "$wrid" ]
+}

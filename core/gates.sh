@@ -726,7 +726,9 @@ write_summary() {   # write_summary <path> <result>
     fi
     [ -z "$invalid_reason" ] || printf '\nINVALID: %s\n' "$invalid_reason"
     # PROP-048 cause 7: a fixed sentence, never the reviewer tool's own words (they stay in the state-side run.json).
-    [ "$2" != UNREVIEWED ] || printf '\nThe gates passed; the review gave no verdict. This run is not reviewed: running the gates again on the same tree reuses them and runs only the review.\n'
+    # Cause-neutral (final review of v0.13.2): what to do depends on why (gates.sh's last sentence, PROP-048 I2), and
+    # "run the gates again" was false when there was nothing to review.
+    [ "$2" != UNREVIEWED ] || printf '\nThe gates passed; the review gave no verdict. Why, and what to do next, is in the terminal output of this run and in its state-side record.\n'
   } > "$1"
 }
 summary_tmp="$(mktemp)" || die "cannot create a temp file for the evidence summary"

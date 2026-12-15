@@ -645,7 +645,7 @@ def review_unbound(root: Path, rec: dict, vf: Path, sources: List[Tuple[Path, di
     return None
 
 
-def review_base_problem(root: Path, rec: dict, trunk: str, trunk_sha: str) -> Optional[str]:
+def review_base_problem(root: Path, rec: dict, trunk: str, trunk_sha: str, primary: bool) -> Optional[str]:
     """PROP-048 C1 (final review of v0.13.2): why a window run's review did not review what promote will push, or
     None. Until v0.13.2 every branch review's diff was taken against trunk, so a review of the tree promote merged was
     a review of the diff it pushed. With promote.commits_must_be_on set the branch review is taken against
@@ -656,7 +656,15 @@ def review_base_problem(root: Path, rec: dict, trunk: str, trunk_sha: str) -> Op
     origin/<trunk>, or the local trunk where no origin ref resolved — as every review was before, or (b) the commit
     its diff started from is trunk's tip at prepare, so the diff reviewed is exactly the diff pushed. A record with no
     base (v0.13.1 or earlier) is reused as before only while no staging branch is set. Otherwise promote runs its own
-    review of trunk..merge."""
+    review of trunk..merge.
+
+    <primary> is False for a promotion of a nested or sibling repo. The record names only the primary repo's base;
+    with a staging branch set, refute.sh measures a nested or sibling repo against origin/<staging branch> first, so
+    whether that repo's diff was trunk's cannot be checked — and an unchecked reuse is the hole above. So with a
+    staging branch set such a promotion never reuses a window's review (final review of v0.13.2); with none set it
+    reuses as before."""
+    if not primary and config(root, "promote.commits_must_be_on"):
+        return "the promotion is of a nested or sibling repo, and promote.commits_must_be_on is set"
     r = rec.get("review") if isinstance(rec.get("review"), dict) else {}
     if "base_ref" not in r:
         if config(root, "promote.commits_must_be_on"):
@@ -669,7 +677,7 @@ def review_base_problem(root: Path, rec: dict, trunk: str, trunk_sha: str) -> Op
     return "the review was measured against %s, not against trunk" % (r.get("base_ref") or "no base")
 
 
-def window_review(root: Path, nn: str, fp: str, trunk: str, trunk_sha: str) -> Optional[dict]:
+def window_review(root: Path, nn: str, fp: str, trunk: str, trunk_sha: str, primary: bool) -> Optional[dict]:
     """v0.12.8, spec 2026-10-21 B: the window's latest branch review (refute.sh run mode, from its own gate runs) of
     exactly the tree promote has just merged, or None. On 2026-10-21, after the third refutation of one window's
     branch, the operator chose to promote, and promote's prepare launched a fresh reviewer on a merged tree
@@ -688,7 +696,7 @@ def window_review(root: Path, nn: str, fp: str, trunk: str, trunk_sha: str) -> O
     - the run vouches for the review as its own (review_unbound, C1 of the 2026-10-22 review);
     - the review's diff is the one promote will push: taken against trunk, or from trunk's tip at prepare
       (review_base_problem, PROP-048 C1 of the v0.13.2 final review) — <trunk> and <trunk_sha> are the trunk name and
-      commit of the tree under test.
+      commit of the tree under test, <primary> whether the promotion is of the primary repo.
 
     The newest review of the tree decides (run ids sort by time): when it fails any check, nothing is reused — never an
     older review of the same tree, which a newer one may have overturned (REVATTACK-2). No such review — trunk moved,
@@ -725,7 +733,7 @@ def window_review(root: Path, nn: str, fp: str, trunk: str, trunk_sha: str) -> O
             return None
         sources = review_sources(root, vf, manifest)
         if (not sources or review_unbound(root, rec, vf, sources, verdict) or reviewer_problem(root, sources, fp, name)
-                or review_base_problem(root, rec, trunk, trunk_sha)):
+                or review_base_problem(root, rec, trunk, trunk_sha, primary)):
             return None
         counts, live = review_counts(root, vf, text)
         return {"call_id": ",".join(s["call-id"] for _, s in sources), "verdict": verdict, "file": rel(root, vf),
@@ -1261,7 +1269,7 @@ def prepare(root: Path, a: dict) -> int:
     # v0.12.8 (spec 2026-10-21 B): the window's own review of exactly this tree is promote's review, STANDS or
     # REFUTED; only a tree no review of the window has judged gets a fresh reviewer (window_review says when).
     # PROP-048 C1: against the trunk of the tree under test (the outer's for a nested repo, as its review's base was).
-    rv = ((window_review(root, nn, fp, tr[tree_repo], trunk_sha if repo == tree_repo else shas[tree_repo])
+    rv = ((window_review(root, nn, fp, tr[tree_repo], trunk_sha if repo == tree_repo else shas[tree_repo], repo == outer)
            or review(root, run_id, tree, tree_key)) if skip is None else None)
     fp_after, _ = fingerprint(root, tree, tree_key)
     seen = [fp, fp_after, run_rec.get("fingerprint")] + ([rv["fingerprint"]] if rv else [])
@@ -1515,13 +1523,13 @@ def sha256_bytes(b: bytes) -> str:
 
 
 def check_review(root: Path, p: dict, run_rec: dict, tree: Path, repo_key: Optional[str] = None,
-                 tree_trunk: Tuple[str, str] = ("", "")) -> str:
+                 tree_trunk: Tuple[str, str] = ("", ""), primary: bool = False) -> str:
     """§7.2 step 3: the review, the receipt and the re-rendered prompt, each
     against the others; nothing taken from prepared.json that a primary can
     contradict. Returns the review's call id, read from its own frontmatter
     (Decision 48)."""
     if (p.get("review") or {}).get("reused") is not None:
-        return check_reused_review(root, p, run_rec, tree_trunk)
+        return check_reused_review(root, p, run_rec, tree_trunk, primary)
     vf = root / "vault" / "evidence" / ("%s-review.md" % p["run_id"])
     _, verdict, _ = run(["bash", str(root / "core" / "refute.sh"), "--verdict-of", str(vf)])
     if verdict.strip() != "STANDS" or (p.get("review") or {}).get("verdict") != "STANDS":
@@ -1586,7 +1594,7 @@ def reviewer_problem(root: Path, sources: List[Tuple[Path, dict]], fp: str, wrid
     return None
 
 
-def check_reused_review(root: Path, p: dict, run_rec: dict, tree_trunk: Tuple[str, str]) -> str:
+def check_reused_review(root: Path, p: dict, run_rec: dict, tree_trunk: Tuple[str, str], primary: bool) -> str:
     """§7.2 step 3 for a reused review (v0.12.8, spec 2026-10-21 B): the window's own branch review of exactly the
     tree that will be pushed, re-derived from its primaries as a fresh review is. A fresh review's prompt is
     re-rendered and its sha compared with the receipt's; a branch review's prompt cannot be rendered again — it was
@@ -1629,7 +1637,7 @@ def check_reused_review(root: Path, p: dict, run_rec: dict, tree_trunk: Tuple[st
         raise Stop("Evidence disagrees with the prepared promotion (the review's call id).")
     if review_unbound(root, wrec, vf, sources, "STANDS"):
         raise Stop("Evidence disagrees with the prepared promotion (the reused review is not its gate run's own).")
-    if not tree_trunk[0] or review_base_problem(root, wrec, tree_trunk[0], tree_trunk[1]):
+    if not tree_trunk[0] or review_base_problem(root, wrec, tree_trunk[0], tree_trunk[1], primary):
         raise Stop("Evidence disagrees with the prepared promotion (the reused review did not review the change that "
                    "will be pushed).")
     problem = reviewer_problem(root, sources, fp, wrid)
@@ -1686,7 +1694,8 @@ def rederive(root: Path, p: dict, pdir: Path, tr: Dict[str, str]) -> dict:
         check_skip(root, p, promo)
     else:
         call_id = check_review(root, p, run_rec, tree, tree_key,
-                               (tr.get(tree_repo, ""), str(ctx.get("trunk_sha_at_prepare") or "")))
+                               (tr.get(tree_repo, ""), str(ctx.get("trunk_sha_at_prepare") or "")),
+                               p["repo"] == outer_of(tr))
     state, detail = dc.distribution_state(root)
     if state != "clean":
         raise Stop(dc.refusal(state, detail, PUSHED))

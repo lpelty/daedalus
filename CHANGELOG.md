@@ -58,7 +58,9 @@ its nine causes were plain defects:
   judged. A window cut from a staging branch that carries a release with no
   review of its own therefore gets promote's own review. With a staging
   branch set, a record written before this release (no base) is never
-  reused; with none set it is reused as before. The confirm checks the same
+  reused; with none set it is reused as before. With a staging branch set, a
+  promote of a nested or sibling repo never reuses a window's review (the
+  record names only the primary repo's base). The confirm checks the same
   rule.
 - The review-plan line (`review: one reviewer — the change is small (21
   lines in 3 files against origin/next; …)`) and the prompt's "Diff against"
