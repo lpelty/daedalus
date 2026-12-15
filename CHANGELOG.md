@@ -47,8 +47,19 @@ its nine causes were plain defects:
   picks one reviewer or lenses, are taken against `origin/<that branch>`. A
   checkout without that ref cannot certify the run: no reviewer starts, and
   the message names the key. A nested or sibling repo tries the ref first and
-  falls back to its usual base. Promote's own review still reviews exactly
-  what will be pushed.
+  falls back to its usual base.
+- `core/refute.sh`, `core/promote.py` `review_base_problem`: a branch
+  review's record in `run.json` names what its diff was taken against
+  (`review.base_ref`, and `review.base_sha`, the commit the diff starts
+  from). Promote reuses a window's review of the tree it merged only when
+  that review was taken against trunk, or its diff started from trunk's tip
+  at prepare, so that the diff reviewed is the diff pushed. Otherwise promote
+  runs its own review of trunk to the merge, as for a tree no review has
+  judged. A window cut from a staging branch that carries a release with no
+  review of its own therefore gets promote's own review. With a staging
+  branch set, a record written before this release (no base) is never
+  reused; with none set it is reused as before. The confirm checks the same
+  rule.
 - The review-plan line (`review: one reviewer — the change is small (21
   lines in 3 files against origin/next; …)`) and the prompt's "Diff against"
   heading name the ref the diff is against, in every case. With no staging
@@ -84,14 +95,28 @@ its nine causes were plain defects:
   counted as a refutation, and the next run on the same tree reuses its gates
   and runs only the review. Why it got no verdict is in the terminal and in
   the state-side `run.json` (`no_verdict`) only; the vault summary, which is
-  pushed, says just that the review gave no verdict.
+  pushed, says just that the review gave no verdict. The run's last sentence
+  depends on why. A reviewer that failed or timed out: run the gates again.
+  A config value, a missing ref or a prompt over `verify.review_max_bytes`:
+  fix what the message names, then run the gates again. Nothing to review:
+  there is no change against the ref, and no "run again". With a staging
+  branch set it adds that the work is already on `origin/<that branch>`,
+  that an earlier run of the same tree is the one to cite, and that promote
+  reviews what goes to trunk.
+- Promote's own review is not `UNREVIEWED`: when its reviewer fails again
+  after the one retry, or its prompt is over the limit, the promote stops
+  with that message and nothing is prepared.
 - `core/verifylib.py` `gates_config_sha`: reuse, promote's reuse of a
   window's review and a claim's citation compare a hash of the config without
   comments, blank lines, the `recall`, `memory`, `leases` and `proposals`
   blocks and `promote.confirm`. Any other key counts, unknown ones included.
   Blocks start and end where `core/lib.sh` sees them, line endings included.
   A `promote:` header with nothing else kept under it is left out too. A line
-  with no colon never opens a left-out block.
+  with no colon never opens a left-out block. After a change to a key the
+  gates and the review do not read, such as `promote.confirm`, the suite and
+  the review are not re-run and a claim's citation holds. The session is
+  still asked once to close and start a fresh one, as after any change to
+  `config.yaml`: the boundary hook compares the whole file.
 - A record written before this release has no such hash. It is reused, or
   its review or citation accepted, exactly when v0.13.1 would have: on the
   whole file.
@@ -101,8 +126,8 @@ its nine causes were plain defects:
   expired on 2026-12-01, and 19 of them had failed since; they now track the
   clock.
 - `core/guard-bash.py`: the refusal of `git reset --hard` names `git reset
-  --keep <commit>`, which is allowed and keeps uncommitted work (PROP-048,
-  C-278). No rule changed.
+  --keep <commit>`, which is allowed and keeps uncommitted work (PROP-048).
+  No rule changed.
 
 **For a deployment.** Nothing to configure. Run `daedalus update`. A
 deployment with `promote.commits_must_be_on` gets branch reviews against that
@@ -110,9 +135,17 @@ branch; its checkout needs `origin/<that branch>`, which a fetch gives it. The
 first run after the update re-runs nothing it would not have under v0.13.0.
 A retry can make a failing review take up to twice `verify.refute_timeout`
 plus `verify.refute_retry_wait`; lower the wait, or set it to 0, if that is
-too long. This release closes PROP-048 in part (causes 1, 2, 5, 7 and 8, the
-ledger-text part of cause 3, and the reset message) and PROP-047 (reuse across
-`promote.confirm`); mark them in your vault.
+too long. With a staging branch set, promote runs its own review whenever the
+staging branch carries more than the window's reviewed change; that review
+covers everything going to trunk. After a change to `promote.confirm` or
+another key the gates and the review do not read, the suite and the review
+are not re-run and citations hold, but the session is still asked once to
+close and restart, as for any change to `config.yaml`. This release closes
+PROP-048 in part (causes 1, 2, 5, 7 and 8, the ledger-text part of cause 3,
+and the reset message) and PROP-047 in part (reuse across `promote.confirm`;
+the restart request after such a change remains, since whether any hook
+caches config at session start is not yet checked); mark them in your
+vault.
 
 **Not in this release.** Reviewing a change too large for one prompt: it is
 refused before launch and said so, and the design waits for the

@@ -28,7 +28,8 @@ Verbs (all print to stdout; a failure is a sentence on stderr and exit 2 — ref
         (null: the whole file — a deletion, a binary or a mode change)
   merge <out> <run-id> <ledger-open-json|-> <hunks-json|-> <lens>=<file>...
         the merged review: findings of every lens, one per file:line carrying one reviewer's labels whole (PROP-048,
-        never a mix of two) and the lenses that found it, earlier findings re-reported kept by id, unchecked open ones carried, and — given the hunks
+        never a mix of two) and the lenses that found it, earlier findings re-reported kept by id, open ones neither resolved nor re-reported carried (an
+        `unchecked` finding never is), and — given the hunks
         — a new finding outside them labelled `missed earlier`; prints the plan note
   record <home> <nn> <branch> <run-id> <review-file> <heads-file> [clean|dirty]
         the ledger after a run with a verdict; prints "<earlier> <resolved> <open> <new> <backlog> <live>". The run

@@ -694,7 +694,11 @@ A window's run in a worktree with uncommitted work never counts: it can lean
 on git-ignored files the scratch does not have. When the newest review of
 exactly that tree is the window's own gate run's review — the reviewer on
 under that same config, its verdict, reviewer call ids and file recorded in
-that run's run.json by refute.sh — promote launches no reviewer: "Review
+that run's run.json by refute.sh — and that review's diff is the one promote
+will push (v0.13.2: it was taken against trunk, or from trunk's tip at
+prepare; a review taken against a staging branch that carries more than the
+window's change is not, and with a staging branch set a record from before
+v0.13.2, which names no base, is never reused) — promote launches no reviewer: "Review
 STANDS — window 02's review of this exact tree, not repeated", or, for a
 refuted one, the refutation and your choice, as for any REFUTED. A review
 called and manifested any other way is never reused. `--skip-review` then
@@ -1084,7 +1088,8 @@ and gates run in a fresh copy of that commit, tracked files only, cut the
 way promote cuts its scratch (`tree: clean-copy` in run.json, with the
 commit); a tree with uncommitted work runs in place (`tree: worktree`). The
 review of a clean-copy run reads that same copy (v0.12.11): its diff is the
-commit against trunk, and every file the reviewer opens is in the copy,
+commit against trunk (v0.13.2: against the staging branch, where
+`promote.commits_must_be_on` names one), and every file the reviewer opens is in the copy,
 whatever the worktree does meanwhile. A run that reused an earlier PASS cuts
 a copy for its review alone; the copy goes when the last process reading it
 lets go, and a later question to that reviewer cuts it again for the answer.
@@ -1222,9 +1227,13 @@ diff to hunt. The run says how the earlier findings fared:
 **Promote's review takes neither.** It is the last gate: one fresh reviewer,
 not told what earlier reviews found — so it cannot inherit their blind spots
 — whose prompt is re-rendered byte for byte at confirm. When the merged tree
-is exactly one the window's own review already judged, that review is
-promote's (v0.12.8), and the confirm checks its receipts' fingerprints
-instead of a re-render.
+is exactly one the window's own review already judged, and that review's
+diff is the diff promote will push, that review is promote's (v0.12.8), and
+the confirm checks its receipts' fingerprints instead of a re-render. A
+window review measured against a staging branch (v0.13.2) is that diff only
+when the staging branch's merge base with the window is trunk's tip at
+prepare; otherwise promote runs its own review of trunk to the merge, which
+covers everything staged that goes to trunk with it.
 
 The diff is assembled per repository: the target checkout against
 `origin/<target.branch>` — or, where `promote.commits_must_be_on` names a
@@ -1321,7 +1330,15 @@ not a refusal) is run once more after `verify.refute_retry_wait` seconds
 the tool's last line; so a failing review can take up to
 2 × `verify.refute_timeout` + `verify.refute_retry_wait`. A prompt over
 `verify.review_max_bytes` (default 9500000) starts no reviewer and says its
-size and the limit.
+size and the limit. The run's last sentence says what to do (v0.13.2): after
+a reviewer that failed or timed out, run the gates again; after a config
+value, a missing ref or an oversized prompt, fix what it names first;
+with nothing to review, nothing — with a staging branch set, the work is
+already on it, an earlier run of the same tree is the one to cite, and
+promote reviews what goes to trunk. Promote's own review never ends
+`UNREVIEWED`: a reviewer that fails again after its one retry, or a prompt
+over the limit, stops the promote with that message, and nothing is
+prepared.
 `core/doctor.sh` also checks that `config.yaml`'s `target.branch` exists at
 the target's origin, since every branch-aware guard reads it: a branch origin
 does not have is MISSING; one that exists but is not the remote's default

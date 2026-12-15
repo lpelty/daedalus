@@ -585,7 +585,8 @@ already passed is not tested again: when an earlier run's tree fingerprint,
 the config the gates and the review read, and `core/` are all the same as now
 and its gates passed, the run is PASS by reuse (a comment, `promote.confirm`
 or the `recall`, `memory`, `leases` and `proposals` blocks do not count as a
-config change) — it says "reused from run <id> (same tree, same gates);
+config change for reuse; the session is still asked to restart after any
+change to `config.yaml`) — it says "reused from run <id> (same tree, same gates);
 nothing re-ran", records `reused_from`, and is cited like any run. So after a
 refutation, re-running the gates on a tree you have not changed costs only the
 review. Any edit runs them in full. Where config has `gates_rerun_failed:`, a
@@ -602,8 +603,14 @@ a `REFUTED` verdict is a FAIL with the review as the log. A green run the
 refuter could not certify (a reviewer that failed twice, timed out or gave no
 verdict, a prompt over `verify.review_max_bytes`, nothing to review) is
 `UNREVIEWED`: not a pass, never cited or promoted as reviewed, and not a
-refutation. Run the gates again on the same tree: the passing gates are reused
-and only the review runs. The review takes minutes: run `core/gates.sh` with a Bash timeout of at
+refutation. Its last sentence says what to do. After a reviewer failure, run
+the gates again on the same tree: the passing gates are reused and only the
+review runs. After a config value, a missing ref or an oversized prompt, fix
+what it names first. With nothing to review, do not run again: with a staging
+branch set the work is already on it, an earlier run of the same tree is the
+one to cite, and promote reviews what goes to trunk. Promote's own review is
+different: a reviewer that fails again after its one retry, or a prompt over
+the limit, stops the promote with its message, and nothing is prepared. The review takes minutes: run `core/gates.sh` with a Bash timeout of at
 least the gates' time plus `verify.refute_timeout` (600 s default), or in the
 background — a timeout kills the run mid-review and it must be re-done. The review
 is a receipted call: to ask the reviewer about a finding, run
