@@ -156,8 +156,34 @@ VERDICT: REFUTED"
   [ "$(pj review.verdict)" = "REFUTED" ]
   export FAKE_ANSWER="F1 — nothing found.
 VERDICT: STANDS" FAKE_EXIT=1
+  # A failed call is retried once (PROP-048 cause 7); no wait between the two here.
+  sed -i '' 's/^verify:$/verify:\
+  refute_retry_wait: 0/' "$DAEDALUS_HOME/config.yaml"
   run as_prime bash "$PROMOTE" 02; refused "The review could not be completed (" 1
   case "$output" in *"A missing review is not a pass."*) : ;; *) echo "$output"; return 1 ;; esac
+}
+
+@test "PROP-048 cause 7: promote's own reviewer that fails once and then answers is run again on the same prompt, and the prepare goes on with its verdict" {
+  work_on_02
+  sed -i '' 's/^verify:$/verify:\
+  refute_retry_wait: 0/' "$DAEDALUS_HOME/config.yaml"
+  export FAKE_FAIL_FIRST=1
+  run as_prime bash "$PROMOTE" 02
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(calls)" -eq 2 ]
+  [ "$(pj review.verdict)" = "STANDS" ]
+  # The retry sent the byte-identical prompt.
+  cmp -s "$FAKE_CLAUDE_DIR/1.stdin" "$FAKE_CLAUDE_DIR/2.stdin" || { echo "the retry's prompt differs from the first"; return 1; }
+}
+
+@test "PROP-048 cause 7: promote's own reviewer that fails twice stops the prepare with what the tool said" {
+  work_on_02
+  sed -i '' 's/^verify:$/verify:\
+  refute_retry_wait: 0/' "$DAEDALUS_HOME/config.yaml"
+  export FAKE_FAIL_FIRST=2
+  run as_prime bash "$PROMOTE" 02
+  refused "The review could not be completed (refuter CLI failed twice (exit 1, no output); it said: API Error: 503 upstream is unavailable — cannot certify the run; receipt: state/direct-calls/" 1
+  [ "$(calls)" -eq 2 ]
 }
 
 @test "PROP-048 cause 7: promote's review prompt over verify.review_max_bytes starts no reviewer and says its size and the limit" {

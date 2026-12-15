@@ -1832,7 +1832,7 @@ branch_fixture() {
   grep -q '^diff --git a/committed.py' "$bin/stdin"
   ! grep -q '^diff --git .*intruder' "$bin/stdin" || { echo "the diff holds a file the tested commit does not"; return 1; }
   [ "$(grep -c '^diff --git ' "$bin/stdin")" = 1 ] || { grep '^diff --git ' "$bin/stdin"; return 1; }
-  case "$output" in *"(1 line in 1 file;"*) : ;; *) echo "the review sized another tree: $output"; return 1 ;; esac
+  case "$output" in *"(1 line in 1 file against main;"*) : ;; *) echo "the review sized another tree: $output"; return 1 ;; esac
   grep -qF "The change lives in the git checkout at $DAEDALUS_HOME/state/clean-copy/$id/thing." "$bin/stdin"
   # The copy is gone once the review is done.
   [ ! -e "$DAEDALUS_HOME/state/clean-copy/$id" ] || { echo "the copy was left behind"; return 1; }

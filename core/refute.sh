@@ -687,8 +687,8 @@ verdict_file="$ev/$run_id-review.md"
 # have answered, and the tool's own error line already said which it was, but the run said only "refuter CLI failed
 # (exit 1, no output)". So a failure of the reviewer's own command (never a timeout, never a refusal: retryable) is
 # run once more after verify.refute_retry_wait seconds (default 20), and a second failure says what the tool said:
-# the last line of its stderr in the receipt (cli_said), with no provider-specific matching. Branch mode only: promote's
-# own review is unchanged in this release (its prompt's size check, below, is the one exception).
+# the last line of its stderr in the receipt (cli_said), with no provider-specific matching. Both modes: 6 of the 22
+# were promote's own review. A promote retry sends the byte-identical prompt, pinned once before the first attempt.
 # launch_failure <rc> <launcher-stderr-file> [twice] — the one sentence for a launch that did not write its verdict;
 # "twice" when the failure is the second of a retried call.
 launch_failure() {
@@ -756,7 +756,7 @@ cleanup_branch() {
 # So the assembled prompt is measured first, in both modes, against verify.review_max_bytes (default 9500000, under
 # the limit by the room a lens's own preamble takes): over it, no reviewer is started. --render-only (above) is not
 # checked: it prints a prompt that was already reviewed. And the wait before a failed reviewer's one retry,
-# verify.refute_retry_wait (branch mode, which retries), is read here, so a bad value starts nothing either.
+# verify.refute_retry_wait, is read here, so a bad value starts nothing either.
 max_bytes="$(cfg verify.review_max_bytes 2>/dev/null || printf 9500000)"
 case "$max_bytes" in
   ''|*[!0-9]*) max_bad=1 ;;
@@ -767,18 +767,15 @@ if [ "$max_bad" -eq 1 ]; then
   cleanup_branch
   exit 2
 fi
-retry_wait=0
-if [ "$mode" = branch ]; then
-  retry_wait="$(cfg verify.refute_retry_wait 2>/dev/null || printf 20)"
-  case "$retry_wait" in
-    ''|*[!0-9]*) wait_bad=1 ;;
-    *) if [ "${#retry_wait}" -le 7 ]; then wait_bad=0; retry_wait=$((10#$retry_wait)); else wait_bad=1; fi ;;
-  esac
-  if [ "$wait_bad" -eq 1 ]; then
-    printf 'verify.refute_retry_wait must be a whole number of seconds (got: %s) — cannot certify the run; no reviewer was started\n' "$retry_wait" >&2
-    cleanup_branch
-    exit 2
-  fi
+retry_wait="$(cfg verify.refute_retry_wait 2>/dev/null || printf 20)"
+case "$retry_wait" in
+  ''|*[!0-9]*) wait_bad=1 ;;
+  *) if [ "${#retry_wait}" -le 7 ]; then wait_bad=0; retry_wait=$((10#$retry_wait)); else wait_bad=1; fi ;;
+esac
+if [ "$wait_bad" -eq 1 ]; then
+  printf 'verify.refute_retry_wait must be a whole number of seconds (got: %s) — cannot certify the run; no reviewer was started\n' "$retry_wait" >&2
+  cleanup_branch
+  exit 2
 fi
 prompt_bytes="$(wc -c < "$prompt" | tr -d ' ')"
 if [ "$prompt_bytes" -gt "$max_bytes" ]; then
@@ -841,9 +838,9 @@ if [ "${#lenses[@]}" -eq 1 ] && [ "${lenses[0]}" = all ] && [ "$earlier_n" -eq 0
   launch_one
   launch_rc=$?
   tries=once
-  # One retry, branch mode only (PROP-048 cause 7, above): the launcher refuses a second verdict, never a second call
-  # whose first wrote none, so the same --tag and --verdict-file are given again.
-  if [ "$mode" = branch ] && retryable "$launch_rc" "$launch_err"; then
+  # One retry, in both modes (PROP-048 cause 7, above): the launcher refuses a second verdict, never a second call
+  # whose first wrote none, so the same --tag, --verdict-file and prompt file are given again.
+  if retryable "$launch_rc" "$launch_err"; then
     printf 'review-plan: the reviewer failed once and was run again\n' >&2
     [ "$retry_wait" -eq 0 ] || sleep "$retry_wait"
     launch_one
