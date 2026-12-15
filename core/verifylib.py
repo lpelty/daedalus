@@ -212,7 +212,12 @@ def gates_config_sha(path: Path) -> str:
             continue
         starts = _block_start(line)
         if starts:
-            block = line.split(":", 1)[0]
+            # Review finding (Task 7, deferred to v0.13.2): a column-0 line with no ":" reading exactly "leases" (or
+            # another irrelevant block's name) was taken as that block, and the lines after it left the hash — a
+            # malformed config, but it failed open; a bare "promote" line raised IndexError. lib.sh opens a named
+            # block only at "key:", so a line with no colon ends the block before it and names none: what follows
+            # it counts.
+            block = line.split(":", 1)[0] if ":" in line else None
             child_indent = None
             promote_header = None
             if block == "promote" and not line.split(":", 1)[1].split("#", 1)[0].strip(_AWK_SPACE):

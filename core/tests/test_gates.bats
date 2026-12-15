@@ -1859,6 +1859,12 @@ PY
     || { echo "a dotted sibling's rerun list after proposals: dropped out of the hash"; return 1; }
   # cfg_list reads a column-0 "- item" as an item of the block it is in: under leases: it stays dropped
   [ "$(h "${head}leases:\n- a\n")" = "$(h "${head}leases:\n- b\n")" ] || { echo "a column-0 item of leases: counted"; return 1; }
+  # review finding (Task 7, deferred to the release): a column-0 line with no colon that reads exactly an irrelevant
+  # block's name opened that block, so the lines after it left the hash; no colon means no named block
+  [ "$(h 'gates:\n  - true\nleases\n  timeout: 5\n')" != "$(h 'gates:\n  - true\nleases\n  timeout: 9\n')" ] \
+    || { echo "the lines after a colon-free leases line dropped out of the hash"; return 1; }
+  [ "$(h 'gates:\n  - true\npromote\n  confirm: tty\n')" != "$(h 'gates:\n  - true\npromote\n  confirm: no\n')" ] \
+    || { echo "a colon-free promote line opened the promote block"; return 1; }
   # CRLF: cfg_list keeps the carriage return on a gate command, so the commands run differ; the hash must too
   [ "$(h "${head}")" != "$(h 'target:\r\n  branch: main\r\n  siblings: my-lib=https://example.com/my-lib.git\r\ngates:\r\n  - true\r\n')" ] \
     || { echo "a CRLF config hashed like the LF one"; return 1; }
