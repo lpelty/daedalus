@@ -61,6 +61,10 @@ E='[*[:space:].!]*$'
 # observed HIGH with a flag. Everything else is a backlog candidate, listed on stderr with its labels; the review
 # file keeps the reasoning. The reviewer's own VERDICT line is still required — it is how a truncated review is
 # told from a finished one — but in a labelled review the labels decide, in both directions.
+# A merged review (several lenses) gives each finding one reviewer's labels whole, never a mix of two reviewers' (v0.13.2,
+# PROP-048 cause 2: a deployment's merged files refuted six times on a finding no reviewer's own labels counted, though
+# every reviewer's file alone stood): core/review-lenses.py's pick_labels takes the strongest counting reviewer's, else
+# the strongest that counts once its live-only flag is dropped (a live check), else the strongest; this reads the result.
 #
 # Fail closed: a labelled review in which any finding heading lacks a label, carries an unknown one or two of one
 # kind, or that has no verdict line, is NONE (exit 2) — never STANDS. A heading without its reach is unlabelled too,

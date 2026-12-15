@@ -91,7 +91,7 @@ PY
   printf '%s\n' "$output" | grep -q 'review: one reviewer — the change is small (1 line in 1 file' || { echo "$output"; return 1; }
 }
 
-@test "a large change gets one reviewer per lens, run in parallel, each told its lens; their findings are merged with duplicates made one, strongest labels kept" {
+@test "a large change gets one reviewer per lens, run in parallel, each told its lens; their findings are merged with duplicates made one, one reviewer's labels kept" {
   write_config; large_change
   # Two lenses find the same defect at the same place with different labels; one finds something else.
   printf '### F1 — big.txt:7 — hypothetical — in scope — LOW — reach: user\nWhat is wrong: the trust view.\nInput: x.\nHow to confirm: y.\n\nVERDICT: STANDS\n' > "$STUB/out-trust"
@@ -105,9 +105,11 @@ PY
   printf '%s\n' "$output" | grep -q 'review: 4 lenses (criteria, trust, upgrade, failure) — the change is large (120 lines in 1 file; lenses from 50 lines or 10 files)' || { echo "$output"; return 1; }
   id="$(run_id)"; m="$DAEDALUS_HOME/vault/evidence/$id-review.md"
   [ -f "$m" ]
-  # One finding at big.txt:7, with the strongest labels, naming both lenses; the other kept.
+  # One finding at big.txt:7, with one reviewer's labels, naming both lenses; the other kept.
   [ "$(grep -c '^### F[0-9]* — big.txt:7 ' "$m")" -eq 1 ] || { cat "$m"; return 1; }
+  # PROP-048: the merged finding carries the labels of one reviewer (the failure lens, whose finding counts), whole.
   grep -q '^### F[0-9]* — big.txt:7 — observed — in scope — HIGH — reach: user — found by: trust, failure' "$m" || { cat "$m"; return 1; }
+  ! grep -q '^### F[0-9]* — big.txt:7 — hypothetical' "$m"
   grep -q 'the trust view' "$m"; grep -q 'the failure view' "$m"
   grep -q '^### F[0-9]* — big.txt:9 — hypothetical — out of scope — LOW' "$m"
   # Each lens's own review is kept and manifested beside the merged one.
@@ -120,6 +122,114 @@ PY
   # The verdict re-read from the merged file is the run's.
   run bash "$DAEDALUS_HOME/core/refute.sh" --verdict-of "$m"
   [ "$status" -eq 1 ]
+}
+
+# lens_out <lens> <heading-rest> [<second-heading-rest>] — the stub reviewer for <lens> reports one finding (two with a
+# second heading), the rubric and VERDICT: STANDS (as each reviewer's own file did in the field).
+lens_out() {
+  local f="$STUB/out-$1"
+  printf '### F1 — %s\nWhat is wrong: the %s view of it.\nInput: x.\nHow to confirm: y.\n\n' "$2" "$1" > "$f"
+  if [ -n "${3:-}" ]; then
+    printf '### F2 — %s\nWhat is wrong: the %s view of something else.\nInput: x.\nHow to confirm: y.\n\n' "$3" "$1" >> "$f"
+  fi
+  printf 'Correctness: PASS\n\nVERDICT: STANDS\n' >> "$f"
+}
+
+# merged_review — the path of the merged review after a run.
+merged_review() { ls -t "$DAEDALUS_HOME"/vault/evidence/*[0-9a-f]-review.md | grep -v -- '-lens-' | head -1; }
+
+@test "PROP-048 A1 (run 20261104-183340-34c642): four reviewers, none of whose finding counts alone, merge to STANDS with one live check" {
+  lease_for 03; write_config; large_change
+  lens_out criteria 'CHANGELOG.md:8 — plausible — in scope — MEDIUM — reach: user — live-only'
+  lens_out trust    'CHANGELOG.md:8 — plausible — in scope — MEDIUM — reach: none'
+  lens_out upgrade  'CHANGELOG.md:8 — observed — in scope — LOW — reach: user'
+  lens_out failure  'CHANGELOG.md:8 — plausible — in scope — MEDIUM — reach: user — live-only'
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  m="$(merged_review)"
+  [ "$(grep -c '^### F' "$m")" -eq 1 ] || { cat "$m"; return 1; }
+  grep -q '^### F1 — CHANGELOG.md:8 — plausible — in scope — MEDIUM — reach: user — live-only — found by: criteria, trust, upgrade, failure$' "$m" || { cat "$m"; return 1; }
+  printf '%s\n' "$output" | grep -q '1 live check' || { echo "$output"; return 1; }
+  python3 -c "
+import json,sys; f=json.load(open(sys.argv[1]))['findings']
+assert [x['status'] for x in f]==['live check'], f" "$DAEDALUS_HOME/state/review-ledger/03.json"
+}
+
+@test "PROP-048 A2 (20261104-185405-f85121): MEDIUM and reach user from a live-only reviewer, observed from LOW reviewers — STANDS" {
+  write_config; large_change
+  lens_out criteria 'CHANGELOG.md:8 — plausible — in scope — LOW — reach: none — live-only'
+  lens_out trust    'CHANGELOG.md:8 — plausible — in scope — MEDIUM — reach: user — live-only'
+  lens_out upgrade  'CHANGELOG.md:8 — observed — in scope — LOW — reach: none'
+  lens_out failure  'CHANGELOG.md:8 — observed — in scope — LOW — reach: none — live-only'
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  grep -q '^### F1 — CHANGELOG.md:8 — plausible — in scope — MEDIUM — reach: user — live-only — found by: ' "$(merged_review)" || { cat "$(merged_review)"; return 1; }
+}
+
+@test "PROP-048 A3 (20261112-074710-17d78c): a trust flag from a hypothetical out-of-scope finding does not attach to another reviewer's plausible in-scope one — STANDS" {
+  write_config; large_change
+  lens_out upgrade 'pkg/brief.py:306 — hypothetical — out of scope — MEDIUM — reach: none — trust'
+  lens_out failure 'pkg/brief.py:306 — plausible — in scope — MEDIUM — reach: none'
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  m="$(merged_review)"
+  grep -q '^### F1 — pkg/brief.py:306 — plausible — in scope — MEDIUM — reach: none — found by: upgrade, failure$' "$m" || { cat "$m"; return 1; }
+}
+
+@test "PROP-048 A4 (20261118-114317-5b6c32): one reviewer's second finding at the same line does not lend its flag to the first — STANDS" {
+  write_config; large_change
+  lens_out criteria 'pkg/cli.py:4758 — plausible — in scope — MEDIUM — reach: none'
+  lens_out trust    'pkg/cli.py:4758 — plausible — in scope — MEDIUM — reach: none' \
+                    'pkg/cli.py:4758 — hypothetical — out of scope — LOW — reach: none — trust'
+  lens_out upgrade  'pkg/cli.py:4758 — plausible — in scope — MEDIUM — reach: none'
+  lens_out failure  'pkg/cli.py:4758 — plausible — in scope — MEDIUM — reach: none'
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  m="$(merged_review)"
+  [ "$(grep -c '^### F' "$m")" -eq 1 ] || { cat "$m"; return 1; }
+  grep -q '^### F1 — pkg/cli.py:4758 — plausible — in scope — MEDIUM — reach: none — found by: criteria, trust, upgrade, failure$' "$m" || { cat "$m"; return 1; }
+}
+
+@test "PROP-048 A5 (20261205-095753-2d7f94): the one reviewer that meets the bar marked it live-only — STANDS, a live check" {
+  write_config; large_change
+  lens_out upgrade 'pkg/dup.py:186-200 — plausible — in scope — MEDIUM — reach: user — live-only'
+  lens_out failure 'pkg/dup.py:186-200 — hypothetical — out of scope — LOW — reach: none'
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  m="$(merged_review)"
+  grep -q '^### F1 — pkg/dup.py:186-200 — plausible — in scope — MEDIUM — reach: user — live-only — found by: upgrade, failure$' "$m" || { cat "$m"; return 1; }
+  printf '%s\n' "$output" | grep -q '1 live check' || { echo "$output"; return 1; }
+}
+
+@test "PROP-048 A6 (20261214-072311-119ed3): in scope and MEDIUM from one reviewer, reach user from another — STANDS" {
+  write_config; large_change
+  lens_out criteria 'CHANGELOG.md:8 — observed — out of scope — LOW — reach: user — live-only'
+  lens_out trust    'CHANGELOG.md:8 — observed — out of scope — LOW — reach: none — live-only'
+  lens_out upgrade  'CHANGELOG.md:8 — observed — in scope — MEDIUM — reach: none'
+  gates
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  m="$(merged_review)"
+  grep -q '^### F1 — CHANGELOG.md:8 — observed — in scope — MEDIUM — reach: none — found by: criteria, trust, upgrade$' "$m" || { cat "$m"; return 1; }
+}
+
+@test "control: a finding that counts by one reviewer's own labels still refutes after the merge, with that reviewer's labels" {
+  write_config; large_change
+  lens_out criteria 'a.py:3 — observed — in scope — MEDIUM — reach: user'
+  lens_out trust    'a.py:3 — hypothetical — out of scope — LOW — reach: none'
+  gates
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  grep -q '^### F1 — a.py:3 — observed — in scope — MEDIUM — reach: user — found by: criteria, trust$' "$(merged_review)" || { cat "$(merged_review)"; return 1; }
+}
+
+@test "control: two reviewers that each count produce one finding" {
+  write_config; large_change
+  lens_out criteria 'a.py:3 — observed — in scope — MEDIUM — reach: user'
+  lens_out trust    'a.py:3 — plausible — in scope — HIGH — reach: routine'
+  gates
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  m="$(merged_review)"
+  [ "$(grep -c '^### F' "$m")" -eq 1 ] || { cat "$m"; return 1; }
+  grep -q '^### F1 — a.py:3 — plausible — in scope — HIGH — reach: routine — found by: criteria, trust$' "$m" || { cat "$m"; return 1; }
 }
 
 @test "large: all lenses STAND with nothing counted, the run stands; the lenses run at the same time" {

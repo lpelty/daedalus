@@ -25,8 +25,8 @@ Verbs (all print to stdout; a failure is a sentence on stderr and exit 2 — ref
         the part of the change since the last review, as JSON: per target-relative file, its new-side line ranges
         (null: the whole file — a deletion, a binary or a mode change)
   merge <out> <run-id> <ledger-open-json|-> <hunks-json|-> <lens>=<file>...
-        the merged review: findings of every lens, one per file:line with the strongest labels and the lenses
-        that found it, earlier findings re-reported kept by id, unchecked open ones carried, and — given the hunks
+        the merged review: findings of every lens, one per file:line carrying one reviewer's labels whole (PROP-048,
+        never a mix of two) and the lenses that found it, earlier findings re-reported kept by id, unchecked open ones carried, and — given the hunks
         — a new finding outside them labelled `missed earlier`; prints the plan note
   record <home> <nn> <branch> <run-id> <review-file> <heads-file>
         the ledger after a run with a verdict; prints "<earlier> <resolved> <open> <new> <backlog> <live>"
@@ -355,6 +355,36 @@ def missed_earlier(d, hunks):
     return True
 
 
+def pick_labels(found):
+    """The labels one merged finding carries: those of exactly one reviewer's own finding, whole (PROP-048 cause 2).
+
+    What went wrong in the field (a deployment's evidence reply, 2026-11-04 to 2026-12-14, six runs): the merge took the
+    highest severity from one reviewer, the strongest standing from a second, "in scope" if any said so, the widest
+    reach, every flag, and dropped live-only unless all said it. The result was a finding no reviewer had written, and
+    it counted although no reviewer's own finding did: every reviewer's file alone stood (24 of 24), every merged file
+    refuted. Now the merged finding copies one reviewer's labels and agreement between reviewers strengthens nothing.
+    `found` is each reviewer's own describe() result for the merged key, in the order met. Chosen, in turn:
+      1. one that counts; among several, the highest severity, then the strongest standing;
+      2. else one that would count with its live-only flag removed, so it is recorded as a live check, not lost as a
+         backlog item; same tie-break;
+      3. else the highest severity, then the strongest standing.
+    A tie keeps the first met."""
+    def rank(d):
+        return (SEV.index(d["severity"]), STAND.index(d["standing"]))
+
+    def best(c):
+        return min(c, key=rank)      # min keeps the first of equals
+
+    counting = [d for d in found if counted(d)]
+    if counting:
+        return best(counting)
+    unflagged = [d for d in found if "live-only" in d["flags"]
+                 and counted(dict(d, flags=[x for x in d["flags"] if x != "live-only"]))]
+    if unflagged:
+        return best(unflagged)
+    return best(found)
+
+
 def cmd_merge(out, run_id, open_json, hunks_json, sources):
     """sources: [(lens, file)]. The merged review refute.sh writes as <run-id>-review.md."""
     earlier = json.load(open(open_json)) if open_json != "-" else []
@@ -375,27 +405,24 @@ def cmd_merge(out, run_id, open_json, hunks_json, sources):
             ids = sorted({i for _, i in d["refs"]})
             k = ("ref",) + tuple(ids) if ids else ((d["file"], d["line"]) if d["line"] else (d["file"], d["what"]))
             if k not in merged:
-                merged[k] = {"d": d, "lenses": [], "bodies": []}
+                merged[k] = {"d": d, "lenses": [], "bodies": [], "found": []}
                 order.append(k)
-            m = merged[k]["d"]
-            # The strongest labels: the ones most likely to refute — a defect two lenses saw is judged at its worst.
-            m["severity"] = min((m["severity"], d["severity"]), key=SEV.index)
-            m["standing"] = min((m["standing"], d["standing"]), key=STAND.index)
-            m["scope"] = "in scope" if "in scope" in (m["scope"], d["scope"]) else "out of scope"
-            m["reach"] = min((r for r in (m["reach"], d["reach"]) if r), key=REACH.index, default=None)
-            # live-only only when every lens that found it said so; data and trust whenever any did.
-            live = "live-only" in m["flags"] and "live-only" in d["flags"]
-            m["flags"] = sorted((set(m["flags"]) | set(d["flags"])) - ({"live-only"} if not live else set()))
-            if m["line"] and d["line"]:
-                m["end"] = max(m.get("end") or m["line"], d.get("end") or d["line"])
-            for r in d["refs"]:
-                if r not in m["refs"]:
-                    m["refs"].append(r)
-            if not m["what"]:
-                m["what"] = d["what"]
+            merged[k]["found"].append(d)
             if lens not in merged[k]["lenses"]:
                 merged[k]["lenses"].append(lens)
             merged[k]["bodies"].append((lens, body))
+    for k in order:
+        e = merged[k]
+        d = dict(pick_labels(e["found"]))
+        d["refs"] = []
+        for f in e["found"]:
+            for r in f["refs"]:
+                if r not in d["refs"]:
+                    d["refs"].append(r)
+        if d["line"]:
+            d["end"] = max([d["line"]] + [f.get("end") or f["line"] for f in e["found"] if f["line"]])
+        d["what"] = d["what"] or next((f["what"] for f in e["found"] if f["what"]), "")
+        e["d"] = d
     reported = {i for k in order for _, i in merged[k]["d"]["refs"]}
     multi = len(sources) > 1
     lines = ["---", "type: evidence-review", "run-id: %s" % run_id, "created: %s" % time.strftime("%Y-%m-%dT%H:%M:%S"),
