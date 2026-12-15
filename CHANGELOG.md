@@ -4,6 +4,52 @@ Releases are annotated git tags (`git tag -a vX.Y.Z -F <notes>`); the notes
 for each release live here first, and the tag message repeats the headline.
 Earlier releases (v0.1.0 – v0.6.0) are described by their tag messages only.
 
+## v0.13.1 — `daedalus update` no longer stops while it feeds git
+
+**In short.** The upgrade and the updater hand git its input in a file, never
+through a pipe they write. `daedalus update` says when the upgrade starts, and
+with progress on the upgrade says what it is doing before the safety copy is
+written. Nothing a home holds changes shape, and there is nothing to configure.
+
+**What went wrong.** 2026-12-14, one deployment, `daedalus update` to v0.13.0:
+it printed nothing more and never ended, on every try. Captured while stuck
+(the deployment's agent, three runs): `core/upgrade.py` was blocked writing a
+list of commits to the standard input of `git cat-file --batch-check`, a full
+pipe, while git was blocked writing its answers, a full pipe nobody was
+reading yet. `core/update.py`, waiting for the upgrade, was not part of it.
+Git was waiting on nothing else: no lock, no network, not a partial clone. The
+home was left with `VERSION` at 0.13.0 and `state/upgraded-to` at 0.12.11.
+The same call returns at once on other machines; why the write blocked on
+that one (macOS 26.7.3, Python 3.14.5) is not established, and the fix does
+not depend on it.
+
+**What changed.**
+
+- `core/leaselib.py`: `stdin_file(data)` puts a child's input in an anonymous
+  temporary file. Every child that takes input gets it that way: the content
+  checker's git calls, and `cat-file --batch`, whose feeder thread is gone.
+- `core/upgrade.py`: `_gb`, `_git_env` and the `hash-object --stdin-paths`
+  call pass that file as standard input. While git runs, the upgrade only
+  reads, so no write of its own can block it.
+- `core/update.py`: the same for its two `hash-object` calls, through a
+  private copy of the helper (the updater runs before the release's
+  `leaselib` is trusted).
+- `core/upgrade.py --progress`: a line, `safety copy: reading target/ to see
+  what changed since the last copy`, about every 10 seconds while the upgrade
+  reads `target/` before it writes the copy. That phase printed nothing.
+- `daedalus update` says, before the upgrade starts: "running the upgrade. It
+  first takes a safety copy of target/, which can take several minutes;
+  progress follows."
+
+**For a deployment.** Run `daedalus update`. A home whose upgrade to v0.13.0
+stopped this way is finished by the same run: it takes v0.13.1 and runs the
+upgrade from where the home's stamp is. If an update is still stuck in a
+terminal, press Ctrl-C there first; it changed nothing in `target/`.
+
+**Not in this release.** Reading `target/` before the planning step
+(`_snap_collect`) still prints nothing of its own; the updater's start line
+comes before it.
+
 ## v0.13.0 — sibling target repos, and promote as a tagged release
 
 **In short.** A deployment can hold repos checked out beside its primary

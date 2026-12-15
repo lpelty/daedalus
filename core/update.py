@@ -117,6 +117,17 @@ def _env() -> Dict[str, str]:
     return env
 
 
+def _stdin_file(data):
+    """<data> (bytes, or text written as UTF-8 with surrogateescape) in an anonymous temporary file, positioned at
+    its start: a child's standard input, never a pipe this process writes (a field report, 2026-12-14, one
+    deployment: upgrade.py blocked writing git's stdin while git was blocked writing its stdout). The same contract as
+    leaselib.stdin_file, written out here: this file runs before the new tree's leaselib is trusted."""
+    fh = tempfile.TemporaryFile()
+    fh.write(data.encode("utf-8", "surrogateescape") if isinstance(data, str) else data)
+    fh.seek(0)
+    return fh
+
+
 def git(home: Path, *args: str, timeout: int = 120, env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
     e = _env()
     e.update(env or {})
@@ -516,8 +527,9 @@ def worktree_blobs(home: Path, paths: List[str]) -> Dict[str, str]:
     present = [p for p in paths if (home / p).is_file()]
     if present:
         try:
-            r = subprocess.run(["git", "-C", str(home), "hash-object", "--stdin-paths"], input="\n".join(present) + "\n",
-                               capture_output=True, text=True, timeout=300, env=_env())
+            with _stdin_file("\n".join(present) + "\n") as fin:
+                r = subprocess.run(["git", "-C", str(home), "hash-object", "--stdin-paths"], stdin=fin,
+                                   capture_output=True, text=True, timeout=300, env=_env())
         except (OSError, subprocess.TimeoutExpired) as e:
             raise Unmovable("git could not read the working tree (%s)" % e)
         if r.returncode != 0:
@@ -1455,8 +1467,9 @@ def migrate_and_merge(home: Path, c: Dict[str, Any], hist: Dict[str, Set[str]], 
 
 def git_blob_of(home: Path, data: bytes) -> str:
     try:
-        r = subprocess.run(["git", "-C", str(home), "hash-object", "--stdin"], input=data, capture_output=True,
-                           timeout=60, env=_env())
+        with _stdin_file(data) as fin:
+            r = subprocess.run(["git", "-C", str(home), "hash-object", "--stdin"], stdin=fin, capture_output=True,
+                               timeout=60, env=_env())
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return r.stdout.decode().strip() if r.returncode == 0 else ""
@@ -1513,6 +1526,10 @@ def _cmd(env_key: str, default: List[str]) -> List[str]:
     return shlex.split(over) if over else default
 
 
+UPGRADE_STARTS = ("daedalus: running the upgrade. It first takes a safety copy of target/, which can take several "
+                  "minutes; progress follows.")
+
+
 def run_upgrade(home: Path) -> Optional[str]:
     """core/upgrade.py --caller update --progress, from the new tree, now. Its progress (stderr) is relayed as it
     comes. None when it finished (the stamp equals VERSION); else the sentence to pass on — its stop, worded for a
@@ -1520,6 +1537,13 @@ def run_upgrade(home: Path) -> Optional[str]:
     cmd = _cmd("DAEDALUS_UPDATE_UPGRADE", [sys.executable, str(home / "core" / "upgrade.py")])
     env = _env()
     env["DAEDALUS_HOME"] = str(home)
+    # said before the upgrade starts: its first minutes can print nothing of their own (a field report, 2026-12-14,
+    # one deployment: over two minutes of silence, and no way to tell a working update from a stuck one)
+    try:
+        sys.stderr.write(UPGRADE_STARTS + "\n")
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
     try:
         r = subprocess.run(cmd + ["--caller", "update", "--progress"], cwd=str(home), stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=None, text=True, env=env)
