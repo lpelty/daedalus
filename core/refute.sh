@@ -262,6 +262,14 @@ if [ "$render_only" -eq 1 ] && [ "$mode" != promote ]; then
   printf 'refute.sh: --render-only re-renders a promote review; pass --mode promote\n' >&2; exit 2
 fi
 run_id="${pos[0]:-}"; criteria="${pos[1]:-}"
+# PROP-048 I2 (final review of v0.13.2): every no-verdict run told the operator "run the gates again", even when no
+# run could ever give a verdict — with a staging branch set, a window whose work is all on it re-ran, its diff was
+# empty, and an agent following the sentence looped or asked for --skip-review. So a branch review that ends without a
+# verdict says why on a marked line of its own, `review-no-verdict: <kind> [<ref>]`, which gates.sh strips and reads to
+# choose its closing sentence: `reviewer` (it failed, timed out or wrote no usable verdict), `nothing <ref>` (no change
+# against <ref>), `config` (a config value, a missing ref, a prompt over verify.review_max_bytes: something to fix
+# first). Anything unmarked is unclassified. Promote mode prints none: its stderr's last line is promote's message.
+no_verdict_kind() { if [ "$mode" = branch ]; then printf 'review-no-verdict: %s\n' "$*" >&2; fi; }
 [ -n "$run_id" ] || { printf 'usage: refute.sh <run-id> [criteria] [evidence-file] [--mode branch|promote] [--render-only]\n' >&2; exit 2; }
 # A run id is what gates.sh makes — date, time, six hex digits — and nothing else, checked before any path is built
 # from it (review 2026-10-21, round 4): "../x" would put the review, its manifest line and unwritten.json elsewhere.
@@ -481,6 +489,7 @@ else
       if [ -z "$outer_base" ]; then
         rm -f "$paths" "$names_raw" "$diff_file"
         printf 'config promote.commits_must_be_on names %s, but this checkout has no origin/%s — cannot certify the run; no reviewer was started. Fetch it, or fix the config.\n' "$stage" "$stage" >&2
+        no_verdict_kind config
         exit 2
       fi
     else
@@ -511,6 +520,7 @@ if ! grep -q '^diff --git ' "$diff_file"; then
   rm -f "$paths" "$diff_file"
   printf 'nothing to review — %s has no change against %s (committed, uncommitted or untracked%s); cannot certify a run with an empty diff\n' \
     "$target" "${outer_base:-$base}" "$([ "${#nested_rel[@]}" -gt 0 ] && printf ', in it or in %s' "${nested_rel[*]}")" >&2
+  no_verdict_kind nothing "${outer_base:-$base}"
   exit 2
 fi
 # The pitfall selector is an input, not a decoration: a selector that
@@ -565,9 +575,11 @@ if [ "$mode" = branch ]; then
   if [ "$lens_bad" -eq 1 ]; then
     rm -f "$paths" "$diff_file"
     printf 'verify.lens_lines and verify.lens_files must be whole numbers (got: %s, %s) — cannot certify the run\n' "$lens_lines" "$lens_files" >&2
+    no_verdict_kind config
     exit 2
   fi
-  lens_list="$(python3 "$RL" lenses "$(cfg verify.lenses 2>/dev/null || true)")" || { rm -f "$paths" "$diff_file"; exit 2; }
+  lens_list="$(python3 "$RL" lenses "$(cfg verify.lenses 2>/dev/null || true)")" \
+    || { rm -f "$paths" "$diff_file"; no_verdict_kind config; exit 2; }
   why="$(plural "$n_lines" line) in $(plural "$n_files" file) against ${outer_base:-HEAD only}; lenses from $lens_lines lines or $lens_files files"
   if [ "$n_lines" -ge "$lens_lines" ] || [ "$n_files" -ge "$lens_files" ]; then
     while IFS= read -r l; do [ -n "$l" ] && lenses+=("$l"); done < <(printf '%s\n' "$lens_list")
@@ -746,13 +758,16 @@ for kind in ("stderr", "stdout"):
         break
 PY
 }
-# cleanup_branch — the branch review's temporary files; and, when it ends without a verdict, a line saying the earlier
-# findings the reviewers were shown stay as they were (the ledger is written only after a verdict).
-recorded=0
+# cleanup_branch — the branch review's temporary files; and, when reviewers were started and the review ends without
+# a verdict, a line saying the earlier findings they were shown are still open (no verdict resolves or adds one). Not
+# said when no reviewer started (a size check, a config value): nobody was shown anything. And not "the ledger is
+# unchanged" (final review of v0.13.2): opening the review may already have marked findings unchecked or restarted the
+# ledger once the work was staged; the findings shown are the ones still open after that.
+recorded=0; reviewer_started=0
 cleanup_branch() {
-  if [ "$recorded" -eq 0 ] && [ "${earlier_n:-0}" -gt 0 ]; then
-    printf 'review-plan: %s shown to the reviewers; the ledger is unchanged, as this review gave no verdict\n' \
-      "$(plural "$earlier_n" "earlier finding")" >&2
+  if [ "$recorded" -eq 0 ] && [ "$reviewer_started" -eq 1 ] && [ "${earlier_n:-0}" -gt 0 ]; then
+    printf 'review-plan: %s shown to the reviewers %s open, as this review gave no verdict\n' \
+      "$(plural "$earlier_n" "earlier finding")" "$([ "$earlier_n" -eq 1 ] && printf stays || printf stay)" >&2
   fi
   rm -f "$prompt" ${section:+"$section" "$section.json"} ${heads_now:+"$heads_now"}
   [ "$hunks_json" = "-" ] || rm -f "$hunks_json"
@@ -770,7 +785,7 @@ case "$max_bytes" in
 esac
 if [ "$max_bad" -eq 1 ]; then
   printf 'verify.review_max_bytes must be a whole number of bytes (got: %s) — cannot certify the run; no reviewer was started\n' "$max_bytes" >&2
-  cleanup_branch
+  cleanup_branch; no_verdict_kind config
   exit 2
 fi
 retry_wait="$(cfg verify.refute_retry_wait 2>/dev/null || printf 20)"
@@ -780,14 +795,14 @@ case "$retry_wait" in
 esac
 if [ "$wait_bad" -eq 1 ]; then
   printf 'verify.refute_retry_wait must be a whole number of seconds (got: %s) — cannot certify the run; no reviewer was started\n' "$retry_wait" >&2
-  cleanup_branch
+  cleanup_branch; no_verdict_kind config
   exit 2
 fi
 prompt_bytes="$(wc -c < "$prompt" | tr -d ' ')"
 if [ "$prompt_bytes" -gt "$max_bytes" ]; then
   printf "the review's prompt is %s bytes, over the limit of %s (verify.review_max_bytes; the reviewer's command line tool takes at most 10 MB on its input) — cannot certify the run; no reviewer was started\n" \
     "$prompt_bytes" "$max_bytes" >&2
-  cleanup_branch
+  cleanup_branch; no_verdict_kind config
   exit 2
 fi
 # A path manifested before its writer ran stands for that writer's output — so a run that ends without a verdict
@@ -841,6 +856,7 @@ if [ "${#lenses[@]}" -eq 1 ] && [ "${lenses[0]}" = all ] && [ "$earlier_n" -eq 0
     bash "$DAEDALUS_HOME/core/call-agent.sh" --callee refuter --tree "$target" --repo "$repo_key" --request-file "$prompt" \
       --tag "$run_id" --verdict-file "$verdict_file" --mode "$mode" >/dev/null 2>"$launch_err"
   }
+  reviewer_started=1
   launch_one
   launch_rc=$?
   tries=once
@@ -855,6 +871,11 @@ if [ "${#lenses[@]}" -eq 1 ] && [ "${lenses[0]}" = all ] && [ "$earlier_n" -eq 0
   fi
   if [ "$launch_rc" -ne 0 ]; then
     if [ "$tries" = twice ]; then launch_failure "$launch_rc" "$launch_err" twice >&2; else launch_failure "$launch_rc" "$launch_err" >&2; fi
+    # The reviewer's own failure or timeout; a refusal (a charter, distribution code, a review already there) is left
+    # unclassified, which says the same.
+    if retryable "$launch_rc" "$launch_err" || { [ "$launch_rc" -eq 124 ] && grep -q 'timed out after' "$launch_err"; }; then
+      no_verdict_kind reviewer
+    fi
     rm -f "$launch_err"; cleanup_branch
     exit 2
   fi
@@ -878,7 +899,7 @@ else
   if [ "$conc" -lt 1 ]; then
     printf 'verify.lens_concurrency must be a whole number of 1 or more (got: %s) — cannot certify the run\n' \
       "$(cfg verify.lens_concurrency 2>/dev/null)" >&2
-    cleanup_branch
+    cleanup_branch; no_verdict_kind config
     exit 2
   fi
   # Every lens's review path is manifested BEFORE any lens starts, the way gates.sh manifests run.json and the vault
@@ -896,7 +917,7 @@ else
   }
   for l in "${lenses[@]}"; do premanifested+=("$ev/$run_id-lens-$l-review.md"); done
   work="$(mktemp -d)"
-  i=0
+  i=0; reviewer_started=1
   launch_lens() {   # launch_lens <lens> — in the background; its exit code lands in $work/<lens>.rc
     ( bash "$DAEDALUS_HOME/core/call-agent.sh" --callee refuter --tree "$target" --repo "$repo_key" --request-file "$work/$1.prompt" \
         --tag "$run_id-lens-$1" --verdict-file "$ev/$run_id-lens-$1-review.md" --mode "$mode" >/dev/null 2>"$work/$1.err"
@@ -954,7 +975,7 @@ else
   rm -rf "$work"
   if [ -n "$failed" ]; then
     printf '%s\n' "${failed%; } — cannot certify the run" >&2
-    cleanup_branch
+    cleanup_branch; no_verdict_kind reviewer
     exit 2
   fi
   # The merged review — what the run's verdict is read from — written beside the lenses' own.
@@ -979,6 +1000,7 @@ if [ "$rc" -eq 2 ]; then
   fi
   rm -f "$notes"
   [ "$mode" != branch ] || cleanup_branch
+  no_verdict_kind reviewer
   exit 2
 fi
 # Each note marked, so gates.sh shows these lines and nothing else this script happened to say on stderr.

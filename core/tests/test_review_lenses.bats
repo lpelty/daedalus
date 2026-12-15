@@ -797,7 +797,7 @@ assert 'L2' in f and f['L2']['what']=='a new defect.', d" "$DAEDALUS_HOME/state/
   echo 30 > "$STUB/sleep-all"
   printf 'two\n' >> "$T/marker.txt"
   gates; [ "$status" -ne 0 ]
-  printf '%s\n' "$output" | grep -q 'review: 1 earlier finding shown to the reviewers; the ledger is unchanged' || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'review: 1 earlier finding shown to the reviewers stays open, as this review gave no verdict' || { echo "$output"; return 1; }
 }
 
 @test "review F7: verify.lens_concurrency is checked, and bounds how many lenses run at once" {
@@ -975,4 +975,71 @@ assert missed("x.py", 30), "positive control: a line no hunk is near"
 print("ok")
 PY
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+# --- PROP-048 I2 (final review of v0.13.2): what a run with no verdict tells you to do depends on why ---------------
+
+AGAIN='Run the gates again: on the same tree the passing gates are reused and only the review runs.'
+# unreviewed_run — the last gates run ended UNREVIEWED (exit 1), its run.json says so.
+unreviewed_run() {
+  [ "$status" -eq 1 ] || { echo "exit $status: $output"; return 1; }
+  id="$(run_id)"; [ -n "$id" ] || { echo "no run-id: $output"; return 1; }
+  [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["result"])' "$DAEDALUS_HOME/state/evidence/$id/run.json")" = UNREVIEWED ]
+}
+# no_again — the run's message does not tell anyone to run the gates again.
+no_again() {
+  if printf '%s\n' "$output" | grep -qi 'run the gates again'; then echo "told to run the gates again: $output"; return 1; fi
+  if printf '%s\n' "$output" | grep -q '^review-no-verdict:\|review-no-verdict: '; then echo "the marked line leaked: $output"; return 1; fi
+}
+
+@test "PROP-048 I2: a reviewer that fails twice — the run is UNREVIEWED and says to run the gates again" {
+  write_config "  refute_retry_wait: 0"; small_change; echo 2 > "$STUB/fail-all"
+  gates; unreviewed_run
+  printf '%s\n' "$output" | tail -1 | grep -qF "). $AGAIN" || { echo "$output"; return 1; }
+  if printf '%s\n' "$output" | grep -q 'review-no-verdict'; then echo "the marked line leaked: $output"; return 1; fi
+}
+
+@test "PROP-048 I2: nothing to review with no staging branch — the run says there is no change against the ref, and not to run again" {
+  write_config
+  gates; unreviewed_run
+  printf '%s\n' "$output" | tail -1 | grep -qF "). There is no change against main to review." || { echo "$output"; return 1; }
+  no_again
+}
+
+@test "PROP-048 I2: with a staging branch set, a window whose work is all on it — no change against origin/next; the work is already there, an earlier run of this tree is the one to cite, promote reviews what goes to trunk; never run the gates again" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"; staged_fixture
+  git -C "$T" push -q origin lease/03:refs/heads/next; git -C "$T" fetch -q origin
+  gates; unreviewed_run
+  printf '%s\n' "$output" | tail -1 | grep -qF "). There is no change against origin/next to review: this branch's work is already on origin/next (config promote.commits_must_be_on). An earlier run of this same tree is the one to cite, and promote reviews what goes to trunk." \
+    || { echo "$output"; return 1; }
+  no_again
+}
+
+@test "PROP-048 I2: a config cause — a prompt over verify.review_max_bytes, a staging branch the checkout lacks — says to fix what it names, then run the gates again" {
+  write_config "  review_max_bytes: 200"; small_change
+  gates; unreviewed_run
+  printf '%s\n' "$output" | tail -1 | grep -qF "(verify.review_max_bytes; " || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | tail -1 | grep -qF ". Fix what that names, then run the gates again: on the same tree the passing gates are reused and only the review runs." \
+    || { echo "$output"; return 1; }
+  write_config "$(printf 'promote:\n  commits_must_be_on: ghost')"
+  gates; unreviewed_run
+  printf '%s\n' "$output" | tail -1 | grep -qF "config promote.commits_must_be_on names ghost" || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | tail -1 | grep -qF ". Fix what that names, then run the gates again" || { echo "$output"; return 1; }
+}
+
+@test "PROP-048 I2: a cause refute.sh does not classify (its pitfall selector is gone) keeps today's sentence" {
+  write_config; small_change; rm "$DAEDALUS_HOME/core/refute-pitfalls.py"
+  gates; unreviewed_run
+  printf '%s\n' "$output" | tail -1 | grep -qF "pitfall selector failed" || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | tail -1 | grep -qF "). $AGAIN" || { echo "$output"; return 1; }
+}
+
+@test "final review: when no reviewer started (a prompt over verify.review_max_bytes), the run does not say earlier findings were shown to the reviewers" {
+  lease_for 03; write_config; small_change; refute_l1
+  gates; [ "$status" -ne 0 ]
+  printf '%s\n' "$output" | grep -q 'review: 1 counted finding recorded for the next review to check' || { echo "$output"; return 1; }
+  write_config "  review_max_bytes: 200"
+  printf 'two\n' >> "$T/marker.txt"
+  gates; unreviewed_run
+  if printf '%s\n' "$output" | grep -q 'shown to the reviewers'; then echo "said the findings were shown, though no reviewer started: $output"; return 1; fi
 }

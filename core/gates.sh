@@ -855,7 +855,7 @@ if [ "$result" = PASS ] && [ "$refute_on" -eq 1 ]; then
   fi
 fi
 [ -z "$invalid_reason" ] || [ "$result" != PASS ] || result=INVALID
-unreviewed=0; no_verdict=""
+unreviewed=0; no_verdict=""; nv_kind=""
 if [ "$result" = PASS ] && [ "$refute_on" -eq 1 ]; then
   refute_msg="$(bash "$DAEDALUS_HOME/core/refute.sh" "$run_id" "$criteria" "$summary_tmp" --repo "$repo_key" ${review_copy[@]+"${review_copy[@]}"} --tree "$([ "$tree_mode" = clean-copy ] && printf clean || printf dirty)" 2>&1 >/dev/null)"
   refute_code=$?
@@ -865,7 +865,9 @@ if [ "$result" = PASS ] && [ "$refute_on" -eq 1 ]; then
   # C1 (review 2026-10-22): the verdict and every reviewer call id, as refute.sh read them, go into this run's
   # state-side run.json — what promote later requires before it reuses this run's review.
   review_json="$(printf '%s\n' "$refute_msg" | sed -n 's/^review-record: //p' | tail -1)"
-  refute_msg="$(printf '%s\n' "$refute_msg" | grep -v '^review-plan: ' | grep -v '^review-record: ')"
+  # PROP-048 I2: why the review gave no verdict, as refute.sh classed it (empty when it did not), for the last sentence.
+  nv_kind="$(printf '%s\n' "$refute_msg" | sed -n 's/^review-no-verdict: //p' | tail -1)"
+  refute_msg="$(printf '%s\n' "$refute_msg" | grep -v '^review-plan: ' | grep -v '^review-record: ' | grep -v '^review-no-verdict: ')"
   if [ "$refute_code" -eq 1 ]; then
     # Exit 1 = REFUTED; the review file is the fail_log.
     result=FAIL; failed=1
@@ -1018,9 +1020,26 @@ if [ "$failed" -ne 0 ]; then
 fi
 # PROP-048 cause 7: an UNREVIEWED run names itself as a failed run does (run-id first) and exits 1, but never ends on
 # the bare run id a pass prints, so nothing can cite it as one.
+# PROP-048 I2 (final review of v0.13.2): the closing sentence depends on why there was no verdict (refute.sh's
+# review-no-verdict line). "Run the gates again" was said every time, and with a staging branch set a window whose work
+# was all on it re-ran into the same empty diff, again and again, or asked for --skip-review. The result is UNREVIEWED
+# whatever the cause; only the sentence changes.
 if [ "$unreviewed" -eq 1 ]; then
   log "run-id: $run_id"
-  die "the gates passed; the review gave no verdict ($no_verdict). Run the gates again: on the same tree the passing gates are reused and only the review runs."
+  again="Run the gates again: on the same tree the passing gates are reused and only the review runs."
+  case "$nv_kind" in
+    nothing*)
+      nv_ref="${nv_kind#nothing}"; nv_ref="${nv_ref# }"
+      nv_stage="$(staging_branch 2>/dev/null || true)"
+      if [ -n "$nv_stage" ] && [ "$nv_ref" = "origin/$nv_stage" ]; then
+        die "the gates passed; the review gave no verdict ($no_verdict). There is no change against $nv_ref to review: this branch's work is already on origin/$nv_stage (config promote.commits_must_be_on). An earlier run of this same tree is the one to cite, and promote reviews what goes to trunk."
+      fi
+      die "the gates passed; the review gave no verdict ($no_verdict). There is no change against ${nv_ref:-trunk} to review." ;;
+    config)
+      die "the gates passed; the review gave no verdict ($no_verdict). Fix what that names, then run the gates again: on the same tree the passing gates are reused and only the review runs." ;;
+    *)
+      die "the gates passed; the review gave no verdict ($no_verdict). $again" ;;
+  esac
 fi
 if [ "$result" = INVALID ]; then
   log "run INVALID — do not cite"
