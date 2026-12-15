@@ -240,9 +240,14 @@ fi
 # (state/clean-copy/<run-id>/<target>, gates.sh). The diff, the reviewer's tree and the paths the prompt names are the
 # copy's, so the review is of the commit the gates tested, whatever the worktree does meanwhile; the window's branch,
 # which keys the findings ledger, is still read from this session's own tree.
-mode=branch; render_only=0; pos=(); review_copy=""
+# --tree clean|dirty (branch mode): whether the tree this review judges had nothing uncommitted or untracked, as
+# gates.sh decided it (its clean-copy tree mode). Without it (refute.sh run on its own) a --review-copy is clean (a
+# checkout of one commit), and otherwise the reviewed tree is clean by gates.sh's own rule (repo_heads): every
+# repository of it a work tree with nothing in `git status --porcelain --untracked-files=all` and a HEAD.
+mode=branch; render_only=0; pos=(); review_copy=""; judged_tree=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --tree) judged_tree="${2:-}"; shift; [ "$#" -gt 0 ] && shift ;;
     --mode) mode="${2:-}"; shift; [ "$#" -gt 0 ] && shift ;;
     --render-only) render_only=1; shift ;;
     --review-copy) review_copy="${2:-}"; shift; [ "$#" -gt 0 ] && shift ;;
@@ -252,6 +257,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 case "$mode" in branch|promote) : ;; *) printf 'refute.sh: --mode is branch or promote (got: %s)\n' "$mode" >&2; exit 2 ;; esac
+case "$judged_tree" in ''|clean|dirty) : ;; *) printf 'refute.sh: --tree is clean or dirty (got: %s)\n' "$judged_tree" >&2; exit 2 ;; esac
 if [ "$render_only" -eq 1 ] && [ "$mode" != promote ]; then
   printf 'refute.sh: --render-only re-renders a promote review; pass --mode promote\n' >&2; exit 2
 fi
@@ -419,6 +425,22 @@ EOF
 # Exclude pathspecs only for nested paths the outer repo can SEE: naming a
 # gitignored path in an explicit :(exclude) makes `git add` treat it as
 # requested and error ("Use -f") — the trap fingerprint.sh already met.
+# Clean or dirty, for the ledger (PROP-048 cause 5, task 4 review fix round 1): see --tree above.
+if [ -z "$judged_tree" ]; then
+  if [ -n "$review_copy" ]; then
+    judged_tree=clean
+  else
+    judged_tree=clean
+    for rel in . ${nested_rel[@]+"${nested_rel[@]}"}; do
+      jdir="$target"; [ "$rel" = . ] || jdir="$target/$rel"
+      if ! is_work_tree_root "$jdir" 2>/dev/null \
+         || ! jst="$(git -C "$jdir" status --porcelain --untracked-files=all 2>/dev/null)" || [ -n "$jst" ] \
+         || ! git -C "$jdir" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+        judged_tree=dirty; break
+      fi
+    done
+  fi
+fi
 outer_excl=()
 for rel in ${nested_rel[@]+"${nested_rel[@]}"}; do
   git -C "$target" check-ignore -q "$rel" 2>/dev/null && continue
@@ -550,9 +572,10 @@ if [ "$mode" = branch ]; then
   # PROP-048 cause 5 (field report, v0.13.1): the ledger restarted only on a new lease or a promote, so with releases
   # staged on promote.commits_must_be_on the next release's first review was handed the staged release's open
   # findings and narrowed to "new ground". Given the reviewed tree and origin/<staging branch> (the ref the diff above
-  # was measured against), open restarts the ledger once the commit the last review saw is on that branch: its open
-  # findings are kept as `left open` for promote to list, and this review is a first review. No staging branch: as
-  # v0.13.0.
+  # was measured against), open restarts the ledger once the commit the last review saw is on that branch and that
+  # review judged a clean tree (its run's "clean", from --tree; a run without it never restarts — a judgement of
+  # uncommitted work was not a judgement of HEAD, task 4 review fix round 1): its open findings are kept as
+  # `left open` for promote to list, and this review is a first review. No staging branch: as v0.13.0.
   ledger_out="$(python3 "$RL" open "$DAEDALUS_HOME" "$lease_nn" "$tbranch" "$section" "$heads_prev" \
                   ${stage:+"$target" "origin/$stage"})" \
     || { rm -f "$paths" "$diff_file" "$section" "$section.json" "$heads_prev"; exit 2; }
@@ -846,7 +869,7 @@ rm -f "$notes"
 # and the heads this review saw. A ledger that cannot be written costs the next review its narrowing, never this
 # verdict.
 if [ "$mode" = branch ]; then
-  if tally="$(python3 "$RL" record "$DAEDALUS_HOME" "$lease_nn" "$tbranch" "$run_id" "$verdict_file" "$heads_now" 2>/dev/null)"; then
+  if tally="$(python3 "$RL" record "$DAEDALUS_HOME" "$lease_nn" "$tbranch" "$run_id" "$verdict_file" "$heads_now" "$judged_tree" 2>/dev/null)"; then
     set -- $tally
     if [ "${1:-0}" -gt 0 ]; then
       printf 'review-plan: %s: %s resolved, %s open%s\n' "$(plural "$1" "earlier finding")" "$2" "$3" \

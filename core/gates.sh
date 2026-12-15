@@ -731,19 +731,24 @@ write_summary "$summary_tmp" "$result"
 # counts against the target's checked-out branch. Never fails the run: a count it cannot keep is a count not shown.
 # PROP-048 cause 5 (field report, v0.13.1): with releases staged on promote.commits_must_be_on, a window's branch goes
 # to the staging branch release after release under one lease, and a release's first refutation said "refuted 3
-# times" and showed the three choices. So each record keeps the reviewed tree's HEAD ("head"), and when a staging
-# branch is set and that head is an ancestor of origin/<staging branch>, the work it counted is staged: the count
-# starts again at 1. A rebase onto the staging branch that did not stage the work leaves the head off it and the count
-# goes on. A record with no head (written by v0.13.0) counts on, as before; no staging branch: as v0.13.0.
+# times" and showed the three choices. So each record keeps the reviewed tree's HEAD ("head") and whether that tree
+# was clean ("clean": this run's clean-copy tree mode), and when a staging branch is set, the record was clean and its
+# head is an ancestor of origin/<staging branch>, the work it counted is staged: the count starts again at 1. A
+# judgement of uncommitted or untracked work was not a judgement of HEAD, so it never counts as staged (task 4 review,
+# fix round 1: a window whose HEAD was already on the staging branch, its change uncommitted, stayed at 1 forever and
+# never showed the choices). A rebase onto the staging branch that did not stage the work leaves the head off it and
+# the count goes on. A record with no head or no "clean" (v0.13.0, or before the flag) counts on, as before; no
+# staging branch: as v0.13.0.
 refuted_choices() {
-  local n script branch head stage
+  local n script branch head stage clean=dirty
+  [ "$tree_mode" != clean-copy ] || clean=clean
   branch="$(git -C "$(target_path 2>/dev/null || printf .)" symbolic-ref --short -q HEAD 2>/dev/null || true)"
   head="$(git -C "${run_dir:-$target}" rev-parse HEAD 2>/dev/null || true)"
   stage="$(staging_branch 2>/dev/null || true)"
   # read, not a heredoc inside $(...): bash 3.2 mis-parses quotes in a heredoc body there
   IFS= read -r -d '' script <<'PY'
 import json, os, subprocess, sys
-home, nn, branch, head, repo, ref = sys.argv[1:7]
+home, nn, branch, head, repo, ref, clean = sys.argv[1:8]
 key = {"lease": nn or None, "branch": branch or None}
 if nn:
     try:
@@ -759,7 +764,7 @@ try:
 except (OSError, ValueError):
     rec = {}
 staged = False
-if ref and rec.get("head"):
+if ref and rec.get("head") and rec.get("clean") is True:
     try:
         staged = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", rec["head"], ref],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -767,7 +772,7 @@ if ref and rec.get("head"):
     except OSError:
         staged = False
 count = (rec.get("count") or 0) + 1 if rec.get("key") == key and not staged else 1
-out = {"key": key, "count": count}
+out = {"key": key, "count": count, "clean": clean == "clean"}
 if head:
     out["head"] = head
 tmp = path + ".tmp"
@@ -776,7 +781,7 @@ with open(tmp, "w") as fh:
 os.replace(tmp, path)
 print(count)
 PY
-  n="$(python3 -c "$script" "$DAEDALUS_HOME" "${1:-}" "$branch" "$head" "$target" "${stage:+origin/$stage}" 2>/dev/null)" || return 0
+  n="$(python3 -c "$script" "$DAEDALUS_HOME" "${1:-}" "$branch" "$head" "$target" "${stage:+origin/$stage}" "$clean" 2>/dev/null)" || return 0
   case "$n" in ''|*[!0-9]*) return 0 ;; esac
   [ "$n" -ge 2 ] || return 0
   local who="this branch"
@@ -825,7 +830,7 @@ if [ "$result" = PASS ] && [ "$refute_on" -eq 1 ]; then
 fi
 [ -z "$invalid_reason" ] || [ "$result" != PASS ] || result=INVALID
 if [ "$result" = PASS ] && [ "$refute_on" -eq 1 ]; then
-  refute_msg="$(bash "$DAEDALUS_HOME/core/refute.sh" "$run_id" "$criteria" "$summary_tmp" --repo "$repo_key" ${review_copy[@]+"${review_copy[@]}"} 2>&1 >/dev/null)"
+  refute_msg="$(bash "$DAEDALUS_HOME/core/refute.sh" "$run_id" "$criteria" "$summary_tmp" --repo "$repo_key" ${review_copy[@]+"${review_copy[@]}"} --tree "$([ "$tree_mode" = clean-copy ] && printf clean || printf dirty)" 2>&1 >/dev/null)"
   refute_code=$?
   # How the change was reviewed — one reviewer or several lenses, and why; how the earlier findings fared — shown
   # whatever the verdict, and kept out of the message a failure shows (review-lenses.py, refute.sh).

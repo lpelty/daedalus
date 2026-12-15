@@ -619,6 +619,56 @@ assert len(d['runs']) == 1, d['runs']" "$DAEDALUS_HOME/state/review-ledger/03.js
   [ "$output" = "[]" ] || { echo "$output"; return 1; }
 }
 
+@test "a dirty-tree window on top of the staging branch is refuted twice: the count reaches 2, the ledger is not restarted, and nothing is listed as unsettled" {
+  # Task 4 review, fix round 1: the window's HEAD is the staging branch's tip and its change is uncommitted, so the
+  # judged work is not HEAD; HEAD being on origin/next must not read as the work having been staged.
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"
+  staged_fixture
+  git -C "$T" reset -q HEAD~1          # the 3-line change, uncommitted; HEAD is origin/next's tip
+  lease_for 03
+  two_findings
+  gates; [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf 'Nothing.\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  printf 'two\n' >> "$T/marker.txt"
+  gates
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'refuted 2 times' || { echo "$output"; return 1; }
+  grep -q '^## Earlier findings on this branch' "$STUB/prompt-all-2" || { cat "$STUB/prompt-all-2"; return 1; }
+  if grep -q "first full review" "$STUB/prompt-all-2"; then echo "the second review of uncommitted work was told it is the first"; return 1; fi
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$output" = "[]" ] || { echo "$output"; return 1; }
+  python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r.get('clean') is False, r" "$DAEDALUS_HOME/state/refutations/03.json"
+  python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert [r.get('clean') for r in d['runs']]==[False, False], d['runs']" \
+    "$DAEDALUS_HOME/state/review-ledger/03.json"
+}
+
+@test "a refutation record or ledger run with no clean flag never restarts" {
+  write_config "$(printf 'promote:\n  commits_must_be_on: next')"
+  staged_fixture; lease_for 03
+  # As a run before the clean flag left them: a refutation record with a head, a ledger run with that head, L1 open.
+  python3 - "$DAEDALUS_HOME" "$(git -C "$T" rev-parse HEAD)" <<'PY'
+import json, os, subprocess, sys
+home, head = sys.argv[1], sys.argv[2]
+key = json.loads(subprocess.check_output(["python3", home + "/core/review-lenses.py", "key", home, "03", "lease/03"]))
+os.makedirs(home + "/state/review-ledger", exist_ok=True); os.makedirs(home + "/state/refutations", exist_ok=True)
+json.dump({"key": key, "count": 1, "head": head}, open(home + "/state/refutations/03.json", "w"))
+json.dump({"key": key, "runs": [{"run_id": "r0", "heads": {".": head}}], "findings": [
+    {"id": "L1", "file": "marker.txt", "line": 2, "severity": "HIGH", "standing": "observed", "scope": "in scope",
+     "reach": "user", "flags": [], "what": "the second line is wrong.", "text": "What is wrong: the second line is wrong.",
+     "status": "open", "first_run": "r0", "last_run": "r0"}]}, open(home + "/state/review-ledger/03.json", "w"))
+PY
+  git -C "$T" push -q origin lease/03:next; git -C "$T" fetch -q origin
+  printf 'three\n' >> "$T/marker.txt"; git -C "$T" -c user.email=t@x -c user.name=t commit -qam third
+  printf 'Nothing.\n\nVERDICT: STANDS\n' > "$STUB/out-all"
+  gates
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q 'refuted 2 times' || { echo "$output"; return 1; }
+  [ "$(refutation_count)" = 2 ]
+  grep -q '^## Earlier findings on this branch' "$STUB/prompt-all-1" || { cat "$STUB/prompt-all-1"; return 1; }
+  run python3 "$DAEDALUS_HOME/core/review-lenses.py" unsettled "$DAEDALUS_HOME" 03 lease/03
+  [ "$output" = "[]" ] || { echo "$output"; return 1; }
+}
+
 @test "lenses and ledger together: each lens gets the earlier findings; a re-report by any lens keeps it open over another's Resolved" {
   lease_for 03; write_config; small_change
   printf '### F1 — marker.txt:2 — observed — in scope — HIGH — reach: user\nWhat is wrong: wrong.\nInput: x.\nHow to confirm: y.\n\nVERDICT: REFUTED\n' > "$STUB/out-all"

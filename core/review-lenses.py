@@ -30,8 +30,9 @@ Verbs (all print to stdout; a failure is a sentence on stderr and exit 2 — ref
         the merged review: findings of every lens, one per file:line carrying one reviewer's labels whole (PROP-048,
         never a mix of two) and the lenses that found it, earlier findings re-reported kept by id, unchecked open ones carried, and — given the hunks
         — a new finding outside them labelled `missed earlier`; prints the plan note
-  record <home> <nn> <branch> <run-id> <review-file> <heads-file>
-        the ledger after a run with a verdict; prints "<earlier> <resolved> <open> <new> <backlog> <live>"
+  record <home> <nn> <branch> <run-id> <review-file> <heads-file> [clean|dirty]
+        the ledger after a run with a verdict; prints "<earlier> <resolved> <open> <new> <backlog> <live>". The run
+        keeps "clean": true only when told `clean` (the judged tree had nothing uncommitted or untracked)
   live <home> <nn> <branch>
         the window's open live checks, JSON: [{"id", "file", "line", "what"}] — promote's decision block lists them
   unsettled <home> <nn> <branch>
@@ -271,13 +272,16 @@ def restart_if_staged(d, repo, ref):
     lease or a promote. With releases staged on a staging branch (promote.commits_must_be_on), a window's branch goes
     to that branch and the window carries on with the next piece of work, which inherited the last one's open
     findings and a review narrowed to "new ground" — the first review of a release was told to check findings on work
-    already staged. So when the commit the last recorded review saw (its head for `.`) is an ancestor of `ref` in
-    `repo`, the work it judged is staged: every `open` finding becomes `left open` (kept, never dropped: `unsettled`
+    already staged. So when the last recorded review judged a clean tree ("clean": true — task 4 review, fix round
+    1: a judgement of uncommitted or untracked work was not a judgement of HEAD, and a window whose HEAD was already
+    on the staging branch restarted on every run, its count stuck at 1 and its findings relabelled) and the commit
+    it saw (its head for `.`) is an ancestor of `ref` in `repo`, the work it judged is staged: every `open` finding becomes `left open` (kept, never dropped: `unsettled`
     lists it and promote names it), and `runs` is emptied, so the next review is a first review. A rebase onto the
     staging branch that did not stage the work leaves that commit off it, and nothing restarts. Returns how many
-    findings it moved (a staged ledger with none open still has its runs emptied); work not staged, or anything git
-    cannot answer, changes nothing and returns 0."""
-    if not repo or not ref or not d["runs"]:
+    findings it moved (a staged ledger with none open still has its runs emptied); work not staged, a run with no
+    "clean" key (written before it existed) or a dirty one, or anything git cannot answer, changes nothing and
+    returns 0."""
+    if not repo or not ref or not d["runs"] or d["runs"][-1].get("clean") is not True:
         return 0
     sha = (d["runs"][-1].get("heads") or {}).get(".")
     if not sha:
@@ -564,7 +568,7 @@ def cmd_merge(out, run_id, open_json, hunks_json, sources):
     shutil.move(tmp, out)
 
 
-def cmd_record(home, nn, branch, run_id, review, heads_file):
+def cmd_record(home, nn, branch, run_id, review, heads_file, tree=""):
     d = load(home, nn, branch)
     text = open(review, encoding="utf-8", errors="replace").read()
     byid = {f["id"]: f for f in d["findings"]}
@@ -628,7 +632,7 @@ def cmd_record(home, nn, branch, run_id, review, heads_file):
         rel, _, sha = ln.rstrip("\n").partition("\t")
         if rel and sha:
             heads[rel] = sha
-    d["runs"].append({"run_id": run_id, "heads": heads, "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    d["runs"].append({"run_id": run_id, "heads": heads, "clean": tree == "clean", "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
     d["runs"] = d["runs"][-20:]
     save(home, nn, d)
     ids = {f["id"] for f in earlier}
@@ -671,7 +675,7 @@ def main(argv):
             cmd_hunks(*a)
         elif verb == "merge" and len(a) >= 5:
             cmd_merge(a[0], a[1], a[2], a[3], [tuple(s.split("=", 1)) for s in a[4:]])
-        elif verb == "record" and len(a) == 6:
+        elif verb == "record" and (len(a) == 6 or (len(a) == 7 and a[6] in ("clean", "dirty"))):
             cmd_record(*a)
         elif verb == "live" and len(a) == 3:
             cmd_live(*a)
