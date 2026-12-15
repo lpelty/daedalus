@@ -1845,6 +1845,57 @@ PY
   [ "$(h 'target:\n  branch: main\ngates:\n  - true\npromote:\n  commits_must_be_on: release\n')" != "$b" ] || { echo "promote.commits_must_be_on was dropped"; return 1; }
 }
 
+@test "gates_config_sha reads block boundaries and line endings as lib.sh does: a hyphenated sibling's lists after an irrelevant block count, and CRLF counts" {
+  h() { printf '%b' "$1" > "$BATS_TEST_TMPDIR/c.yaml"
+        python3 -c 'import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[1]); import verifylib as v; from pathlib import Path; print(v.gates_config_sha(Path(sys.argv[2])))' "$SRC" "$BATS_TEST_TMPDIR/c.yaml"; }
+  head='target:\n  branch: main\n  siblings: my-lib=https://example.com/my-lib.git\ngates:\n  - true\n'
+  # review finding (Task 7 round 1): a block named with - or . was not seen as a block start, so it folded into the
+  # irrelevant block before it and its gate commands left the hash
+  [ "$(h "${head}leases:\n  stale_after: 1h\ngates_my-lib:\n  - make test\n")" != "$(h "${head}leases:\n  stale_after: 1h\ngates_my-lib:\n  - make other\n")" ] \
+    || { echo "a sibling's gate command after leases: dropped out of the hash"; return 1; }
+  [ "$(h "${head}recall:\n  x: 1\ngates_setup_my-lib:\n  - make deps\n")" != "$(h "${head}recall:\n  x: 1\ngates_setup_my-lib:\n  - make other-deps\n")" ] \
+    || { echo "a sibling's setup step after recall: dropped out of the hash"; return 1; }
+  [ "$(h "${head}proposals:\n  budget: 5\ngates_rerun_failed_my.lib:\n  - make a\n")" != "$(h "${head}proposals:\n  budget: 5\ngates_rerun_failed_my.lib:\n  - make b\n")" ] \
+    || { echo "a dotted sibling's rerun list after proposals: dropped out of the hash"; return 1; }
+  # cfg_list reads a column-0 "- item" as an item of the block it is in: under leases: it stays dropped
+  [ "$(h "${head}leases:\n- a\n")" = "$(h "${head}leases:\n- b\n")" ] || { echo "a column-0 item of leases: counted"; return 1; }
+  # CRLF: cfg_list keeps the carriage return on a gate command, so the commands run differ; the hash must too
+  [ "$(h "${head}")" != "$(h 'target:\r\n  branch: main\r\n  siblings: my-lib=https://example.com/my-lib.git\r\ngates:\r\n  - true\r\n')" ] \
+    || { echo "a CRLF config hashed like the LF one"; return 1; }
+  # controls: promote.confirm, comments and blank lines still do not count
+  [ "$(h "${head}promote:\n  confirm: tty\n")" = "$(h "$head")" ] || { echo "promote.confirm counted"; return 1; }
+  [ "$(h "# a note\n\n${head}  # another\n\n")" = "$(h "$head")" ] || { echo "a comment or blank line counted"; return 1; }
+}
+
+@test "a hyphenated sibling's gate list after an irrelevant block: changing its command between two runs of one tree does not reuse" {
+  reuse_fixture; sibling_target my-lib
+  sib_config() {
+    cat > "$DAEDALUS_HOME/config.yaml" <<EOF
+target:
+  repo: https://example.com/thing.git
+  branch: main
+  siblings: my-lib=$BATS_TEST_TMPDIR/my-lib-origin.git
+gates:
+  - true
+leases:
+  stale_after: 1h
+gates_my-lib:
+  - echo ran >> $RAN$1
+verify:
+  refute: false
+  refute_off_reason: bats fixture — a real claude must never be invoked in tests
+EOF
+  }
+  sib_config ""
+  run bash "$DAEDALUS_HOME/core/gates.sh" --repo my-lib; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(ran)" = 1 ]
+  run bash "$DAEDALUS_HOME/core/gates.sh" --repo my-lib; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(ran)" = 1 ] || { echo "control: the same config did not reuse"; return 1; }
+  sib_config "; true"
+  run bash "$DAEDALUS_HOME/core/gates.sh" --repo my-lib; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(ran)" = 2 ] || { echo "a changed sibling gate command reused a stale PASS"; return 1; }
+}
+
 # write_config_rerun <gate-lines> <rerun-lines> — gates and their gates_rerun_failed commands; the reviewer off.
 write_config_rerun() {
   { printf 'target:\n  repo: https://example.com/thing.git\n  branch: main\ngates:\n%s\ngates_rerun_failed:\n%s\n' "$1" "$2"

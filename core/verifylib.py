@@ -174,15 +174,30 @@ def sha256_file(p: Path) -> str:
 # the review reads it.
 GATES_IRRELEVANT_BLOCKS = ("recall", "memory", "leases", "proposals")
 GATES_IRRELEVANT_PROMOTE_KEYS = ("confirm",)
-_TOP_LEVEL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*:")
+# awk's [[:space:]] in the C locale: what lib.sh treats as whitespace at the start of a line.
+_AWK_SPACE = " \t\n\v\f\r"
+
+
+def _block_start(line: str) -> bool:
+    """Whether a config line starts a top-level block, as lib.sh decides it. These two must stay in step with lib.sh:
+    cfg_list ends a block at /^[^[:space:]#-]/ and starts one at "^"key":" (cfg, for a dotted key, ends one at
+    /^[^[:space:]#]/ — a column-0 "- item" ends it there, where cfg_list reads it as an item of the block it is in; the
+    hash follows cfg_list, which reads the gate lists, and a line kept that cfg cannot see only errs toward running
+    the suite). So any line whose first character is not whitespace, not # and not - starts a block, named by the
+    text before its first ":". Review finding, Task 7 round 1: the narrower ^[A-Za-z_][A-Za-z0-9_]*: missed a
+    sibling's gates_my-lib: (sibling names may hold - or .), folded it into the block before it, and when that was
+    an irrelevant block the sibling's gate commands left the hash — a changed sibling gate reused a stale PASS."""
+    return bool(line) and line[0] not in _AWK_SPACE and line[0] not in "#-"
 
 
 def gates_config_sha(path: Path) -> str:
     """sha256 of config.yaml as the gates, the fingerprint and the review read it: blank and comment-only lines
     dropped, every line of the top-level blocks in GATES_IRRELEVANT_BLOCKS dropped, and inside the top-level block
     promote, the line whose key is confirm (at the block's own indent) — and the bare "promote:" line itself when
-    nothing else in that block is kept. A top-level block starts at a line matching ^[A-Za-z_][A-Za-z0-9_]*: and runs
-    to the next such line. Everything else is kept. "" when the file cannot be read."""
+    nothing else in that block is kept. Blocks start and end where lib.sh sees them (_block_start). Everything else
+    is kept, byte for byte: lines are split on "\n" only, so a carriage return stays on its line as cfg_list leaves
+    it on a gate command — a CRLF config runs different commands and hashes differently. "" when the file cannot be
+    read."""
     try:
         text = path.read_bytes().decode("utf-8", errors="surrogateescape")
     except OSError:
@@ -191,25 +206,27 @@ def gates_config_sha(path: Path) -> str:
     block = None
     child_indent: Optional[int] = None
     promote_header: Optional[str] = None     # a bare "promote:" waits until the block keeps a line of its own
-    for line in text.splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
+    for line in text.split("\n"):
+        bare = line.strip(_AWK_SPACE)        # only for the blank-or-comment test; the line itself is hashed as read
+        if not bare or bare.startswith("#"):
             continue
-        if _TOP_LEVEL.match(line):
+        starts = _block_start(line)
+        if starts:
             block = line.split(":", 1)[0]
             child_indent = None
             promote_header = None
-            if block == "promote" and not line.split(":", 1)[1].split("#", 1)[0].strip():
+            if block == "promote" and not line.split(":", 1)[1].split("#", 1)[0].strip(_AWK_SPACE):
                 # A promote block that holds only confirm is no block at all to the gates: adding
                 # "promote:\n  confirm: tty" to a config without one (the field case) must not move the hash.
                 promote_header = line
                 continue
         if block in GATES_IRRELEVANT_BLOCKS:
             continue
-        if block == "promote" and not _TOP_LEVEL.match(line):
-            indent = len(line) - len(line.lstrip())
+        if block == "promote" and not starts:
+            indent = len(line) - len(line.lstrip(_AWK_SPACE))
             if child_indent is None:
                 child_indent = indent
-            if indent == child_indent and line.strip().split(":", 1)[0].strip() in GATES_IRRELEVANT_PROMOTE_KEYS:
+            if indent == child_indent and bare.split(":", 1)[0].strip(_AWK_SPACE) in GATES_IRRELEVANT_PROMOTE_KEYS:
                 continue
             if promote_header is not None:
                 kept.append(promote_header)
@@ -228,7 +245,7 @@ def same_gates_config(rec: dict, config: Path) -> bool:
     return bool(rec.get("config_sha")) and rec.get("config_sha") == sha256_file(config)
 
 
-CONFIG_CHANGES =Path("state") / "config-changes.json"
+CONFIG_CHANGES = Path("state") / "config-changes.json"
 
 
 def home_version(root: Path) -> Optional[str]:
