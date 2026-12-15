@@ -2989,7 +2989,8 @@ PY
   [ "$status" -eq 1 ] || { echo "$output"; return 1; }       # the tracked folders are refused and named
   [ "$n6" -eq "$n60" ] || { echo "git calls: $n6 for 6 folders, $n60 for 60"; return 1; }
   # round 2, ruling 2: three calls per checkout — rev-parse (toplevel and HEAD's tree), ls-files, ls-tree
-  [ "$n60" -le 6 ] || { echo "$n60 git calls for two checkouts"; return 1; }
+  # round 3, ruling 3: at most four per checkout (a fourth only when HEAD's tree cannot be read); these have commits
+  [ "$n60" -le 8 ] || { echo "$n60 git calls for two checkouts"; return 1; }
   for i in $(seq 11 70); do
     if [ $((i % 10)) -eq 0 ]; then
       [ -f "$W/d$i/__pycache__/kept.txt" ] && [ -f "$W/d$i/__pycache__/x.pyc" ] || { echo "tracked d$i lost"; return 1; }
@@ -3306,4 +3307,110 @@ PY
   [ "$(printf '%s\n' "$output" | sed -n 1p)" = "['.cleaning-999999-0badc0de']" ] || { echo "$output"; return 1; }
   [ "$(printf '%s\n' "$output" | sed -n 2,5p | tr '\n' ' ')" = "True False False refused refused " ] || { echo "$output"; return 1; }
   [ -d "$H/worktrees/01/thing" ]; [ -d "$BATS_TEST_TMPDIR/elsewhere" ]
+}
+
+# --- v0.13.3 task review, round 3 --------------------------------------------------------------------------------
+@test "round 3: a build-output folder that is itself a git repository is kept, history and uncommitted change intact, on both routes" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  git init -q "$W/.build"; printf 'c\n' > "$W/.build/c.txt"; git -C "$W/.build" add c.txt
+  git -C "$W/.build" -c user.email=t@x -c user.name=t commit -q -m tooling; printf 'u\n' >> "$W/.build/c.txt"
+  run CA "$W/.build"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $W/.build: it is a git repository of its own, not build output. Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+  run CA
+  case "$output" in *"refused: $W/.build: it is a git repository of its own, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$W/.build/.git" ]; [ "$(git -C "$W/.build" log --oneline | wc -l | tr -d ' ')" = 1 ]
+  [ -n "$(git -C "$W/.build" status --porcelain)" ]
+}
+
+@test "round 3: dependency checkouts still go — a .git folder below the top counts as one, a submodule's .git file pointing inside the folder does not block" {
+  clean_home
+  W="$H/worktrees/01/thing"; D="$W/.build/checkouts/dep"
+  git init -q "$D"; printf 'd\n' > "$D/d.swift"
+  mkdir -p "$D/.git/modules/inner" "$D/inner"; printf 'gitdir: ../.git/modules/inner\n' > "$D/inner/.git"
+  run CA "$W/.build"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"deleted: $W/.build ("*" MB, including 1 dependency checkout)"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ ! -e "$W/.build" ]
+}
+
+@test "round 3: a linked worktree of the outer repository inside a build-output folder is kept, its uncommitted file intact, on both routes" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  git -C "$W" worktree add -q -b round3-wt "$W/sub/__pycache__/wt"
+  printf 'work\n' > "$W/sub/__pycache__/wt/uncommitted.txt"
+  run CA "$W/sub/__pycache__"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $W/sub/__pycache__: it holds a git worktree whose repository is elsewhere (wt). Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+  run CA
+  case "$output" in *"refused: $W/sub/__pycache__: it holds a git worktree whose repository is elsewhere (wt)."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$W/sub/__pycache__/wt/uncommitted.txt" ]; [ -f "$W/sub/__pycache__/wt/.git" ]
+  # a .git file that cannot be parsed keeps the folder too
+  mkdir -p "$W/.build/odd"; printf 'not a gitdir line\n' > "$W/.build/odd/.git"
+  run CA "$W/.build"
+  [ "$status" -eq 1 ]; case "$output" in *"refused: $W/.build: it holds a git worktree whose repository is elsewhere (odd)."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$W/.build/odd/.git" ]
+}
+
+@test "round 3: a tree nested too deeply to check is refused as a refusal, the run goes on, and clean_window reports it through CleanFailed" {
+  clean_home
+  S="$H/worktrees/01/scratch"; W="$H/worktrees/01/thing"
+  mkdir -p "$S/deep"; ( cd "$S/deep" && for i in $(seq 1 260); do mkdir d && cd d; done && printf 'x\n' > f )
+  mkdir -p "$W/a"; ( cd "$W/a" && for i in $(seq 1 260); do mkdir a && cd a; done && mkdir __pycache__ && printf 'c\n' > __pycache__/c.pyc )
+  run CA "$S/deep" "$S/copy"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $S/deep: it is nested too deeply to check (more than "*" levels). Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"deleted: $S/copy ("*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$S/deep/d/d/d" ]
+  mkdir -p "$S/after"
+  run python3 - "$H" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+try:
+    print("returned", L.clean_window(root, "01"))
+except L.CleanFailed as e:
+    print("CleanFailed:", e)
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in "CleanFailed: could not remove $S/deep"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ ! -e "$S/after" ]; [ -d "$S/deep/d/d/d" ]
+  run CA
+  case "$output" in *"refused: $W/a/a/a/"*": it is nested too deeply to check (more than 200 levels). Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+}
+
+@test "round 3: leftover_quarantines skips a name whose pid part is not a plausible pid, and never raises" {
+  clean_home
+  mkdir -p "$H/state/.cleaning-99999999999999999999-ab" "$H/state/.cleaning-999999-0badc0de"
+  run python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1] + "/core"); import leaselib as L; print([p.name for p in L.leftover_quarantines(Path(sys.argv[1]))])' "$H"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = "['.cleaning-999999-0badc0de']" ] || { echo "$output"; return 1; }
+}
+
+@test "round 3: a HEAD naming a commit git cannot read is not taken for a checkout with no commits — the folder is kept, git could not say" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  printf 't\n' > "$W/.build/t"; git -C "$W" add -f .build/t; git -C "$W" -c user.email=t@x -c user.name=t commit -q -m "commit a build file"
+  c="$(git -C "$W" rev-parse HEAD)"; o="$(git -C "$W" rev-parse --path-format=absolute --git-common-dir)/objects"
+  rm "$o/${c:0:2}/${c:2}"; rm "$(git -C "$W" rev-parse --path-format=absolute --git-path index)"
+  run CA --dry-run "$W/.build"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $W/.build: git could not say whether it tracks anything here."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$W/.build/t" ]
+}
+
+@test "round 3: a folder that cannot be read before the move is named, and the line says nothing was moved" {
+  if [ "$(id -u)" -eq 0 ]; then skip "root reads a folder whatever its mode"; fi
+  clean_home
+  S="$H/worktrees/01/scratch"
+  mkdir -p "$S/locked/inner/x"; chmod 000 "$S/locked/inner"
+  run CA "$S/locked"
+  chmod 755 "$S/locked/inner"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $S/locked: the folder inner inside it could not be read ("*"); nothing was moved. Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"Part of it may remain"*) echo "$output"; return 1 ;; *) : ;; esac
+  [ -d "$S/locked/inner/x" ]
 }
