@@ -533,7 +533,8 @@ def quick_plan(root: Path, wt: Path, trunk_sha: str, merge: str, repo_key: Optio
 def must_be_on(root: Path, nn: str, repo: str) -> None:
     """v0.12.9, optional config `promote.commits_must_be_on: <branch>`: every commit promote would merge is already on
     origin's <branch>, else promote refuses before the scratch is cut. For a deployment whose changes go to a
-    staging branch first and are checked there; nothing else in core reads the branch."""
+    staging branch first and are checked there. Since v0.13.2 the branch review reads it too (lib.sh staging_branch:
+    the review's base, and when the refutation count and the findings ledger start again)."""
     ref = config(root, "promote.commits_must_be_on")
     if not ref:
         return

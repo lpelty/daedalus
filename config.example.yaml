@@ -136,8 +136,11 @@ verify:
   # only, no Bash, no CLAUDE.md, no memory; run by core/call-agent.sh
   # --callee refuter) reviews every PASS and ends with
   # VERDICT: REFUTED or STANDS. REFUTED flips the run to FAIL with the review
-  # as the log; a crashed, timed-out or verdict-less review is uncertifiable
-  # and FAILs too — never STANDS. ON by default: omitting this key means true.
+  # as the log; a crashed, timed-out or verdict-less review is uncertifiable:
+  # the run is UNREVIEWED (v0.13.2), never STANDS, and cannot be cited or
+  # promoted as reviewed. Running the gates again on the same tree reuses the
+  # passing gates and runs only the review. ON by default: omitting this key
+  # means true.
   refute: true
   # The off-switch. `refute: false` is honored ONLY when refute_off_reason is
   # a non-empty string saying why; without one gates.sh refuses to run any
@@ -149,8 +152,8 @@ verify:
   # alias (sonnet, opus) or a full model name. Omit to use the charter's.
   # refute_model: sonnet
   # Seconds the refuter's claude invocation may run before its whole process
-  # group is killed and the run FAILs as uncertifiable (exit 2 — never
-  # STANDS). A hung reviewer used to hang gates.sh indefinitely. A whole
+  # group is killed and the run is UNREVIEWED (exit 2 — never STANDS; a
+  # timeout is not retried). A hung reviewer used to hang gates.sh indefinitely. A whole
   # number of seconds, 1..9999999; absent or empty means 600 — so default-on
   # needs no timeout line. Anything else is refused before any gate runs.
   refute_timeout: 600
@@ -165,6 +168,19 @@ verify:
   # lens_lines: 800
   # lens_files: 25
   # lens_concurrency: 4
+  # Optional (v0.13.2). A reviewer whose own command fails (not a timeout, not
+  # a refusal) is run once more after this many seconds; in a lens review only
+  # the failed lens runs again. A second failure makes the run UNREVIEWED and
+  # the message quotes the tool's last line. A whole number of seconds; absent
+  # means 20. A retry can double the worst-case review time:
+  # 2 x refute_timeout + refute_retry_wait.
+  # refute_retry_wait: 20
+  # Optional (v0.13.2). The largest review prompt, in bytes, that a reviewer is
+  # started for, in both branch and promote reviews. A larger one starts no
+  # reviewer and the run is UNREVIEWED, with the prompt's size and this limit
+  # in the message. The reviewer's command line tool takes at most 10 MB on
+  # its input. A whole number; absent means 9500000.
+  # review_max_bytes: 9500000
 
 boundary:
   # May Daedalus edit its own brief? false (the default): no. true: it edits
@@ -334,7 +350,11 @@ promote:
   # Optional. A branch every commit must already be on (at origin) before
   # promote merges it — for a deployment whose changes go to a staging
   # branch first and are checked there. Promote refuses otherwise, naming the
-  # commits. Nothing else reads it.
+  # commits. Since v0.13.2 a branch review is measured against it: the diff,
+  # and the size that decides one reviewer or several lenses, are taken against
+  # origin/<this branch>, and a checkout without that ref cannot certify the
+  # review. The refutation count and the findings ledger start again once the
+  # reviewed work is on it.
   # commits_must_be_on: next
 
 # memory:

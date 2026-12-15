@@ -582,8 +582,10 @@ as promote's do: commit before the run that should count, and that run is the
 one promote uses. Its review reads that same copy, so a commit made while the
 run goes on is neither tested nor reviewed. With uncommitted work they run in your worktree. A tree that
 already passed is not tested again: when an earlier run's tree fingerprint,
-`config.yaml` and `core/` are all the same as now and its gates passed, the
-run is PASS by reuse — it says "reused from run <id> (same tree, same gates);
+the config the gates and the review read, and `core/` are all the same as now
+and its gates passed, the run is PASS by reuse (a comment, `promote.confirm`
+or the `recall`, `memory`, `leases` and `proposals` blocks do not count as a
+config change) — it says "reused from run <id> (same tree, same gates);
 nothing re-ran", records `reused_from`, and is cited like any run. So after a
 refutation, re-running the gates on a tree you have not changed costs only the
 review. Any edit runs them in full. Where config has `gates_rerun_failed:`, a
@@ -596,9 +598,12 @@ in `config.yaml` that builds it before the gates — the operator's file, and a
 change that needs a restart (see "Changes that need a restart"); a run whose
 setup step fails is INVALID, not FAIL. A fresh-context refuter reviews every PASS — the
 diff of the target and of every nested checkout, untracked files included;
-a `REFUTED` verdict is a FAIL with the review as the log, and a green run the
-refuter could not certify (including one with nothing to review) is a FAIL
-too. The review takes minutes: run `core/gates.sh` with a Bash timeout of at
+a `REFUTED` verdict is a FAIL with the review as the log. A green run the
+refuter could not certify (a reviewer that failed twice, timed out or gave no
+verdict, a prompt over `verify.review_max_bytes`, nothing to review) is
+`UNREVIEWED`: not a pass, never cited or promoted as reviewed, and not a
+refutation. Run the gates again on the same tree: the passing gates are reused
+and only the review runs. The review takes minutes: run `core/gates.sh` with a Bash timeout of at
 least the gates' time plus `verify.refute_timeout` (600 s default), or in the
 background — a timeout kills the run mid-review and it must be re-done. The review
 is a receipted call: to ask the reviewer about a finding, run
@@ -623,14 +628,21 @@ widening the criteria each round ("no input shape crashes it") hands every
 review an unmeetable claim. After the second refutation of your branch,
 `gates.sh` prints the operator's three choices; stop and ask which, and take
 their answer in their own words. Do not start a third round on your own.
+Where `promote.commits_must_be_on` names a staging branch, your branch is
+reviewed against that branch, not trunk, and the count and the findings ledger
+start again once committed work a review judged is on it; findings still open
+then are kept as left open, and promote lists them.
 
 A large change (by default 800 changed lines or 25 files) is reviewed by one
 fresh reviewer per lens — criteria, trust boundaries, upgrade and existing
-installs, failure handling — at once, their findings merged; the run says
+installs, failure handling — at once, their findings merged, each merged
+finding carrying one reviewer's labels whole; the run says
 `review: 4 lenses …` and why. Plan for it: each lens is a full review under
 `verify.refute_timeout`. Your branch also keeps a findings ledger: the next
-review checks the findings earlier ones counted (`review: 3 earlier findings:
-2 resolved, 1 open`), then hunts in what changed since. A new finding outside
+review is shown the full text of the findings earlier ones counted and checks
+them (`review: 3 earlier findings: 2 resolved, 1 open`), then hunts in what
+changed since. A finding recorded with no text is not shown and does not
+count; promote lists it as unchecked. A new finding outside
 that part is labelled `missed earlier` and does not refute (an observed HIGH
 with a data or trust flag still does); it is kept in the ledger as a backlog
 candidate. So fix the counted findings and run the gates again — do not widen
@@ -718,9 +730,9 @@ the pen. When the operator says a window's work is ready ("ship window 2"):
    gates are not run again: "Tests on the merged result: PASS (…; this exact
    tree already passed them, nothing re-ran)". A run in a worktree with
    uncommitted work never counts for promote. When the newest review of that
-   tree is window 02's own gate run's review — its reviewer on under this
-   `config.yaml` — no reviewer is launched: "Review STANDS — window 02's
-   review of this exact tree, not repeated" (or REFUTED, below), with the run
+   tree is window 02's own gate run's review — its reviewer on under the
+   config the gates and the review read now — no reviewer is launched:
+   "Review STANDS — window 02's review of this exact tree, not repeated" (or REFUTED, below), with the run
    named in the record. A review called any other way is never reused.
    Otherwise — trunk moved, or the window committed after its last run — the
    gates and one fresh reviewer run on exactly that merge.
@@ -740,8 +752,10 @@ the pen. When the operator says a window's work is ready ("ship window 2"):
    did not give.
 
 The decision block may list live checks still open: findings the window's
-reviews flagged live-only, which no review can settle. They are not a gate;
-the operator's yes covers them, in any words. Repeat them with the block.
+reviews flagged live-only, which no review can settle. It may also list
+"Findings no review settled": ones still open when the work went to the
+staging branch, or recorded with no text. They are not a gate; the
+operator's yes covers them, in any words. Repeat them with the block.
 
 When the deployment sets `promote.confirm: tty`, give the operator the one
 line the confirm prints and let them type yes in their own shell; that shell

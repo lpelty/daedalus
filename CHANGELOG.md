@@ -4,6 +4,123 @@ Releases are annotated git tags (`git tag -a vX.Y.Z -F <notes>`); the notes
 for each release live here first, and the tag message repeats the headline.
 Earlier releases (v0.1.0 – v0.6.0) are described by their tag messages only.
 
+## v0.13.2 — the review gate measures the right thing
+
+**In short.** A branch review is measured against the staging branch it lands
+on, a merged finding carries one reviewer's labels whole, and the next
+reviewer is shown the full text of the findings it is asked to re-check. A
+reviewer that fails is retried once, and a review that gives no verdict is
+`UNREVIEWED`, not FAIL. The refutation count and the findings ledger start
+again once reviewed work is staged. A passing suite is reused across config
+keys the gates and the review do not read. A deployment that sets no staging
+branch reviews against trunk, as before.
+
+**What went wrong.** PROP-048 (one deployment, 2026-12-14) reviewed six weeks
+of its gate runs. Of 28 promotes to trunk, 6 had a review that stood; 14
+used `--skip-review` and 8 used `--quick`. Checked against the code, five of
+its nine causes were plain defects:
+
+- A branch was reviewed against trunk, though the deployment stages its
+  releases on `promote.commits_must_be_on`. A 3-file, 21-line change on top
+  of a staged release was reviewed as 2,095 lines in 25 files, by four
+  lenses (cause 1).
+- The lens merge built each finding from the worst label of each kind across
+  reviewers. In six field runs every reviewer's own file stood (24 of 24),
+  and every merged file refuted (cause 2).
+- The ledger kept one line of each finding, or nothing. Two field findings
+  were re-checks of earlier findings the reviewer was never shown (cause 3).
+- The refutation count and the ledger restarted only on a new lease or a
+  promote. A release's first refutation said "refuted 3 times" and showed the
+  operator's three choices (cause 5).
+- A reviewer that failed ended the run as FAIL, with no retry and no word of
+  why. Of 22 such field runs, 9 were one provider outage, 2 an expired login,
+  5 a prompt over the reviewer tool's 10 MB input limit and 6 a prompt over
+  the model's token limit (cause 7).
+- Reuse of a passing run compared a hash of the whole `config.yaml`. Setting
+  `promote.confirm: tty` threw a reusable pass away twice (cause 8, and
+  PROP-047).
+
+**What changed.**
+
+- `core/lib.sh` `staging_branch`, `core/refute.sh`: with
+  `promote.commits_must_be_on` set, a branch review's diff, and the size that
+  picks one reviewer or lenses, are taken against `origin/<that branch>`. A
+  checkout without that ref cannot certify the run: no reviewer starts, and
+  the message names the key. A nested or sibling repo tries the ref first and
+  falls back to its usual base. Promote's own review still reviews exactly
+  what will be pushed.
+- The review-plan line (`review: one reviewer — the change is small (21
+  lines in 3 files against origin/next; …)`) and the prompt's "Diff against"
+  heading name the ref the diff is against, in every case. With no staging
+  branch that is now `origin/main` where v0.13.1 said `main`; the base, the
+  diff and the sizing are unchanged.
+- `core/review-lenses.py` `pick_labels`: a merged finding carries one
+  reviewer's labels whole. That is the strongest finding that counts, else one
+  that would count but for its live-only flag (kept as a live check), else the
+  strongest. Agreement between lenses strengthens nothing; "found by" stays as
+  a note.
+- The findings ledger keeps each finding's full text (up to 4,000 characters)
+  and shows it to the next reviewer. A finding recorded with no text is marked
+  `unchecked`: never shown, never carried, never counted.
+- With a staging branch set, the refutation count and the ledger start again
+  once the commit the last review judged is on `origin/<that branch>`.
+  Findings still open then are kept as `left open`. Only a review of a clean
+  tree counts: a review of uncommitted work is never "staged", so a window
+  whose HEAD already sits on the staging branch does not restart on every run.
+- `core/promote.py`: the decision block lists "Findings no review settled",
+  the `unchecked` and `left open` ones, below the live checks.
+- `core/refute.sh`: a reviewer whose own command fails (not a timeout, not a
+  refusal) is run once more after `verify.refute_retry_wait` seconds (default
+  20). That holds for branch reviews and promote's own review alike. In a lens
+  review only the failed lens runs again; the others are kept. A second
+  failure says what the tool said: its last line, from the call's receipt.
+  An expired login is reported in the tool's own words; Daedalus does not
+  guess a renewal command for every provider.
+- `core/refute.sh`: the assembled prompt is measured before any reviewer
+  starts. Over `verify.review_max_bytes` (default 9500000), no reviewer starts
+  and the message gives the prompt's size and the limit.
+- `core/gates.sh`: a run whose gates passed and whose review gave no verdict
+  is `UNREVIEWED`. It cannot be cited or promoted as reviewed, it is not
+  counted as a refutation, and the next run on the same tree reuses its gates
+  and runs only the review. Why it got no verdict is in the terminal and in
+  the state-side `run.json` (`no_verdict`) only; the vault summary, which is
+  pushed, says just that the review gave no verdict.
+- `core/verifylib.py` `gates_config_sha`: reuse, promote's reuse of a
+  window's review and a claim's citation compare a hash of the config without
+  comments, blank lines, the `recall`, `memory`, `leases` and `proposals`
+  blocks and `promote.confirm`. Any other key counts, unknown ones included.
+  Blocks start and end where `core/lib.sh` sees them, line endings included.
+  A `promote:` header with nothing else kept under it is left out too. A line
+  with no colon never opens a left-out block.
+- A record written before this release has no such hash. It is reused, or
+  its review or citation accepted, exactly when v0.13.1 would have: on the
+  whole file.
+- `core/verify-hook.py`, `core/verifylib.py`: a claim created on the day of a
+  deployment's first gate run is checked; a date-only `created` used to sort
+  before that run's timestamp. The hook's tests carried a fixed date that
+  expired on 2026-12-01, and 19 of them had failed since; they now track the
+  clock.
+- `core/guard-bash.py`: the refusal of `git reset --hard` names `git reset
+  --keep <commit>`, which is allowed and keeps uncommitted work (PROP-048,
+  C-278). No rule changed.
+
+**For a deployment.** Nothing to configure. Run `daedalus update`. A
+deployment with `promote.commits_must_be_on` gets branch reviews against that
+branch; its checkout needs `origin/<that branch>`, which a fetch gives it. The
+first run after the update re-runs nothing it would not have under v0.13.0.
+A retry can make a failing review take up to twice `verify.refute_timeout`
+plus `verify.refute_retry_wait`; lower the wait, or set it to 0, if that is
+too long. This release closes PROP-048 in part (causes 1, 2, 5, 7 and 8, the
+ledger-text part of cause 3, and the reset message) and PROP-047 (reuse across
+`promote.confirm`); mark them in your vault.
+
+**Not in this release.** Reviewing a change too large for one prompt: it is
+refused before launch and said so, and the design waits for the
+reviewer-failure records. The size check counts bytes, so a prompt over the
+model's token limit but under `verify.review_max_bytes` is still found only
+when the reviewer fails. PROP-048's design questions (causes 3, 4, 6 and 9)
+come after two weeks of numbers on this release.
+
 ## v0.13.1 — `daedalus update` no longer stops while it feeds git
 
 **In short.** The upgrade and the updater hand git its input in a file, never

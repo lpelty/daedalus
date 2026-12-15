@@ -684,14 +684,16 @@ id). Nothing is pushed.
 
 What already passed is not repeated (v0.12.8). When the merged tree is
 byte-identical to a tree that already passed its gates in a clean copy of a
-commit or in a promote scratch, under this `config.yaml` — trunk had not
+commit or in a promote scratch, under the config the gates and the review
+read now (v0.13.2: a comment, `promote.confirm` or the `recall`, `memory`,
+`leases` and `proposals` blocks do not count) — trunk had not
 moved and the window ran its gates after its last commit — the promotion's
 gate run is PASS by reuse and runs nothing (the block says "this exact tree
 already passed them, nothing re-ran"; the record names the run it reused).
 A window's run in a worktree with uncommitted work never counts: it can lean
 on git-ignored files the scratch does not have. When the newest review of
 exactly that tree is the window's own gate run's review — the reviewer on
-under this `config.yaml`, its verdict, reviewer call ids and file recorded in
+under that same config, its verdict, reviewer call ids and file recorded in
 that run's run.json by refute.sh — promote launches no reviewer: "Review
 STANDS — window 02's review of this exact tree, not repeated", or, for a
 refuted one, the refutation and your choice, as for any REFUTED. A review
@@ -778,8 +780,10 @@ window). `--clean` keeps a scratch whose background run is alive.
 **`promote.commits_must_be_on` (v0.12.9, optional).** A deployment whose
 changes go to a staging branch first and are checked there names it here;
 promote then refuses a window with a commit origin's branch lacks, before any
-scratch is cut, naming the commits and the push to make. Nothing else in
-Daedalus reads the branch.
+scratch is cut, naming the commits and the push to make. Since v0.13.2 a
+window's branch review is measured against `origin/<that branch>` instead of
+trunk (see "The diff is assembled per repository" below), and the refutation
+count and the findings ledger start again once reviewed work is on it.
 
 **A sibling repo (v0.13.0).** A repo named in `target.siblings` is checked out
 beside the primary at `target/<name>` and cut into every window at
@@ -1086,9 +1090,15 @@ a copy for its review alone; the copy goes when the last process reading it
 lets go, and a later question to that reviewer cuts it again for the answer.
 Each run first removes copies left by runs that were killed. A
 tree that already passed is not tested again (v0.12.8): an earlier run with
-the same tree fingerprint, the same `config.yaml` and the same `core/`, whose
-gates passed, makes the run PASS by reuse — no setup step or gate runs, and
-the record says `reused_from: <run id>`. Never a null fingerprint, a gates
+the same tree fingerprint, the same gate-relevant config and the same
+`core/`, whose gates passed, makes the run PASS by reuse — no setup step or gate runs, and
+the record says `reused_from: <run id>`. The gate-relevant config
+(v0.13.2, `gates_config_sha` in run.json) is `config.yaml` without comments,
+blank lines, the `recall`, `memory`, `leases` and `proposals` blocks and
+`promote.confirm`; any other key counts, unknown ones included. A run recorded
+before v0.13.2 is compared on the whole file, as before. A run whose gates
+passed but whose review was REFUTED or gave no verdict is reused too: running
+again costs only the review. Never a null fingerprint, a gates
 FAIL, an INVALID or unfinished run, or a run the evidence manifest does not
 list; a clean-copy run or a promotion reuses only a clean-copy or promote
 run, and a worktree run only its own window's. An optional
@@ -1121,7 +1131,7 @@ record, the pitfalls whose `applies-to: path:` matches a touched path (plus
 every pitfall with no `applies-to:`), and the diff — in that order — and is
 told the checkout's absolute path so it can read the touched files. A
 pitfall selector that crashes or is missing makes the run uncertifiable
-(FAIL), never a silent "(none)".
+(UNREVIEWED), never a silent "(none)".
 
 **The bar between a finding and a refutation.** Every finding heading
 carries three labels: a severity (HIGH, MEDIUM, LOW); its input's standing —
@@ -1134,7 +1144,7 @@ in-scope observed or plausible HIGH or MEDIUM finding refutes, and so does
 any observed HIGH; hypothetical, out-of-scope and LOW findings are listed
 for the operator ("N findings not counted … — see <review file>") and do not.
 A labelled heading missing a label, or a review with no verdict line, is
-uncertifiable (FAIL), never STANDS; a new run never falls back to the
+uncertifiable (UNREVIEWED), never STANDS; a new run never falls back to the
 reviewer's word over an unlabelled finding. A review with no labelled
 findings that promote re-reads from before this release keeps its own verdict
 line. The rubric is the audit trail, not a second verdict: a dimension scored
@@ -1154,7 +1164,12 @@ operator's three choices — another round; promote with the remaining
 findings filed as backlog rows; or skip the review with the operator's
 reason — instead of leaving the loop to the builder. The count lives in
 `state/refutations/<NN>.json` and starts again after a promote or when the
-window is released and its number taken again.
+window is released and its number taken again — and, where
+`promote.commits_must_be_on` names a staging branch (v0.13.2), once the
+commit a refuted review judged is on that branch. Only a review of a committed
+tree counts for that: a review of uncommitted work never makes the work
+staged. A run whose review gave no verdict is not a refutation and is not
+counted.
 
 **A large change is reviewed through several lenses at once.** On a large
 branch one reviewer, within its timeout, can follow only a few threads, so
@@ -1166,25 +1181,38 @@ From `verify.lens_lines` changed lines or `verify.lens_files` files (800 and
 `trust` (trust boundaries), `upgrade` (existing installs and upgrade) and
 `failure` (failure handling) — at the same time (`verify.lens_concurrency`,
 default 4), each under its own `verify.refute_timeout`. Their findings are
-merged into `<run>-review.md`: one finding per place, with the strongest
-labels any lens gave it and the lenses that found it; each lens's own review
-is kept beside it as `<run>-lens-<name>-review.md`. The verdict is computed
-from the merged findings exactly as from one review. A lens that times out,
-fails or writes an unlabelled finding fails the run as uncertifiable — a
+merged into `<run>-review.md`: one finding per place, carrying one
+reviewer's labels whole (v0.13.2) — the strongest of the reviewers' own
+findings that counts, else one that would count but for its live-only flag
+(kept as a live check), else the strongest — never a mix of two reviewers'
+labels; agreement between lenses strengthens nothing, and the lenses that
+found it are named as a note. Each lens's own review is kept beside it as
+`<run>-lens-<name>-review.md`. The verdict is computed from the merged
+findings exactly as from one review. A lens whose reviewer command fails is
+run once more on its own after `verify.refute_retry_wait` seconds (default
+20), the other lenses' reviews kept; a lens that times out, fails twice or
+writes an unlabelled finding makes the run uncertifiable (UNREVIEWED) — a
 review with a lens missing is never a STANDS. A smaller change keeps one
 reviewer: lenses cost one review each for about the same wall-clock time.
-The run says which, and why: `review: 4 lenses (criteria, trust, upgrade,
-failure) — the change is large (1210 lines in 31 files; lenses from 800 lines
-or 25 files)`.
+The run says which, why, and the ref the change was measured against:
+`review: 4 lenses (criteria, trust, upgrade, failure) — the change is large
+(1210 lines in 31 files against origin/main; lenses from 800 lines or 25
+files)`.
 
 **Every window's branch keeps a findings ledger**
 (`state/review-ledger/<NN>.json`, started again after a promote or a new
-lease, as the refutation count is). The next review of that branch is told
-the findings earlier reviews counted and asked to check them first: one
+lease, and when its reviewed work is staged, as the refutation count is). The
+next review of that branch is shown the full text of the findings earlier
+reviews counted (v0.13.2; before, one line of each) and asked to check them
+first: one
 fixed is named on a `Resolved:` line; one not fixed is reported again
 (`earlier L1` in its heading); one whose fix broke something is reported as
 `regressed L1`, which refutes whatever its labels. One it neither resolves
-nor reports again is carried into its verdict as it was. Then it hunts for
+nor reports again is carried into its verdict as it was. A finding
+recorded with no text is never shown or carried: it is marked unchecked.
+When the ledger starts again because the work is staged, findings still open
+are kept as left open. Promote's decision block lists both under "Findings
+no review settled". Then it hunts for
 new findings in what changed since the last review (its commits, from the
 commit the last review saw, and the uncommitted work), with the whole diff
 there to read around it; a rebase that rewrote the branch leaves the whole
@@ -1199,7 +1227,13 @@ promote's (v0.12.8), and the confirm checks its receipts' fingerprints
 instead of a re-render.
 
 The diff is assembled per repository: the target checkout against
-`origin/<target.branch>`, then each `target.nested` checkout against its
+`origin/<target.branch>` — or, where `promote.commits_must_be_on` names a
+staging branch (v0.13.2), against `origin/<that branch>`, which the
+primary checkout must have (without it the review cannot certify the run and
+starts no reviewer, naming the key; a nested or sibling repo tries it first and
+falls back to its usual base); the size that picks one reviewer or lenses is
+measured against the same ref, and the prompt's "Diff against" heading names
+it. Then each `target.nested` checkout against its
 origin's default branch (a sibling's review, `--repo <name>`, is of its own
 tree against its origin's default branch, with no nested section), every path prefixed with the nested relpath so the
 reviewer and the pitfall globs see target-relative paths; committed work
@@ -1207,9 +1241,9 @@ since the merge base, then uncommitted and untracked work against `HEAD`
 (through a temporary index — the real index is never touched). A nested
 repo the outer `.gitignore` hides, or one tracked as a gitlink, contributes
 its content, not a `Subproject commit` stamp. An **empty** assembled diff is
-uncertifiable (exit 2, "nothing to review"): the run FAILs rather than
-handing nothing to the reviewer — so the first, arming run of `gates.sh` on
-a clean tree records a FAIL, which still arms the stage.
+uncertifiable (exit 2, "nothing to review"): the run is UNREVIEWED rather
+than handing nothing to the reviewer — so the first, arming run of `gates.sh`
+on a clean tree records an UNREVIEWED run, which still arms the stage.
 
 `core/gates.sh` runs the review inline, and the review can take minutes.
 Invoke it with a timeout of at least the gates' own time plus
@@ -1276,7 +1310,18 @@ off, set `verify.refute: false` *and* a non-empty `verify.refute_off_reason`
 saying why — without the reason `core/gates.sh` refuses to run any gate.
 `verify.refute_model` overrides the charter's model; `verify.refute_timeout`
 (default 600 s) bounds the review, and a review that crashes, times out or
-ends without a verdict is uncertifiable and FAILs the run — never STANDS.
+ends without a verdict is uncertifiable — never STANDS. Such a run is
+`UNREVIEWED` (v0.13.2; FAIL before): its gates passed, it cannot be cited or
+promoted as reviewed, it is not counted as a refutation, and the next run on
+the same tree reuses the gates and runs only the review. The terminal and the
+state-side run.json (`no_verdict`) say why; the vault summary says only that
+the review gave no verdict. A reviewer whose own command fails (not a timeout,
+not a refusal) is run once more after `verify.refute_retry_wait` seconds
+(default 20), in branch and promote reviews alike, and a second failure quotes
+the tool's last line; so a failing review can take up to
+2 × `verify.refute_timeout` + `verify.refute_retry_wait`. A prompt over
+`verify.review_max_bytes` (default 9500000) starts no reviewer and says its
+size and the limit.
 `core/doctor.sh` also checks that `config.yaml`'s `target.branch` exists at
 the target's origin, since every branch-aware guard reads it: a branch origin
 does not have is MISSING; one that exists but is not the remote's default
