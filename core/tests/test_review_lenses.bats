@@ -106,7 +106,7 @@ staged_fixture() {
   printf '%s\n' "$output" | grep -q 'against origin/next' || { echo "$output"; return 1; }
   [ "$(count_prompts all)" -eq 1 ]
   grep -q 'marker.txt' "$STUB/prompt-all-1"
-  ! grep -q 'staged.txt' "$STUB/prompt-all-1"
+  if grep -q 'staged.txt' "$STUB/prompt-all-1"; then echo "the staged release's file is in the diff"; return 1; fi
   grep -q '^## Diff against origin/next$' "$STUB/prompt-all-1"
 }
 
