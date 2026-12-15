@@ -1033,8 +1033,9 @@ def _neither(p: Path, rev: str, to: str, paths: List[str]) -> List[str]:
         if not files:
             break
         try:
-            r = subprocess.run(ll.git_argv(p, "hash-object", *how, "--stdin-paths"),
-                               input="\n".join(files) + "\n", capture_output=True, text=True, timeout=120)
+            with ll.stdin_file("\n".join(files) + "\n") as fin:   # a file, never a pipe (a field report, 2026-12-14)
+                r = subprocess.run(ll.git_argv(p, "hash-object", *how, "--stdin-paths"),
+                                   stdin=fin, capture_output=True, text=True, timeout=120)
             got = r.stdout.split() if r.returncode == 0 else []
         except (OSError, subprocess.SubprocessError):
             got = []
@@ -1487,7 +1488,12 @@ def _pick_env(p: Path, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]
 def _git_env(p: Path, env: Dict[str, str], *args: str, inp: Optional[str] = None) -> Tuple[int, str, str]:
     import leaselib as ll
     try:
-        r = subprocess.run(ll.git_argv(p, *args), input=inp, capture_output=True, text=True, env=env, timeout=600)
+        if inp is None:
+            r = subprocess.run(ll.git_argv(p, *args), capture_output=True, text=True, env=env, timeout=600)
+        else:
+            with ll.stdin_file(inp) as fin:     # a file, never a pipe (leaselib.stdin_file: a field report, 2026-12-14)
+                r = subprocess.run(ll.git_argv(p, *args), stdin=fin, capture_output=True, text=True, env=env,
+                                   timeout=600)
     except (OSError, subprocess.SubprocessError) as e:
         return 1, "", str(e)
     return r.returncode, r.stdout, r.stderr
@@ -1900,7 +1906,8 @@ SNAP_SKIPPED = "Not copied, rebuilt from a lockfile: %s."
 # --progress: one line on stderr about this often while the copy is written (UPGRADE_TEST_PROGRESS_SECONDS, a test
 # knob, can only shorten it)
 PROGRESS_SECONDS = 10.0
-_PROGRESS: Dict[str, float] = {"on": 0, "done": 0, "total": 0, "last": 0.0}
+_PROGRESS: Dict[str, float] = {"on": 0, "done": 0, "total": 0, "last": 0.0, "phase": 0.0}
+PHASE_READING = "reading target/ to see what changed since the last copy"
 FILE_WORDS = {"untracked": "untracked file", "ignored": "ignored file", "changed": "uncommitted change to file",
               "unlisted": "file"}
 SNAP_NOTHING = ("every branch, tag, stash entry, recent commit and file it holds is still in target/ or in a window")
@@ -1923,7 +1930,11 @@ def _gb(args: List[str], inp: Optional[bytes] = None, deadline: Optional[float] 
         env_extra: Optional[Dict[str, str]] = None) -> Tuple[int, bytes, str]:
     """git <args>, bytes out. Never takes an optional lock (no index refresh): the copy changes nothing it copies.
     Under a deadline, a call that outlives it is out of time. With core.fsmonitor off (leaselib.NO_RECURSE): a monitor
-    hook that reports no change kept an uncommitted edit out of the copy (release-candidate red team 3, finding 2)."""
+    hook that reports no change kept an uncommitted edit out of the copy (release-candidate red team 3, finding 2).
+    <inp> reaches git as a file on its standard input, never through a pipe written here. Field report, 2026-12-14,
+    one deployment: daedalus update never ended — this process was blocked writing the held commits to git
+    cat-file --batch-check's standard input (a full pipe) while git was blocked writing its answers (a full pipe
+    nobody was reading yet). With a file this process only reads while git runs (leaselib.stdin_file)."""
     import leaselib as ll
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", **(env_extra or {}))
     timeout = 3600.0
@@ -1932,8 +1943,13 @@ def _gb(args: List[str], inp: Optional[bytes] = None, deadline: Optional[float] 
         if timeout <= 0:
             raise _OutOfTime()
     try:
-        r = subprocess.run(["git"] + list(ll.NO_RECURSE) + args, input=inp, capture_output=True, env=env,
-                           timeout=timeout, stdin=None if inp is not None else subprocess.DEVNULL)
+        if inp is None:
+            r = subprocess.run(["git"] + list(ll.NO_RECURSE) + args, capture_output=True, env=env,
+                               timeout=timeout, stdin=subprocess.DEVNULL)
+        else:
+            with ll.stdin_file(inp) as fin:
+                r = subprocess.run(["git"] + list(ll.NO_RECURSE) + args, capture_output=True, env=env,
+                                   timeout=timeout, stdin=fin)
     except subprocess.TimeoutExpired:
         raise _OutOfTime()
     except (OSError, subprocess.SubprocessError) as e:
@@ -2569,16 +2585,39 @@ def _scratch_clean(root: Path, name: str) -> str:
     return ", pushed: core/promote.sh %s --clean removes it" % m.group(2)
 
 
-def _progress(n: int) -> None:
-    """--progress: count <n> more bytes written, and about every PROGRESS_SECONDS say how far the copy is."""
-    if not _PROGRESS["on"]:
-        return
-    _PROGRESS["done"] += n
+def _progress_every() -> float:
     every = PROGRESS_SECONDS
     try:
         every = min(every, float(os.environ.get("UPGRADE_TEST_PROGRESS_SECONDS", every)))
     except ValueError:
         pass
+    return every
+
+
+def _progress_phase(text: str) -> None:
+    """--progress: say "safety copy: <text>" on stderr (never stdout), at most once per PROGRESS_SECONDS — what the
+    run is doing before the copy is written, when _progress has nothing to count yet. Field report, 2026-12-14,
+    one deployment: for over two minutes daedalus update printed nothing, and nothing told a run that was reading
+    target/ from one that had stopped."""
+    if not _PROGRESS["on"]:
+        return
+    now = time.monotonic()
+    if _PROGRESS["phase"] and now - _PROGRESS["phase"] < _progress_every():
+        return
+    _PROGRESS["phase"] = now
+    try:
+        sys.stderr.write("safety copy: %s\n" % text)
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def _progress(n: int) -> None:
+    """--progress: count <n> more bytes written, and about every PROGRESS_SECONDS say how far the copy is."""
+    if not _PROGRESS["on"]:
+        return
+    _PROGRESS["done"] += n
+    every = _progress_every()
     now = time.monotonic()
     if now - _PROGRESS["last"] >= every:
         _PROGRESS["last"] = now
@@ -2804,6 +2843,7 @@ def _snap_plan(root: Path, coll: List[dict], deadline: Optional[float]) -> Tuple
     held = _kept(root)
     todo = []
     for r in coll:
+        _progress_phase(PHASE_READING)
         h = held.get(r["common"])
         if h is None:
             todo.append(dict(r, basis=[]))
@@ -2826,6 +2866,7 @@ def _snap_plan(root: Path, coll: List[dict], deadline: Optional[float]) -> Tuple
         refs = [x for x in r["refs"] if x["sha"] not in h["shas"]
                 and (x["type"] != "commit" or x["kind"] == "index" or x["sha"] in new)]
         files = []
+        _progress_phase(PHASE_READING)      # before the files are hashed: the slow part of a large target/
         for f in r["files"]:
             if (_wt_at(r["worktrees"][f["w"]]), f["path"], f["size"], f["mtime_ns"], f["ctime_ns"], f["ino"]) \
                     in h["stat"]:

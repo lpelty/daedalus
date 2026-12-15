@@ -111,6 +111,19 @@ EOF
 
 upd() { python3 "$H/core/update.py" "$@" --home "$H" </dev/null; }
 
+# quiet_start — $output and $lines without the one line update says on stderr before it runs the upgrade ("running
+# the upgrade ... progress follows", v0.13.1: a field report, 2026-12-14, a silent update nobody could tell from a
+# stuck one). Every other line of both streams stays, so a test's exact comparison still holds for all the rest.
+STARTS="daedalus: running the upgrade. It first takes a safety copy of target/, which can take several minutes; progress follows."
+quiet_start() {
+  output="$(printf '%s\n' "$output" | grep -vxF "$STARTS" || true)"
+  lines=()
+  local ln
+  while IFS= read -r ln; do [ -z "$ln" ] || lines+=("$ln"); done <<EOF2
+$output
+EOF2
+}
+
 # listing — what a refusal must leave as it was: HEAD, the index, every file of the home by content (the lock
 # file aside), the status, and the checkout's own git settings
 listing() {
@@ -124,6 +137,7 @@ trunk_sha() { git -C "$1" rev-parse "refs/heads/${2:-main}"; }
 @test "update: a clean home fast-forwards to the release, runs the upgrade (--caller update --progress) and doctor, and says one line; a second run says it is up to date" {
   run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   [ "$output" = "Daedalus updated $N -> $N1; doctor OK." ] || { echo "$output"; return 1; }
   [ "$(git -C "$H" rev-parse HEAD)" = "$(trunk_sha "$R")" ]
   [ -z "$(git -C "$H" status --porcelain)" ]
@@ -139,6 +153,7 @@ trunk_sha() { git -C "$1" rev-parse "refs/heads/${2:-main}"; }
   STUB_DOCTOR_MISSING="config: target.repo" run upd update
   [ "$status" -eq 2 ] || { echo "status $status: $output"; return 1; }
   # the result leads; each finding is a later line, never appended to the first
+  quiet_start
   [ "$output" = "Daedalus updated $N -> $N1.
 Doctor: config: target.repo." ] || { echo "$output"; return 1; }
 }
@@ -147,6 +162,7 @@ Doctor: config: target.repo." ] || { echo "$output"; return 1; }
   rm -rf "$H"; deploy upstream "$R"
   run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   [ "$output" = "Daedalus updated $N -> $N1; doctor OK." ] || { echo "$output"; return 1; }
   [ "$(git -C "$H" rev-parse HEAD)" = "$(trunk_sha "$R")" ]
   # the fork: the release plus a commit of its own, cloned as origin; the release added as upstream
@@ -157,6 +173,7 @@ Doctor: config: target.repo." ] || { echo "$output"; return 1; }
   [ "$(git -C "$H" config --get branch.main.remote)" = origin ]
   run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   [ "$output" = "Daedalus updated $N -> $N1; doctor OK." ] || { echo "$output"; return 1; }
   [ "$(git -C "$H" rev-parse HEAD)" = "$(trunk_sha "$R")" ]
   [ ! -e "$H/FORK" ]
@@ -231,6 +248,7 @@ PY
   printf '\n## A journal entry\n' >> "$H/SOUL.md"
   run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   [ "$output" = "Daedalus updated $N -> $N1; doctor OK." ] || { echo "$output"; return 1; }
   grep -q '^## A journal entry$' "$H/SOUL.md"
   [ "$(git -C "$H" status --porcelain)" = " M SOUL.md" ]
@@ -240,6 +258,7 @@ PY
   : > "$B/stop"
   STUB_STOP="$B/stop" run upd update
   [ "$status" -eq 2 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   case "$output" in "Daedalus updated $N -> $N1."$'\n'"The upgrade stopped: upgrade to $N1 incomplete: "*"then run daedalus update again.") : ;; *) echo "$output"; return 1 ;; esac
   case "$output" in *"start a session"*) echo "$output"; return 1 ;; esac
   [ "$(git -C "$H" rev-parse HEAD)" = "$(trunk_sha "$R")" ]
@@ -247,6 +266,7 @@ PY
   rm "$B/stop"
   STUB_STOP="$B/stop" run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   [ "$output" = "Daedalus is up to date ($N1); doctor OK.
 The upgrade that had stopped has finished." ] || { echo "$output"; return 1; }
   [ "$(cat "$H/state/upgraded-to")" = "$N1" ]
@@ -285,7 +305,7 @@ The upgrade that had stopped has finished." ] || { echo "$output"; return 1; }
   [ ! -e "$H/state/session-s9.json" ]
   [ "$(wc -l < "$B/log/upgrade.args" | tr -d ' ')" = 1 ]
   : > "$B/go"; wait "$first"
-  [ "$(cat "$B/first.out")" = "Daedalus updated $N -> $N1; doctor OK." ] || { cat "$B/first.out"; return 1; }
+  [ "$(grep -vxF "$STARTS" "$B/first.out")" = "Daedalus updated $N -> $N1; doctor OK." ] || { cat "$B/first.out"; return 1; }
 }
 
 @test "update: the trunk is the one the remote's HEAD names (here trunk, not main), found with no refs/remotes/<r>/HEAD in the home" {
@@ -295,6 +315,7 @@ The upgrade that had stopped has finished." ] || { echo "$output"; return 1; }
   ! git -C "$H" rev-parse -q --verify refs/remotes/origin/HEAD
   run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   [ "$output" = "Daedalus updated $N -> $N1; doctor OK." ] || { echo "$output"; return 1; }
   [ "$(git -C "$H" rev-parse HEAD)" = "$(trunk_sha "$R2" trunk)" ]
 }
@@ -334,6 +355,7 @@ Daedalus is up to date ($N1)." ] || { echo "$output"; return 1; }
   H="$B/dae2"; deploy origin "$R" "$H"
   run upd update --handed-off
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   [ "$output" = "Daedalus updated $N -> $N1; doctor OK." ] || { echo "$output"; return 1; }
   [ "$(git -C "$H" rev-parse HEAD)" = "$(trunk_sha "$R")" ]
 }
@@ -368,6 +390,7 @@ FIRST_LINE='(f="$(mktemp)" && { git -C ~/daedalus fetch -q https://github.com/lp
     [ ! -e "$HOME/daedalus/core/update.py" ]
     run "$sh" -c "$here" </dev/null
     [ "$status" -eq 0 ] || { echo "$sh status $status: $output"; return 1; }
+    quiet_start
     [ "$output" = "Daedalus updated $N -> $N1; doctor OK." ] || { echo "$sh: $output"; return 1; }
     [ "$(git -C "$HOME/daedalus" rev-parse HEAD)" = "$(trunk_sha "$R3")" ]
     [ -f "$HOME/daedalus/core/update.py" ]
@@ -413,6 +436,7 @@ jq_py() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(jso
   orig="$(git -C "$H" rev-parse HEAD)"
   run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" = 3 ] || { echo "$output"; return 1; }
   stamp="$(git -C "$H" for-each-ref --format='%(refname:short)' refs/heads/local/ | sed -n 's#^local/before-update-##p')"
   [ -n "$stamp" ] || { git -C "$H" branch -a; return 1; }
@@ -825,6 +849,7 @@ print(len(u.deployment_paths(home)))'
   run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
   stamp="$(git -C "$H" for-each-ref --format='%(refname:short)' refs/heads/local/ | sed -n 's#^local/before-update-##p')"
+  quiet_start
   [ "${lines[0]}" = "Daedalus updated $N -> $N1; doctor OK." ] || { echo "$output"; return 1; }
   [ "${lines[1]}" = "Local edits moved to .claude/settings.local.json and CLAUDE.local.md; merged the release into main; this home's history is kept; backup at local/before-update-$stamp and state/update-backups/$stamp/." ] || { echo "$output"; return 1; }
   git -C "$H" merge-base --is-ancestor "$old" HEAD
@@ -852,6 +877,7 @@ print(len(u.deployment_paths(home)))'
   first="$(git -C "$H" rev-parse HEAD)"
   run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   [ "${lines[0]}" = "Daedalus updated $N1 -> $N2; doctor OK." ] || { echo "$output"; return 1; }
   git -C "$H" merge-base --is-ancestor "$first" HEAD
   [ "$(git -C "$H" log --merges --format=%s | grep -c '^daedalus update .*: merge release')" = 2 ]
@@ -866,6 +892,7 @@ print(len(u.deployment_paths(home)))'
   merges="$(git -C "$H" log --merges --oneline | wc -l)"
   run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   [ "${lines[0]}" = "Daedalus is up to date ($N1); doctor OK." ] || { echo "$output"; return 1; }
   case "${lines[1]}" in "Local edits moved to CLAUDE.local.md; the release was merged already; this home's history is kept; backup at "*) : ;; *) echo "$output"; return 1 ;; esac
   [ "$(git -C "$H" log --merges --oneline | wc -l)" = "$merges" ]
@@ -944,6 +971,7 @@ print(len(u.deployment_paths(home)))'
   git -C "$H" rm -q vault/notes/n9.md
   run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   case "${lines[0]}" in "Daedalus updated $N -> $N1; doctor OK.") : ;; *) echo "$output"; return 1 ;; esac
   printf '%s\n' "$output" | grep -qx "2 changes that were staged in this home's own files (vault/notes/n9.md, vault/notes/staged.md) are unstaged now, their files as they were; core/vault-commit.sh stages and commits them." || { echo "$output"; return 1; }
   [ "$(cat "$H/vault/notes/staged.md")" = "staged new" ]; [ ! -e "$H/vault/notes/n9.md" ]
@@ -966,6 +994,7 @@ print(len(u.deployment_paths(home)))'
   [ ! -e "$H/CLAUDE.local.md" ]; [ ! -e "$H/.claude/settings.local.json" ]
   run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   case "${lines[0]}" in "Daedalus updated $N -> $N1; doctor OK.") : ;; *) echo "$output"; return 1 ;; esac
 }
 
@@ -987,6 +1016,7 @@ print(len(u.deployment_paths(home)))'
   [ "$(git -C "$H" rev-parse HEAD)" = "$target" ]
   run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
   [ "${lines[0]}" = "Daedalus is up to date ($N1); doctor OK." ] || { echo "$output"; return 1; }
   # an error with the branch where it was says so, and never that nothing was changed
   DAEDALUS_UPDATE_TEST_RAISE=classify run upd update
@@ -1135,4 +1165,75 @@ for name in ("IN_PROGRESS",):
 print("\n".join(bad)); sys.exit(1 if bad else 0)
 PY
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+# no_pipe_git — puts a git first on PATH that refuses to be fed through a pipe: any call whose standard input is a
+# pipe is logged to $B/piped.log, says "stdin is a pipe" and exits 97; every other call is the real git (a field
+# report, 2026-12-14, one deployment: a daedalus update that never ended, upgrade.py blocked writing git's stdin
+# while git was blocked writing its stdout).
+no_pipe_git() {
+  REAL_GIT="$(command -v git)"; export REAL_GIT
+  mkdir -p "$B/nopipe"
+  cat > "$B/nopipe/git" <<'SH'
+#!/bin/bash
+if [ -p /dev/stdin ]; then
+  printf '%s\n' "$*" >> "$B/piped.log"
+  echo "stdin is a pipe" >&2
+  exit 97
+fi
+exec "$REAL_GIT" "$@"
+SH
+  chmod +x "$B/nopipe/git"; rm -f "$B/piped.log"
+}
+
+@test "Field report 2026-12-14: git is never fed through a pipe by daedalus update's own git calls — a git that refuses a pipe on stdin still gets its input" {
+  no_pipe_git
+  PATH="$B/nopipe:$PATH" run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; cat "$B/piped.log" 2>/dev/null; return 1; }
+  case "$output" in *"Daedalus updated $N -> $N1; doctor OK."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"stdin is a pipe"*) echo "$output"; return 1 ;; esac
+  [ ! -s "$B/piped.log" ] || { echo "fed through a pipe:"; cat "$B/piped.log"; return 1; }
+  [ "$(git -C "$H" rev-parse HEAD)" = "$(trunk_sha "$R")" ]
+}
+
+@test "no child is fed through input= in update.py, upgrade.py or leaselib.py" {
+  run grep -n 'input=\|communicate(input' "$REPO/core/update.py" "$REPO/core/upgrade.py" "$REPO/core/leaselib.py"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+}
+
+@test "daedalus update says the upgrade has started and that a safety copy comes first" {
+  run --separate-stderr upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  [ "$output" = "Daedalus updated $N -> $N1; doctor OK." ] || { echo "$output"; return 1; }
+  printf '%s\n' "$stderr" | grep -qxF "$STARTS" || { echo "stderr: $stderr"; return 1; }
+  run --separate-stderr upd update            # up to date: no upgrade is run, and nothing says one is
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  case "$stderr" in *"running the upgrade"*) echo "stderr: $stderr"; return 1 ;; esac
+}
+
+@test "Field report 2026-12-14: a home that took a release but whose upgrade never finished (VERSION ahead of state/upgraded-to) takes the next release, runs the upgrade and ends stamped at it" {
+  : > "$B/stop"
+  STUB_STOP="$B/stop" run upd update           # release N1 is taken; its upgrade stops, as the stuck one did
+  [ "$status" -eq 2 ] || { echo "status $status: $output"; return 1; }
+  [ "$(sed -n 1p "$H/VERSION")" = "$N1" ]; [ "$(cat "$H/state/upgraded-to")" = "$N" ]
+  [ "$(git -C "$H" rev-parse HEAD)" = "$(trunk_sha "$R")" ]
+  rm "$B/stop"
+  # the release after it is published before the home's upgrade ever finished
+  git clone -q "$R" "$B/next"
+  python3 -c 'import sys; a = open(sys.argv[1]).read().strip().split("."); a[2] = str(int(a[2]) + 1); open(sys.argv[1], "w").write(".".join(a) + "\n")' "$B/next/VERSION"
+  N2="$(sed -n 1p "$B/next/VERSION")"; printf 'A file release %s adds.\n' "$N2" > "$B/next/LATER.md"
+  git -C "$B/next" add -A; git -C "$B/next" commit -q -m "v$N2"; git -C "$B/next" tag -a "v$N2" -m "v$N2"; git -C "$B/next" push -q origin main --tags
+  run upd update
+  echo "status $status: $output"
+  [ "$status" -eq 0 ]
+  quiet_start
+  case "$output" in *"up to date"*|*"Not updated"*) return 1 ;; esac
+  case "${lines[0]}" in "Daedalus updated $N1 -> $N2; doctor OK.") : ;; *) return 1 ;; esac
+  [ "$(git -C "$H" rev-parse HEAD)" = "$(trunk_sha "$R")" ]
+  [ "$(sed -n 1p "$H/VERSION")" = "$N2" ]; [ "$(cat "$H/state/upgraded-to")" = "$N2" ]
+  [ "$(wc -l < "$B/log/upgrade.args" | tr -d ' ')" = 2 ]
+  [ "$(sed -n 2p "$B/log/upgrade.args")" = "--caller update --progress" ]
+  run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  [ "$output" = "Daedalus is up to date ($N2)." ] || { echo "$output"; return 1; }
 }

@@ -1051,6 +1051,25 @@ def git_argv(repo: Path, *args: str) -> list:
     return ["git"] + list(NO_RECURSE) + ["-C", str(repo)] + list(args)
 
 
+def stdin_file(data):
+    """<data> (bytes, or text written as UTF-8 with surrogateescape) in an anonymous temporary file, positioned at
+    its start: what a child that takes input is given as its standard input — never a pipe this process writes.
+    Field report, 2026-12-14, one deployment: daedalus update never ended — upgrade.py was blocked writing
+    git cat-file's standard input (a full pipe) while git was blocked writing its output (a full pipe nobody was
+    reading yet). With a file there is nothing for this process to write while the child runs: it only reads, so
+    no write can block it, whatever the kernel does with a pipe. The caller closes it once the child has ended (a
+    with block around the run)."""
+    fh = tempfile.TemporaryFile()
+    try:
+        fh.write(data.encode("utf-8", "surrogateescape") if isinstance(data, str) else data)
+        fh.flush()
+        fh.seek(0)
+    except BaseException:
+        fh.close()
+        raise
+    return fh
+
+
 def fetch_args(repo: Path) -> list:
     """`git fetch` of origin that changes nothing but origin's remote-tracking branches: never a tag. With the
     operator's fetch.pruneTags (or remote.origin.pruneTags, or a configured refs/tags/* refspec beside fetch.prune)
@@ -3216,14 +3235,20 @@ def _checker(src: Path, deadline: Optional[float]):
         return t
 
     def run(args: list, inp: Optional[bytes] = None, env_extra: Optional[dict] = None) -> Tuple[int, bytes]:
-        p = subprocess.Popen(git_argv(src, *args), stdin=subprocess.PIPE if inp is not None
-                             else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             env=dict(env, **(env_extra or {})), start_new_session=True)
+        # its input comes from a file, never a pipe written here (stdin_file: a field report, 2026-12-14)
+        fin = stdin_file(inp) if inp is not None else None
         try:
-            out, _ = p.communicate(input=inp, timeout=left())
-        except BaseException:
-            _kill_group(p)
-            raise
+            p = subprocess.Popen(git_argv(src, *args), stdin=fin if fin is not None else subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 env=dict(env, **(env_extra or {})), start_new_session=True)
+            try:
+                out, _ = p.communicate(timeout=left())
+            except BaseException:
+                _kill_group(p)
+                raise
+        finally:
+            if fin is not None:
+                fin.close()
         return p.returncode, out
 
     return left, run
@@ -3405,19 +3430,12 @@ def _unlike(src: Path, cands: list, run, left) -> list:
                 found.append(p)
     if not lined:
         return found
-    proc = subprocess.Popen(git_argv(src, "cat-file", "--batch"), stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0"))
-    data = b"".join(b.encode() + b"\n" for _, b, _ in lined)
-
-    def feed() -> None:
-        try:
-            proc.stdin.write(data)
-            proc.stdin.close()
-        except OSError:
-            pass
-    import threading
-    threading.Thread(target=feed, daemon=True).start()
+    # the names are read by git from a file, not fed by a thread writing a pipe while this one reads (stdin_file:
+    # a field report, 2026-12-14); git holds its own descriptor once started, so the file is closed here at once
+    with stdin_file(b"".join(b.encode() + b"\n" for _, b, _ in lined)) as fin:
+        proc = subprocess.Popen(git_argv(src, "cat-file", "--batch"), stdin=fin,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0"))
     try:
         for p, b, size in lined:
             left()

@@ -1258,3 +1258,75 @@ PY
   case "$output" in *"safety copy: "*" of "*) echo "$output"; return 1 ;; esac
   case "$output" in *"a safety copy of what is new in target/ since the copy in state/upgrade-snapshot/"*) : ;; *) echo "$output"; return 1 ;; esac
 }
+
+# no_pipe_git — puts a git first on PATH that refuses to be fed through a pipe: any call whose standard input is a
+# pipe is logged to $B/piped.log, says "stdin is a pipe" and exits 97; every other call is the real git, logged to
+# $B/calls.log (a field report, 2026-12-14, one deployment: upgrade.py blocked writing git's stdin while git was
+# blocked writing its stdout — cat-file, rev-list --stdin, mktree, update-index and hash-object are among the calls
+# the upgrade feeds).
+no_pipe_git() {
+  mkdir -p "$B/nopipe"
+  cat > "$B/nopipe/git" <<'SH'
+#!/bin/bash
+if [ -p /dev/stdin ]; then
+  printf '%s\n' "$*" >> "$B/piped.log"
+  echo "stdin is a pipe" >&2
+  exit 97
+fi
+printf '%s\n' "$*" >> "$B/calls.log"
+exec "$REAL_GIT" "$@"
+SH
+  chmod +x "$B/nopipe/git"; rm -f "$B/piped.log" "$B/calls.log"
+}
+
+@test "Field report 2026-12-14: git is never fed through a pipe by the upgrade — a git that refuses a pipe on stdin still gets its input" {
+  exec </dev/null
+  git -C "$T" checkout -q -b feat/x; printf 'x\n' > "$T/x.txt"; git -C "$T" add -A; cmt "$T" -m "in flight"
+  printf 'MY NOTES\n' > "$T/notes.md"; printf 'dirty\n' >> "$T/a.txt"
+  printf 'staged\n' > "$T/s.txt"; git -C "$T" add s.txt; printf 'and then edited\n' >> "$T/s.txt"   # commit-tree's input
+  no_pipe_git
+  PATH="$B/nopipe:$PATH" run python3 "$UP"
+  [ "$status" -eq 1 ] || { echo "status $status: $output"; return 1; }
+  case "$output" in *"a safety copy of everything in target/ is in state/upgrade-snapshot/"*"Daedalus has unfinished work"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"stdin is a pipe"*) echo "$output"; return 1 ;; esac
+  [ "$(snaps | grep -c .)" = 1 ]
+  # the second run feeds cat-file the commits the first copy holds, and rev-list the new ones
+  printf 'x2\n' >> "$T/x.txt"; git -C "$T" add -A; cmt "$T" -m "more, since the copy"; tip="$(git -C "$T" rev-parse HEAD)"
+  export PATH="$B/nopipe:$PATH"
+  up_done
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; cat "$B/piped.log" 2>/dev/null; return 1; }
+  case "$output" in *"a safety copy of what is new in target/ since the copy in state/upgrade-snapshot/"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"stdin is a pipe"*) echo "$output"; return 1 ;; esac
+  [ ! -s "$B/piped.log" ] || { echo "fed through a pipe:"; cat "$B/piped.log"; return 1; }
+  grep -qF 'cat-file --batch-check=%(objectname) %(objecttype)' "$B/calls.log"    # the call that was stuck in the field
+  grep -q 'rev-list.*--stdin' "$B/calls.log"; grep -q 'commit-tree .* -F -' "$B/calls.log"; grep -q 'update-ref --stdin' "$B/calls.log"
+  [ "$(snaps | grep -c .)" -ge 2 ] || { echo "$output"; snaps; return 1; }
+  grep -q "$tip" "$DAEDALUS_HOME/state/upgrade-snapshot/$(snaps | sed -n 2p)/manifest.json"
+}
+
+@test "no child is fed through input= in upgrade.py, update.py or leaselib.py" {
+  run grep -n 'input=\|communicate(input' "$BATS_TEST_DIRNAME/../upgrade.py" "$BATS_TEST_DIRNAME/../update.py" "$BATS_TEST_DIRNAME/../leaselib.py"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  run grep -n 'stdin=subprocess\.PIPE\|stdin\.write' "$BATS_TEST_DIRNAME/../upgrade.py" "$BATS_TEST_DIRNAME/../update.py" "$BATS_TEST_DIRNAME/../leaselib.py"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+}
+
+@test "--progress says what the upgrade is doing before the copy is written" {
+  git -C "$T" checkout -q -b feat/x; printf 'x\n' > "$T/x.txt"; git -C "$T" add -A; cmt "$T" -m "in flight"
+  head -c 3000000 /dev/urandom > "$T/big.bin"
+  UPGRADE_TEST_PROGRESS_SECONDS=0 run --separate-stderr python3 "$UP" --progress
+  printf '%s\n' "$stderr" | grep -qxF 'safety copy: reading target/ to see what changed since the last copy' || { echo "stderr: $stderr"; return 1; }
+  first="$(printf '%s\n' "$stderr" | grep -nE '^safety copy: (reading target/|[0-9]+ of [0-9]+ MB$)' | sed -n 1p)"
+  case "$first" in *"safety copy: reading target/"*) : ;; *) echo "stderr: $stderr"; return 1 ;; esac
+  printf '%s\n' "$stderr" | grep -qE '^safety copy: [0-9]+ of 3 MB$' || { echo "stderr: $stderr"; return 1; }
+  case "$output" in *"reading target/"*|*"safety copy: "*" of "*) echo "$output"; return 1 ;; esac
+  case "$output" in *"a safety copy of everything in target/ is in state/upgrade-snapshot/"*) : ;; *) echo "$output"; return 1 ;; esac
+  # a later run, with a copy already kept, says it too — and without --progress nothing is said
+  head -c 3000000 /dev/urandom > "$T/big2.bin"
+  UPGRADE_TEST_PROGRESS_SECONDS=0 run --separate-stderr python3 "$UP"
+  [ -z "$stderr" ] || { echo "stderr: $stderr"; return 1; }
+  head -c 3000000 /dev/urandom > "$T/big3.bin"
+  UPGRADE_TEST_PROGRESS_SECONDS=0 run --separate-stderr python3 "$UP" --progress
+  first="$(printf '%s\n' "$stderr" | grep -nE '^safety copy: ' | sed -n 1p)"
+  case "$first" in "1:safety copy: reading target/ to see what changed since the last copy"|*":safety copy: reading target/ to see what changed since the last copy") : ;; *) echo "stderr: $stderr"; return 1 ;; esac
+}
