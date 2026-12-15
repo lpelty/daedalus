@@ -73,6 +73,12 @@ allowed() { [ -z "$output" ]; }
   run guard 'git branch -D fix/old' "$T"; allowed
 }
 
+@test "PROP-048: the refusal of git reset --hard names git reset --keep, which is allowed" {
+  run guard 'git reset --hard HEAD~1' "$T"; denied
+  case "$output" in *'git reset --keep'*) : ;; *) echo "refusal does not name git reset --keep: $output"; return 1 ;; esac
+  run guard 'git reset --keep HEAD~1' "$T"; allowed
+}
+
 @test "writes to protected paths denied, including bash -c; target's same-named file allowed; reads allowed" {
   run guard 'sed -i "" s/a/b/ core/lib.sh'; denied
   run guard 'echo x > CLAUDE.md'; denied
