@@ -2894,13 +2894,16 @@ LEASE_GRAMMAR = ("This command runs without a prompt, so it must be typed plain,
                  "the Daedalus home: `core/lease.sh clean` or `core/lease.sh release <NN> …`, with ordinary words as "
                  "arguments.")
 _LEASE_WORD = r"[A-Za-z0-9_./=@:+,-]+"
-_LEASE_SAID = r"""--operator-said[ \t]+(?:'[^'\n]*'|"(?:[^"`\\\n$]|\$(?!\())*")"""
+# the operator's words (v0.12.2): single-quoted, anything but a single quote or a newline; double-quoted, no double
+# quote, backtick, backslash or newline, and a `$` only as a plain $NAME not followed by `[`, `{` or `(` (review
+# round 3: `${…}`, `$[…]` and zsh's `${(e)…}` built and ran a command with no `$(` in the text)
+_LEASE_SAID = r"""--operator-said[ \t]+(?:'[^'\n]*'|"(?:[^"`\\\n$]|\$[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_\[{(]))*")"""
 _LEASE_REDIRECT = r"(?:2>&1|>/dev/null|2>/dev/null)"
 # One anchored regular expression over the segment (a scanner would restate the same alternatives by hand): the
-# script and verb, arguments that are bare words or (release only, once) the quoted --operator-said value, then
-# the three literal redirects, then blanks. The counts the expression cannot say are checked after it.
-LEASE_LINE = re.compile(r"core/lease\.sh[ \t]+(?P<verb>clean|release)(?P<args>(?:[ \t]+(?:%s|%s))*)"
-                        r"(?P<redirects>(?:[ \t]+%s)*)[ \t]*" % (_LEASE_SAID, _LEASE_WORD, _LEASE_REDIRECT))
+# script and verb, bare words, then (release only) the quoted --operator-said value, with nothing after it but the
+# three literal redirects and blanks (review round 3). The counts the expression cannot say are checked after it.
+LEASE_LINE = re.compile(r"core/lease\.sh[ \t]+(?P<verb>clean|release)(?P<args>(?:[ \t]+%s)*)(?P<said>[ \t]+%s)?"
+                        r"(?P<redirects>(?:[ \t]+%s)*)[ \t]*" % (_LEASE_WORD, _LEASE_SAID, _LEASE_REDIRECT))
 LEASE_CONTINUED = re.compile(r"core/lease\.sh[ \t]*\\\n")
 
 
@@ -2923,8 +2926,8 @@ def lease_segment(cmd: str) -> str:
 
 def lease_line_ok(cmd: str, cwd: Path, g: G) -> bool:
     """The one accepted form of the two unprompted verbs: the event's cwd is the home, core/ and core/lease.sh are
-    real (no links, a regular file inside core/), and the line's first segment matches LEASE_LINE with at most one
-    --operator-said value (release only) and each redirect at most once."""
+    real (no links, a regular file inside core/), and the line's first segment matches LEASE_LINE with its
+    --operator-said value only on release and each redirect at most once."""
     home = os.path.realpath(str(g.root))
     core, script = os.path.join(home, "core"), os.path.join(home, "core", "lease.sh")
     try:
@@ -2937,8 +2940,7 @@ def lease_line_ok(cmd: str, cwd: Path, g: G) -> bool:
     m = LEASE_LINE.fullmatch(lease_segment(cmd))
     if m is None:
         return False
-    said = len(re.findall(r"--operator-said[ \t]+['\"]", m.group("args")))
-    if said > 1 or (said and m.group("verb") != "release"):
+    if m.group("said") and m.group("verb") != "release":
         return False
     redirects = re.findall(_LEASE_REDIRECT, m.group("redirects"))
     return len(redirects) == len(set(redirects))

@@ -133,6 +133,32 @@ allowed() { [ -z "$output" ]; }
   refused 'core/lease.sh clean 2>&1 2>&1'; refused "core/lease.sh clean --operator-said 'x'"
   refused "core/lease.sh release 03 --operator-said 'a' --operator-said 'b'"
   refused 'core/lease.sh release 03 --operator-said "a" x"y"'
+  # round 3: in the operator's double-quoted words only a plain $NAME expands, and nothing follows the value
+  while IFS= read -r c; do refused "$c"; done <<'LINES'
+core/lease.sh release 03 --operator-said "${Z:=a[${D:-$}(touch F)]}$[Z]"
+core/lease.sh release 03 --operator-said "${(e):-${:-$}(touch F)}"
+core/lease.sh release 02 --force --operator-said "${X:=--remove}"
+core/lease.sh release 03 --operator-said "${X:-";'$(touch F)';"}"
+core/lease.sh release 03 --operator-said "a $1"
+core/lease.sh release 03 --operator-said "cost: $5"
+core/lease.sh release 03 --operator-said "$HOME[1]"
+core/lease.sh release 03 --operator-said "${HOME}"
+core/lease.sh release 03 --operator-said "x$"
+core/lease.sh release 03 --operator-said "$ x"
+core/lease.sh release 03 --operator-said "a$?"
+core/lease.sh release 03 --operator-said "$HOME(x)"
+core/lease.sh release 03 --operator-said 'a' --force
+core/lease.sh release 03 --operator-said "a" --force
+LINES
+  # with --remove after the value the delete gate answers first (no session); refused either way
+  run guard "core/lease.sh release 03 --operator-said 'a' --remove --force"; denied
+  while IFS= read -r c; do run guard "$c"; allowed || { echo "denied: $c: $output"; return 1; }; done <<'LINES'
+core/lease.sh release 03 --operator-said "yes $HOME"
+core/lease.sh release 03 --operator-said "yes, delete $USER's window"
+core/lease.sh release 03 --operator-said 'yes $(anything) at all'
+core/lease.sh release 03 --operator-said "plain words; with | odd & characters"
+core/lease.sh release 03 --force --operator-said "yes $HOME_DIR_2" 2>&1
+LINES
   # still allowed: mentions run nothing; other verbs are untouched
   for c in 'echo core/lease.sh clean' "grep 'lease.sh clean' file" 'git log --grep "core/lease.sh clean"' 'FOO=1 core/lease.sh list'; do
     run guard "$c"; allowed || { echo "denied: $c: $output"; return 1; }
