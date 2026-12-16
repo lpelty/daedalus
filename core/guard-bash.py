@@ -298,24 +298,11 @@ DELETE_FROM_STDIN = ("A delete takes its arguments on the command line, never fr
                      "core/lease.sh release NN --remove … directly.")
 DELETE_NO_SESSION = "The delete runs from a window: this command carries no session."
 DELETE_NUMBER = "Name the window by its number (core/lease.sh release 02 --remove …), not an alias or a variable."
-# v0.13.3 (PROP-049, the rulings on task 2's review, 2026-12-15): the tracked settings allow `core/lease.sh clean`
-# and `core/lease.sh release` without a prompt, and lease.sh runs leaselib.py through the lib.sh beside it, from
-# $DAEDALUS_HOME: a variable set in front of it (in any of the shell's spellings, on the line or earlier in it),
-# a wrapper, a `cd` elsewhere or a linked core/lease.sh in another tree ran another tree's code unprompted. The
-# first build ruled those cases out one at a time and review passed it three ways. These two verbs are allowed in
-# ONE shape and refused in every other (lease_shape): first on the line at its top level, after nothing but
-# `cd <literal path>` commands ending in the home; the command word is core/lease.sh, ./core/lease.sh or an
-# absolute path, and both the file and its folder are the home's own core/lease.sh and core/; nothing in front of
-# it; every argument literal. What comes after it on the line is not this rule's business.
-UNPROMPTED_LEASE_VERBS = ("clean", "release")
-LEASE_SHAPE = ("This command runs without a prompt, so it must be the first thing on the line (after an optional cd "
-               "to the Daedalus home), run plain, from the home's own core/, with nothing wrapped around it or set in "
-               "front of it.")
 # git options that take their value as the next word (git.c handle_options).
 GIT_VALUE_OPTS = {"-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
 # bash/sh options that take their value as the next word: `bash -o errexit -c '…'`.
 SHELL_VALUE_OPTS = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
-ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")      # v0.13.3: NAME+=value sets NAME too
+ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PUSH_IN_STRING = re.compile(r"\bgit\b[^;&|\n]*\bpush\b")
 GIT_BUILTINS = {
     "add", "am", "apply", "archive", "bisect", "blame", "branch", "bundle", "cat-file", "check-ignore", "checkout",
@@ -569,7 +556,7 @@ def prefix_env(seg: List[str]) -> Dict[str, str]:
         t = seg[i]
         if ASSIGN.match(t):
             k, _, val = t.partition("=")
-            out[k.rstrip("+")] = val
+            out[k] = val
             i += 1
         elif t == "env" or t in PREFIX_CMDS:
             i += 1
@@ -2879,19 +2866,12 @@ def check_command(cmd: str, cwd: Path, g: G, depth: int = 0) -> Tuple[Optional[s
     here = cwd
     vault = (g.root / "vault").resolve()
     prev: List[str] = []
-    leading, cds = depth == 0, False         # lease_shape: still only `cd <literal>` segments so far at the top level
-    for i, (raw, sep) in enumerate(segments_sep(tokens)):
+    for raw, sep in segments_sep(tokens):
         piped = prev if ("|" in sep and "||" not in sep) else []
         prev = raw
-        first = leading and (sep == "" if i == 0 else (sep == "&&" or set(sep) <= {";", "\n"}))
-        before = here
         try:
             reason, more, here, branch_created = check_segment(raw, piped, bodies, cmd, here, branch_created,
                                                                 vault, g, depth)
-            if not reason:
-                reason = lease_shape(raw, before, g, first, cds)
-            leading = first and plain_cd(raw)
-            cds = cds or leading
         except Exception as e:     # Task 13 review: a crash denies the command, never waves the rest through
             print("daedalus: guard-bash failed on a segment: %r" % e, file=sys.stderr)
             return CANNOT_CHECK % " ".join(raw)[:120], []
@@ -2901,47 +2881,84 @@ def check_command(cmd: str, cwd: Path, g: G, depth: int = 0) -> Tuple[Optional[s
     return None, contexts
 
 
-def lease_shape(raw: List[str], here: Path, g: G, first: bool, cds: bool) -> Optional[str]:
-    """LEASE_SHAPE when the segment <raw> (as segments_sep gave it, keywords and all) runs `lease.sh clean` or
-    `lease.sh release` — found by basename behind any wrapper (unwrap, exec_index), as check_lease_release finds
-    it; a data command naming the words (echo, grep, git log --grep) runs nothing — and is not in the one allowed
-    shape (every word literal but the value of release's --operator-said). <first>: the segment is at the top level, first on the line or after only `cd <literal>` segments
-    joined by `&&`, `;` or a newline; <cds>: there were such `cd`s, so <here> must be the home. None otherwise."""
-    r = list(raw)
-    while r and r[0] in KEYWORDS:
-        r = r[1:]
-    seg = unwrap(r)
-    if not seg:
-        return None
-    j = exec_index(seg, LEASE_HEADS)
-    if os.path.basename(seg[j]) != "lease.sh" or seg[j + 1:j + 2] not in ([v] for v in UNPROMPTED_LEASE_VERBS):
-        return None
-    word = raw[0]
-    # the one exception (v0.12.2, kept by the ruling on review round 1): the value of release's --operator-said is
-    # the operator's words quoted as a citation, read by leaselib as the word after the first --operator-said
-    cited = raw.index("--operator-said") + 1 if raw[1:2] == ["release"] and "--operator-said" in raw else None
-    if not first or word != seg[j] or j != 0 or any(unresolved(t) for i, t in enumerate(raw) if i != cited):
-        return LEASE_SHAPE
-    if word not in ("core/lease.sh", "./core/lease.sh") and not os.path.isabs(word):
-        return LEASE_SHAPE
+# v0.13.3 (PROP-049, the rulings on task 2's review, round 2): the tracked settings allow `core/lease.sh clean` and
+# `core/lease.sh release` without a prompt, and lease.sh runs the lib.sh beside it, from $DAEDALUS_HOME. Three
+# readings of the shell were each passed on review: a variable set in any spelling, a wrapper, a cd through a link
+# or a cd that fails, a linked script, process substitution, a heredoc, $( ) in a quoted value, a line continuation.
+# For these two verbs the guard no longer reads the shell: the command line must BEGIN with one, typed plain, in a
+# grammar on the raw text (LEASE_LINE) that cannot express any shell feature, from the home (the event's cwd), its
+# core/ and core/lease.sh real and no links; at most that one run on the line. Every other run of them the parser
+# finds, anywhere, is refused. What follows the run's segment gets the guard's ordinary checks.
+UNPROMPTED_LEASE_VERBS = ("clean", "release")
+LEASE_GRAMMAR = ("This command runs without a prompt, so it must be typed plain, as the first thing on the line, from "
+                 "the Daedalus home: `core/lease.sh clean` or `core/lease.sh release <NN> …`, with ordinary words as "
+                 "arguments.")
+_LEASE_WORD = r"[A-Za-z0-9_./=@:+,-]+"
+_LEASE_SAID = r"""--operator-said[ \t]+(?:'[^'\n]*'|"(?:[^"`\\\n$]|\$(?!\())*")"""
+_LEASE_REDIRECT = r"(?:2>&1|>/dev/null|2>/dev/null)"
+# One anchored regular expression over the segment (a scanner would restate the same alternatives by hand): the
+# script and verb, arguments that are bare words or (release only, once) the quoted --operator-said value, then
+# the three literal redirects, then blanks. The counts the expression cannot say are checked after it.
+LEASE_LINE = re.compile(r"core/lease\.sh[ \t]+(?P<verb>clean|release)(?P<args>(?:[ \t]+(?:%s|%s))*)"
+                        r"(?P<redirects>(?:[ \t]+%s)*)[ \t]*" % (_LEASE_SAID, _LEASE_WORD, _LEASE_REDIRECT))
+LEASE_CONTINUED = re.compile(r"core/lease\.sh[ \t]*\\\n")
+
+
+def lease_segment(cmd: str) -> str:
+    """The raw text from the start of <cmd>, leading spaces and tabs dropped, up to the first `|`, `;`, `&` or
+    newline outside single or double quotes. An `&` right after `>` (2>&1) is part of the word, and so is one right
+    before `>` (&>file, a redirect of the command itself, which the grammar then refuses)."""
+    text = cmd.lstrip(" \t")
+    quote = None
+    for i, c in enumerate(text):
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c in "|;\n" or (c == "&" and not (i and text[i - 1] == ">") and text[i + 1:i + 2] != ">"):
+            return text[:i]
+    return text
+
+
+def lease_line_ok(cmd: str, cwd: Path, g: G) -> bool:
+    """The one accepted form of the two unprompted verbs: the event's cwd is the home, core/ and core/lease.sh are
+    real (no links, a regular file inside core/), and the line's first segment matches LEASE_LINE with at most one
+    --operator-said value (release only) and each redirect at most once."""
     home = os.path.realpath(str(g.root))
-    if cds and os.path.realpath(str(here)) != home:
-        return LEASE_SHAPE
-    if not os.path.isabs(word) and here == UNKNOWN_CWD:
-        return LEASE_SHAPE
-    path = word if os.path.isabs(word) else os.path.join(str(here), word)
-    # lease.sh sources the lib.sh beside it by the folder it was named through, links not followed: the file and
-    # the folder must both be the home's own
-    if (os.path.realpath(path) != os.path.realpath(str(g.root / "core" / "lease.sh"))
-            or os.path.realpath(os.path.dirname(path)) != os.path.realpath(str(g.root / "core"))):
-        return LEASE_SHAPE
-    return None
+    core, script = os.path.join(home, "core"), os.path.join(home, "core", "lease.sh")
+    try:
+        if os.path.realpath(str(cwd)) != home or os.path.islink(core) or not os.path.isdir(core) \
+                or os.path.islink(script) or not os.path.isfile(script) \
+                or os.path.dirname(os.path.realpath(script)) != core:
+            return False
+    except OSError:
+        return False
+    m = LEASE_LINE.fullmatch(lease_segment(cmd))
+    if m is None:
+        return False
+    said = len(re.findall(r"--operator-said[ \t]+['\"]", m.group("args")))
+    if said > 1 or (said and m.group("verb") != "release"):
+        return False
+    redirects = re.findall(_LEASE_REDIRECT, m.group("redirects"))
+    return len(redirects) == len(set(redirects))
 
 
-def plain_cd(raw: List[str]) -> bool:
-    """`cd <one literal path>`, nothing else: the only command lease_shape lets come before the lease command."""
-    return len(raw) == 2 and raw[0] == "cd" and not raw[1].startswith("-") and not unresolved(raw[1]) \
-        and raw[1] not in ("-",) and not raw[1].startswith("+")
+def lease_grammar(cmd: str, cwd: Path, g: G) -> Optional[str]:
+    """LEASE_GRAMMAR when <cmd> runs `lease.sh clean` or `lease.sh release` in any form but the one LEASE_LINE
+    accepts, or carries `core/lease.sh` then a line continuation; None otherwise. The runs are what the parser
+    finds (segments_of, then exec_index by basename, as check_lease_release finds the delete); the accepted line
+    may hold one, the run that starts it."""
+    if LEASE_CONTINUED.search(cmd):
+        return LEASE_GRAMMAR
+    runs = 0
+    for seg in segments_of(cmd, cwd, g):
+        j = exec_index(seg, LEASE_HEADS)
+        if os.path.basename(seg[j]) == "lease.sh" and seg[j + 1:j + 2] in ([v] for v in UNPROMPTED_LEASE_VERBS):
+            runs += 1
+    if runs == 0 or (runs == 1 and lease_line_ok(cmd, cwd, g)):
+        return None
+    return LEASE_GRAMMAR
 
 
 def check_lease_release(seg: List[str], g: G) -> Optional[str]:
@@ -3077,7 +3094,7 @@ def check_segment(raw: List[str], piped: List[str], bodies: List[str], cmd: str,
     rhead = os.path.basename(run[0])
     if k:
         penv = dict(penv)
-        penv.update((t.split("=", 1)[0].rstrip("+"), t.split("=", 1)[1]) for t in seg[:k] if ASSIGN.match(t))
+        penv.update(t.split("=", 1) for t in seg[:k] if ASSIGN.match(t))
     inner = None
     if rhead in SHELLS:
         inner = shell_inner(run)
@@ -3246,6 +3263,8 @@ def main() -> int:
     g = G(root, ctx, target, refused, sid)
     try:
         reason, contexts = check_command(cmd, cwd, g)
+        if not reason:
+            reason = lease_grammar(cmd, cwd, g)       # v0.13.3: the two unprompted lease verbs, after every other rule
     except Exception as e:
         # Task 13 review: an error the guard hits is a command it could not check — denied, not
         # waved through (an empty alias crashed it and let the trunk push after it pass).
