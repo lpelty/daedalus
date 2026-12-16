@@ -33,7 +33,7 @@ import tempfile
 import time
 import unicodedata
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verifylib as v  # noqa: E402
@@ -4423,6 +4423,38 @@ CLEAN_NOT_IN_TREE = "it is not inside a window's worktree (worktrees/<NN>/<repo>
 CLEAN_HELD = "window %s holds that; only it may clean it"
 CLEAN_IN_GIT = "it is inside a git folder"
 CLEAN_SCRATCH_REPO = "worktrees/%s/scratch is a git checkout, not a scratch folder"
+
+# The window route's three outcomes for a folder it finds and does not delete (task review, round 4, the ruling on
+# its fix: read to the letter, "whatever it cannot clean is a failure" made a folder git tracks files in — which is
+# simply not build output — a failure of every automatic cleanup). THIS is the one place a reason is sorted: a
+# reason is a _Why carrying its outcome, a reason written anywhere else as a plain string could not be cleaned, and
+# no caller reads a reason's words.
+CLEAN_NOT_CANDIDATE = "not a candidate"     # git tracks something at or under it: not build output, reported nowhere
+CLEAN_KEPT_BY_RULE = "kept by rule"         # expected and stable: the caller may mention it once
+CLEAN_COULD_NOT = "could not be cleaned"    # a failure: too deep, unreadable, another volume, changed, an OS error
+
+
+class _Why(str):
+    """A refusal reason that knows its outcome; `%` keeps it."""
+    outcome = CLEAN_COULD_NOT
+
+    def __new__(cls, text: str, outcome: str = CLEAN_COULD_NOT) -> "_Why":
+        self = str.__new__(cls, text)
+        self.outcome = outcome
+        return self
+
+    def __mod__(self, args: object) -> "_Why":
+        return _Why(str.__mod__(self, args), self.outcome)
+
+
+CLEAN_TRACKED = _Why("git tracks files in it; that is work, not build output", CLEAN_NOT_CANDIDATE)
+CLEAN_OWN_REPO = _Why("it is a git repository of its own, not build output", CLEAN_KEPT_BY_RULE)
+CLEAN_WORKTREE_ELSEWHERE = _Why("it holds a git worktree whose repository is elsewhere (%s)", CLEAN_KEPT_BY_RULE)
+CLEAN_ODD_GIT = _Why("it holds a .git that is not a file or a folder (%s)", CLEAN_KEPT_BY_RULE)
+
+
+def _outcome(why: object) -> str:
+    return getattr(why, "outcome", CLEAN_COULD_NOT)
 CLEAN_USAGE = "usage: core/lease.sh clean [--dry-run] [PATH ...]"
 CLEAN_VISITOR = ("This is a direct-call session (a visitor), and a visiting session cannot clean anything in this "
                  "home; the window's own session or the operator can run `core/lease.sh clean`.")
@@ -4430,18 +4462,24 @@ CLEAN_NO_WINDOW = ("This session holds no window, so there is nothing of its own
                    "(core/lease.sh clean PATH ...).")
 
 
-class CleanFailed(Refused):
-    """clean_window removed what it could and something it found stayed: the sentence names each such path with
-    its reason. scratch_bytes and build_bytes are what did go; failed is the paths, reasons the same paths each
-    with its reason, in the order they were met."""
+class CleanResult(NamedTuple):
+    """What clean_window did: the bytes that went, and the folders kept by rule, each (path, reason)."""
+    scratch_bytes: int
+    build_bytes: int
+    kept: List[Tuple[str, str]]
 
-    def __init__(self, msg: str, scratch_bytes: int, build_bytes: int, failed: list,
-                 reasons: Optional[list] = None) -> None:
+
+class CleanFailed(Refused):
+    """clean_window removed what it could and something it found could not be cleaned: the sentence names each
+    such path with its reason. scratch_bytes and build_bytes are what did go; kept is the folders kept by rule and
+    failed the ones that could not be cleaned, each a list of (path, reason) in the order they were met."""
+
+    def __init__(self, msg: str, scratch_bytes: int, build_bytes: int, kept: list, failed: list) -> None:
         Refused.__init__(self, msg)
         self.scratch_bytes = scratch_bytes
         self.build_bytes = build_bytes
+        self.kept = kept
         self.failed = failed
-        self.reasons = reasons if reasons is not None else []
 
 
 # round 4: the code points an HFS+ disk ignores in a name (git's own list, for the same reason): there `.g<U+200C>it`
@@ -4589,7 +4627,7 @@ def _in_git_folder(base: Path, real: Path) -> bool:
     return any(_is_git_marker(p) for p in parts)
 
 
-def _clean_git(repo: Path, *args: str) -> Tuple[int, str, str]:
+def _clean_git(repo: Path, *args: str, timeout: float = CLEAN_GIT_SECS) -> Tuple[int, str, str]:
     """git for the cleaner's tracked check: (exit code, stdout, stderr). Every variable whose name starts with GIT_ is
     removed, and the call names its repository with -C (task review, round 1): with GIT_INDEX_FILE or GIT_DIR
     inherited from the caller, git read another index or another repository, answered "nothing tracked here", and
@@ -4599,7 +4637,7 @@ def _clean_git(repo: Path, *args: str) -> Tuple[int, str, str]:
     env = {k: val for k, val in os.environ.items() if not k.startswith("GIT_")}
     try:
         r = subprocess.run(git_argv(repo, *args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, env=env, timeout=CLEAN_GIT_SECS)
+                           stderr=subprocess.PIPE, env=env, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return 127, "", ""
     return (r.returncode, r.stdout.decode("utf-8", "surrogateescape"),
@@ -4626,7 +4664,8 @@ class _TrackedIndex:
     the whole index is read once and matched here. A checkout git cannot read keeps every candidate in it, with
     the reason."""
 
-    def __init__(self) -> None:
+    def __init__(self, git_secs: float = CLEAN_GIT_SECS) -> None:
+        self.git_secs = git_secs            # the limit on each git call (clean_window's git_secs)
         self.read: Dict[str, Tuple[Optional[set], str]] = {}
         self.marked: Dict[str, Optional[bool]] = {}
 
@@ -4646,8 +4685,7 @@ class _TrackedIndex:
                 self.marked[key] = None
         return self.marked[key]
 
-    @staticmethod
-    def _read(checkout: Path) -> Tuple[Optional[set], str]:
+    def _read(self, checkout: Path) -> Tuple[Optional[set], str]:
         """A path counts as tracked when it is in the index OR in HEAD's tree (round 2, ruling 2: a checkout with
         no index file was judged untracked — ls-files exits 0 listing nothing — and a .build holding a committed
         file showed "would delete"). One rev-parse answers the toplevel and HEAD's tree.
@@ -4662,7 +4700,7 @@ class _TrackedIndex:
         That knowingly keeps build output in a checkout on an orphan branch with no commit yet while other refs
         exist: the safe side."""
         cannot: Tuple[Optional[set], str] = (None, "git could not say whether it tracks anything here")
-        code, out, _ = _clean_git(checkout, "rev-parse", "--show-toplevel", "--verify", "-q", "HEAD^{tree}")
+        code, out, _ = _clean_git(checkout, "rev-parse", "--show-toplevel", "--verify", "-q", "HEAD^{tree}", timeout=self.git_secs)
         lines = out.splitlines()
         if code not in (0, 1) or not lines or not lines[0].strip():
             return cannot
@@ -4672,19 +4710,19 @@ class _TrackedIndex:
         if not tree:
             if code == 0:
                 return cannot
-            scode, sout, _ = _clean_git(checkout, "symbolic-ref", "-q", "HEAD")
+            scode, sout, _ = _clean_git(checkout, "symbolic-ref", "-q", "HEAD", timeout=self.git_secs)
             if scode != 0 or not sout.strip():
                 return cannot
-            fcode, fout, ferr = _clean_git(checkout, "for-each-ref", "--count=1")
+            fcode, fout, ferr = _clean_git(checkout, "for-each-ref", "--count=1", timeout=self.git_secs)
             if fcode != 0 or fout or ferr:
                 return cannot
         listings = []
-        code, out, _ = _clean_git(checkout, "ls-files", "-z")
+        code, out, _ = _clean_git(checkout, "ls-files", "-z", timeout=self.git_secs)
         if code != 0:
             return cannot
         listings.append(out)
         if tree:
-            code, out, _ = _clean_git(checkout, "ls-tree", "-r", "-z", "--name-only", tree)
+            code, out, _ = _clean_git(checkout, "ls-tree", "-r", "-z", "--name-only", tree, timeout=self.git_secs)
             if code != 0:
                 return cannot
             listings.append(out)
@@ -4717,7 +4755,7 @@ class _TrackedIndex:
             if prefixes is None:
                 return why
             if _path_key(cand.relative_to(co).as_posix()) in prefixes:
-                return "git tracks files in it; that is work, not build output"
+                return CLEAN_TRACKED
         return None
 
 
@@ -4931,11 +4969,6 @@ def _foreign_seam() -> Optional[str]:
 
 CLEAN_MAX_DEPTH = 200
 CLEAN_TOO_DEEP = "it is nested too deeply to check (more than %d levels)" % CLEAN_MAX_DEPTH
-CLEAN_OWN_REPO = "it is a git repository of its own, not build output"
-CLEAN_WORKTREE_ELSEWHERE = "it holds a git worktree whose repository is elsewhere (%s)"
-
-
-CLEAN_ODD_GIT = "it holds a .git that is not a file or a folder (%s)"
 
 
 def _gitdir_inside(fd: int, name: str, seen: os.stat_result, folder: Path, top: Path) -> bool:
@@ -5377,7 +5410,7 @@ def _clean_one(real: Path, seen: Optional[os.stat_result], dry: bool, lines: lis
             finally:
                 os.close(pfd)
         except Refused as e:
-            return refused(str(e))
+            return refused(e.args[0] if e.args else str(e))
         except _UNEXPECTED as e:
             return failed(_err_words(e), "Nothing was deleted for it.")
         if why:
@@ -5389,7 +5422,7 @@ def _clean_one(real: Path, seen: Optional[os.stat_result], dry: bool, lines: lis
     try:
         qname, ngit = q.take(real, seen, build=build)
     except Refused as e:
-        return refused(str(e))
+        return refused(e.args[0] if e.args else str(e))
     except _UNEXPECTED as e:
         # round 3: take renames in one step, last of all, or not at all — when it fails nothing has moved
         return failed(_err_words(e), "Nothing was moved.")
@@ -5481,9 +5514,10 @@ def _window_build_output(win: Path, names: List[str]) -> Tuple[List[Path], List[
     return sorted(found), sorted(kept)
 
 
-def _clean_window(root: Path, nn: str, dry: bool) -> Tuple[List[str], int, int, List[Tuple[str, str]]]:
-    """(lines, scratch bytes, build bytes, and everything the window route found and did not clean — each path
-    with its reason, whether its check refused it or its delete failed)."""
+def _clean_window(root: Path, nn: str, dry: bool,
+                  git_secs: float = CLEAN_GIT_SECS) -> Tuple[List[str], int, int, List[Tuple[str, str]]]:
+    """(lines, scratch bytes, build bytes, and everything the window route found and did not delete — each path
+    with its reason, whether its check refused it or its delete failed; _outcome sorts a reason)."""
     names = build_output_names(root)
     base = root.resolve()
     win = base / "worktrees" / nn
@@ -5537,7 +5571,7 @@ def _clean_window(root: Path, nn: str, dry: bool) -> Tuple[List[str], int, int, 
         refuse(win, CLEAN_SYMLINK)
     if what != "dir":
         return lines, 0, 0, kept
-    index = _TrackedIndex()
+    index = _TrackedIndex(git_secs)
     q = _Quarantine(base)
     try:
         sd = win / "scratch"
@@ -5566,24 +5600,31 @@ def _clean_window(root: Path, nn: str, dry: bool) -> Tuple[List[str], int, int, 
     return lines, sbytes, bbytes, kept
 
 
-def clean_window(root: Path, nn: str, dry: bool = False) -> Tuple[int, int]:
+def clean_window(root: Path, nn: str, dry: bool = False, git_secs: float = CLEAN_GIT_SECS) -> CleanResult:
     """Empty window <nn>'s scratch folder (the folder itself stays; a link in it goes as a link) and delete every
-    build-output folder in its checkouts that the cleaner's checks pass: (scratch bytes, build bytes), measured in
-    the quarantine after the rename. Git runs at most four times per checkout, however many folders it holds.
-    Raises CleanFailed — after doing everything else — when ANYTHING it found was not cleaned, for any reason,
-    with each path and its reason (round 4: a folder too deep to search, a link carrying a build-output name and
-    every folder a check refused were lines this function threw away, and it returned (0, 0) as if there had been
-    nothing; a folder git tracks files in is reported too, with that reason — the caller says it, it is not for
-    the caller to guess). Raises Refused when the config cannot be read. No owner check (the caller decides whose
-    window it is) and NO LOCK: the sweep calls it holding LOCK_EX, as it calls clear_swept_trees_locked; it reads
-    no lease file and never calls lock(), resolve() or lib.sh target_path (build_output_names runs lib.sh cfg,
-    which reads config.yaml alone). Deletes in place, through open folders: a caller inside a hook's time budget
-    uses quarantine() and deletes later."""
-    _, sbytes, bbytes, kept = _clean_window(root, nn, dry)
-    if kept:
-        raise CleanFailed("could not remove %s" % "; ".join("%s (%s)" % (p, why) for p, why in kept),
-                          sbytes, bbytes, [p for p, _ in kept], kept)
-    return sbytes, bbytes
+    build-output folder in its checkouts that the cleaner's checks pass: CleanResult(scratch_bytes, build_bytes,
+    kept), the bytes measured in the quarantine after the rename. Git runs at most four times per checkout, however
+    many folders it holds, each call limited to <git_secs> seconds (CLEAN_GIT_SECS by default; a caller holding
+    the lease lock passes a shorter one). A folder it finds and does not delete has one of three outcomes, sorted
+    in one place (_Why, beside the reason strings):
+    - not a candidate — git tracks something at or under it: it is not build output, and it is reported nowhere;
+    - kept by rule — it is a git repository of its own, it holds a git worktree whose repository is elsewhere, or
+      it holds a .git that is not a file or a folder: expected and stable, returned in `kept` as (path, reason);
+    - could not be cleaned — everything else (too deep, unreadable, on another volume, a link, changed between
+      the check and the delete, git could not say, any OS error): raises CleanFailed — after doing everything
+      else — carrying scratch_bytes, build_bytes, kept and failed, the last two lists of (path, reason).
+    Raises Refused when the config cannot be read. No owner check (the caller decides whose window it is) and NO
+    LOCK: the sweep calls it holding LOCK_EX, as it calls clear_swept_trees_locked; it reads no lease file and
+    never calls lock(), resolve() or lib.sh target_path (build_output_names runs lib.sh cfg, which reads
+    config.yaml alone). Deletes in place, through open folders: a caller inside a hook's time budget uses
+    quarantine() and deletes later."""
+    _, sbytes, bbytes, notes = _clean_window(root, nn, dry, git_secs)
+    kept = [(p, str(why)) for p, why in notes if _outcome(why) == CLEAN_KEPT_BY_RULE]
+    failed = [(p, str(why)) for p, why in notes if _outcome(why) == CLEAN_COULD_NOT]
+    if failed:
+        raise CleanFailed("could not remove %s" % "; ".join("%s (%s)" % pw for pw in failed),
+                          sbytes, bbytes, kept, failed)
+    return CleanResult(sbytes, bbytes, kept)
 
 
 def clean_cli(root: Path, args: List[str]) -> int:

@@ -2866,10 +2866,11 @@ import leaselib as L
 signal.alarm(20)
 root = Path(sys.argv[1])
 with L.lock(root):
-    print(L.clean_window(root, "03"))
+    r = L.clean_window(root, "03")
+    print(r.scratch_bytes, r.build_bytes, r.kept)
 PY
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  case "$output" in "("[1-9]*", "[1-9]*")") : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in [1-9]*" "[1-9]*" []") : ;; *) echo "$output"; return 1 ;; esac
   [ -d "$H/worktrees/03/scratch" ]; [ -z "$(ls -A "$H/worktrees/03/scratch")" ]; [ ! -e "$H/worktrees/03/thing/.build" ]
 }
 
@@ -3575,7 +3576,7 @@ PY
   [ "$output" = "[] []" ] || { echo "$output"; return 1; }
 }
 
-@test "round 4: whatever the window route finds and cannot clean reaches the caller through CleanFailed with its reason — a folder too deep to search, a link, a tracked folder, a folder that cannot be read" {
+@test "round 4: whatever the window route finds and could not clean reaches the caller through CleanFailed with its reason — a folder too deep to search, a link, a folder that cannot be read; a tracked folder is not reported" {
   clean_home
   W="$H/worktrees/01/thing"; S="$H/worktrees/01/scratch"
   mkdir -p "$W/a"; ( cd "$W/a" && for i in $(seq 1 205); do mkdir a && cd a; done && mkdir __pycache__ && printf 'c\n' > __pycache__/c.pyc )
@@ -3595,16 +3596,17 @@ try:
 except L.CleanFailed as e:
     print("CleanFailed:", e)
     print("bytes", e.scratch_bytes > 1900000, e.build_bytes > 900000)
-    for p in e.failed:
+    for p, why in e.failed:
         print("failed", p)
+    print("kept", e.kept)
 PY
   [ -z "$locked" ] || chmod 755 "$locked"
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   case "$output" in "CleanFailed: could not remove "*) : ;; *) echo "$output"; return 1 ;; esac
   case "$output" in *"$W/a/a/a/"*" (it is nested too deeply to check (more than 200 levels))"*) : ;; *) echo "$output"; return 1 ;; esac
   case "$output" in *"$W/.pytest_cache (it is a symlink; remove links by hand)"*) : ;; *) echo "$output"; return 1 ;; esac
-  case "$output" in *"$W/__pycache__ (git tracks files in it; that is work, not build output)"*) : ;; *) echo "$output"; return 1 ;; esac
-  case "$output" in *"bytes True True"*"failed $W/.pytest_cache"*"failed $W/__pycache__"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"git tracks files in it"*|*"$W/__pycache__"*) echo "the tracked folder was reported: $output"; return 1 ;; *) : ;; esac
+  case "$output" in *"bytes True True"*"failed $W/.pytest_cache"*"kept []"*) : ;; *) echo "$output"; return 1 ;; esac
   if [ -n "$locked" ]; then
     case "$output" in *"$locked (it could not be read ("*"failed $locked"*) : ;; *) echo "$output"; return 1 ;; esac
   fi
@@ -3746,4 +3748,51 @@ PY
   case "$output" in *"returned"*|*"CleanFailed"*) echo "$output"; return 1 ;; *) : ;; esac
   [ "$(printf '%s\n' "$output" | grep -c 'refused: config leases.build_output could not be read')" -eq 2 ] || { echo "$output"; return 1; }
   [ -f "$H/worktrees/03/thing/.build/o" ]; [ -f "$H/worktrees/03/scratch/copy/big" ]
+}
+
+@test "round 4 ruling: the window route sorts what it does not delete in one place — a tracked .build is reported nowhere, a .build that is its own repository is kept by rule, a too-deep __pycache__ could not be cleaned" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  printf 't\n' > "$W/.build/t"; git -C "$W" add -f .build/t
+  git init -q "$W/sub/.build"
+  run python3 - "$H" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+r = L.clean_window(root, "01", git_secs=30)
+print("result", r.scratch_bytes > 1900000, r.build_bytes > 0, r.kept, tuple(r) == (r.scratch_bytes, r.build_bytes, r.kept))
+print([L._outcome(w) for w in (L.CLEAN_TRACKED, L.CLEAN_OWN_REPO, L.CLEAN_WORKTREE_ELSEWHERE % "wt", L.CLEAN_ODD_GIT % "d/.git", L.CLEAN_TOO_DEEP, "anything else")])
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(printf '%s\n' "$output" | sed -n 1p)" = "result True True [('$W/sub/.build', 'it is a git repository of its own, not build output')] True" ] || { echo "$output"; return 1; }
+  [ "$(printf '%s\n' "$output" | sed -n 2p)" = "['not a candidate', 'kept by rule', 'kept by rule', 'kept by rule', 'could not be cleaned', 'could not be cleaned']" ] || { echo "$output"; return 1; }
+  [ -f "$W/.build/t" ]; [ -d "$W/sub/.build/.git" ]; [ ! -e "$W/sub/__pycache__" ]
+  # with a failure beside them: raised, the three sorted into nothing, kept and failed
+  mkdir -p "$H/worktrees/01/scratch/again" "$W/sub/__pycache__"; head -c 100000 /dev/zero > "$W/sub/__pycache__/m.pyc"
+  mkdir -p "$W/a"; ( cd "$W/a" && for i in $(seq 1 205); do mkdir a && cd a; done && mkdir __pycache__ && printf 'c\n' > __pycache__/c.pyc )
+  run python3 - "$H" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+try:
+    print("returned", L.clean_window(root, "01"))
+except L.CleanFailed as e:
+    print("CleanFailed:", e)
+    print("kept", e.kept)
+    print("failed", len(e.failed), [why for _, why in e.failed], hasattr(e, "reasons"))
+    print("bytes", e.scratch_bytes >= 0, e.build_bytes > 0)
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in "CleanFailed: could not remove $W/a/a/a/"*" (it is nested too deeply to check (more than 200 levels))"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"git tracks files in it"*|*"$W/.build "*) echo "the tracked folder was reported: $output"; return 1 ;; *) : ;; esac
+  case "$output" in *"kept [('$W/sub/.build', 'it is a git repository of its own, not build output')]"*"failed 1 ['it is nested too deeply to check (more than 200 levels)'] False"*"bytes True True"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$W/.build/t" ]; [ -d "$W/sub/.build/.git" ]; [ ! -e "$H/worktrees/01/scratch/again" ]; [ ! -e "$W/sub/__pycache__" ]
+  # the explicit-path route is unchanged: every path the operator named gets its line
+  run CA "$W/.build" "$W/sub/.build"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $W/.build: git tracks files in it; that is work, not build output."*"refused: $W/sub/.build: it is a git repository of its own, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
 }
