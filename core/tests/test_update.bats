@@ -149,6 +149,17 @@ trunk_sha() { git -C "$1" rev-parse "refs/heads/${2:-main}"; }
   [ "$(wc -l < "$B/log/upgrade.args" | tr -d ' ')" = 1 ]
 }
 
+@test "update: a file in .claude/scratch (a session's scratch when it holds no window, v0.13.3) is ignored by the home's git, is no local change, and survives the update" {
+  mkdir -p "$H/.claude/scratch/copy"; printf 'trial\n' > "$H/.claude/scratch/copy/out.txt"
+  [ -z "$(git -C "$H" status --porcelain)" ] || { git -C "$H" status --porcelain; return 1; }
+  run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
+  [ "$output" = "Daedalus updated $N -> $N1; doctor OK." ] || { echo "$output"; return 1; }
+  [ "$(cat "$H/.claude/scratch/copy/out.txt")" = "trial" ]
+  [ -z "$(git -C "$H" status --porcelain)" ]
+}
+
 @test "update: doctor naming something ends the line with it, one sentence each, exit 2" {
   STUB_DOCTOR_MISSING="config: target.repo" run upd update
   [ "$status" -eq 2 ] || { echo "status $status: $output"; return 1; }

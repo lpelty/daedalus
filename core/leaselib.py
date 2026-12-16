@@ -5478,6 +5478,24 @@ def _clean_one(real: Path, seen: Optional[os.stat_result], dry: bool, lines: lis
     return n, True
 
 
+def _empty_scratch_tmp(tmp: Path, dry: bool, lines: list, q: "_Quarantine") -> Tuple[int, bool]:
+    """`clean <window>/scratch/tmp`: each entry in it goes as _clean_one takes it, the folder stays (SCRATCH_TMP),
+    and one line says so. (bytes, False when an entry was refused or failed or tmp could not be listed)."""
+    try:
+        entries = sorted(tmp.iterdir())
+    except OSError as e:
+        lines.append("failed: %s: it could not be read (%s). Nothing was moved." % (tmp, _err_words(e)))
+        return 0, False
+    total, good = 0, True
+    for p in entries:
+        n, ok = _clean_one(p, _lstat(p), dry, lines, q)
+        total += n
+        good = good and ok
+    lines.append("%s: %s (%s); the folder stays, it is the session's temporary directory."
+                 % ("would empty" if dry else "emptied", tmp, size_words(total)))
+    return total, good
+
+
 def clean_paths(root: Path, mine: Optional[str], raws: List[str], dry: bool) -> Tuple[List[str], int, int]:
     """`core/lease.sh clean PATH ...`: (one line per path, bytes freed — or that would be, on a dry run — and the
     exit status: 0 when every path went, 1 when one was refused or failed). Never under the lock. A path whose
@@ -5499,7 +5517,10 @@ def clean_paths(root: Path, mine: Optional[str], raws: List[str], dry: bool) -> 
                 lines.append(_refused_line(raw, why))
                 status = 1
                 continue
-            n, ok = _clean_one(real, seen, dry, lines, q)
+            if _is_scratch_tmp(real, seen):
+                n, ok = _empty_scratch_tmp(real, dry, lines, q)
+            else:
+                n, ok = _clean_one(real, seen, dry, lines, q)
             freed += n
             if not ok:
                 status = 1
@@ -5551,6 +5572,35 @@ def _window_build_output(win: Path, names: List[str]) -> Tuple[List[Path], List[
             else:
                 stack.append((p, depth + 1))
     return sorted(found), sorted(kept)
+
+
+# v0.13.3, the ruling on task 2's review: `daedalus start --window NN` points the session's TMPDIR at
+# worktrees/<NN>/scratch/tmp, and `clean` deleted that folder with the rest of the scratch, so a session's TMPDIR
+# disappeared under it. The folder named tmp directly inside a window's scratch folder is emptied and kept, on both
+# routes; one that is not a plain folder (a link, a file) is an entry like any other. An empty tmp is nothing to
+# remove. The rule is here, where a scratch folder's entries are listed, and nowhere else.
+SCRATCH_TMP = "tmp"
+
+
+def _is_scratch_tmp(p: Path, seen: Optional[os.stat_result]) -> bool:
+    """<p> (a real path) is worktrees/<NN>/scratch/tmp and <seen>, its lstat, says a plain folder."""
+    parts = p.parts
+    return (len(parts) >= 4 and parts[-1] == SCRATCH_TMP and parts[-2] == "scratch" and valid_id(parts[-3])
+            and parts[-4] == "worktrees" and seen is not None and stat.S_ISDIR(seen.st_mode))
+
+
+def _scratch_entries(sd: Path) -> Tuple[List[Path], List[Path]]:
+    """(the scratch folder's own entries, as the git-marker check reads them; the entries to clean: those, with a
+    plain tmp/ replaced by what is in it — the folder itself stays). Raises OSError when a folder cannot be
+    listed."""
+    top = sorted(sd.iterdir())
+    out: List[Path] = []
+    for p in top:
+        if p.name == SCRATCH_TMP and _is_scratch_tmp(p, _lstat(p)):
+            out.extend(sorted(p.iterdir()))
+        else:
+            out.append(p)
+    return top, out
 
 
 def _clean_window(root: Path, nn: str, dry: bool,
@@ -5630,8 +5680,8 @@ def _clean_window(root: Path, nn: str, dry: bool,
             refuse(sd, CLEAN_SYMLINK)
         elif what == "dir":
             try:
-                scratch = sorted(sd.iterdir())
-                if any(_is_git_marker(p.name) for p in scratch):
+                top, scratch = _scratch_entries(sd)
+                if any(_is_git_marker(p.name) for p in top):
                     refuse(sd, CLEAN_SCRATCH_REPO % nn)
                     scratch = []
             except OSError as e:

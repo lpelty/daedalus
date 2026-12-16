@@ -2897,7 +2897,8 @@ CA() { CLAUDE_CODE_SESSION_ID=sA bash "$DAEDALUS_HOME/core/lease.sh" clean "$@";
   case "$output" in *"deleted: $W/.build (1.0 MB)"*) : ;; *) echo "$output"; return 1 ;; esac
   case "$output" in *"deleted: $W/sub/__pycache__ ("*) : ;; *) echo "$output"; return 1 ;; esac
   case "$output" in *"git tracks files in it"*) echo "a tracked folder is not part of the answer with no path: $output"; return 1 ;; *) : ;; esac
-  [ -d "$H/worktrees/01/scratch" ]; [ -z "$(ls -A "$H/worktrees/01/scratch")" ]
+  # the ruling on task 2's review: scratch/tmp (the session's TMPDIR) is emptied and kept, the rest goes
+  [ -d "$H/worktrees/01/scratch" ]; [ "$(ls -A "$H/worktrees/01/scratch")" = tmp ]; [ -z "$(ls -A "$H/worktrees/01/scratch/tmp")" ]
   [ ! -e "$W/.build" ]; [ ! -e "$W/sub/__pycache__" ]; [ -f "$W/__pycache__/kept.txt" ]; [ -f "$W/a.txt" ]; [ -f "$W/sub/n.txt" ]
   [ -f "$H/worktrees/02/scratch/copy/big" ]; [ -f "$H/worktrees/03/scratch/copy/big" ]
   # nothing left: said so, exit 0
@@ -2923,7 +2924,7 @@ with L.lock(root):
 PY
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   case "$output" in [1-9]*" "[1-9]*" []") : ;; *) echo "$output"; return 1 ;; esac
-  [ -d "$H/worktrees/03/scratch" ]; [ -z "$(ls -A "$H/worktrees/03/scratch")" ]; [ ! -e "$H/worktrees/03/thing/.build" ]
+  [ -d "$H/worktrees/03/scratch" ]; [ "$(ls -A "$H/worktrees/03/scratch")" = tmp ]; [ ! -e "$H/worktrees/03/thing/.build" ]
 }
 
 @test "--dry-run deletes nothing and says what would go" {
@@ -2959,6 +2960,38 @@ PY
   done
 }
 
+@test "clean keeps the window's temporary folder: scratch/tmp is emptied in place on both routes, an empty one is nothing to remove, and a tmp that is a link goes as a link" {
+  clean_home
+  S="$H/worktrees/01/scratch"
+  mkdir -p "$S/tmp/d"; printf 't\n' > "$S/tmp/d/f"; printf 'u\n' > "$S/tmp/g"
+  ino="$(ls -di "$S/tmp" | awk '{print $1}')"
+  run CA
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"deleted: $S/tmp/d ("*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"deleted: $S/tmp/g ("*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"deleted: $S/tmp ("*) echo "the folder itself went: $output"; return 1 ;; esac
+  [ -d "$S/tmp" ] && [ -z "$(ls -A "$S/tmp")" ] || { ls -la "$S/tmp"; return 1; }
+  [ "$(ls -di "$S/tmp" | awk '{print $1}')" = "$ino" ] || { echo "tmp was replaced, not emptied"; return 1; }
+  # only an empty tmp (and no build output) left: nothing to remove
+  run CA
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = "Window 01 has no scratch or build output to remove." ] || { echo "$output"; return 1; }
+  [ "$(ls -di "$S/tmp" | awk '{print $1}')" = "$ino" ]
+  # the path route: clean <window>/scratch/tmp empties it, keeps it and says so
+  printf 'v\n' > "$S/tmp/h"
+  run CA "$S/tmp"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"deleted: $S/tmp/h ("*"emptied: $S/tmp ("*"the folder stays"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ "$(ls -di "$S/tmp" | awk '{print $1}')" = "$ino" ] && [ -z "$(ls -A "$S/tmp")" ]
+  # a tmp that is a link is an entry like any other: removed as a link, its target untouched
+  rmdir "$S/tmp"; mkdir -p "$BATS_TEST_TMPDIR/outside"; printf 'o\n' > "$BATS_TEST_TMPDIR/outside/keep"
+  ln -s "$BATS_TEST_TMPDIR/outside" "$S/tmp"
+  run CA
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"deleted: $S/tmp (a link"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ ! -L "$S/tmp" ] && [ ! -e "$S/tmp" ]; [ -f "$BATS_TEST_TMPDIR/outside/keep" ]
+}
+
 @test "the shipped settings allow core/lease.sh clean and nothing wider" {
   run python3 - "$SRC/../.claude/settings.json" <<'PY'
 import json, sys
@@ -2987,7 +3020,7 @@ PY
   run CA
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   case "$output" in *"deleted: $S/dangling (a link; its target was not touched)"*"deleted: $S/tofile (a link; its target was not touched)"*) : ;; *) echo "$output"; return 1 ;; esac
-  [ -z "$(ls -A "$S")" ]; [ "$(cat "$BATS_TEST_TMPDIR/outfile")" = keep ]; [ -d "$H/vault/.git" ]; [ ! -e "$BATS_TEST_TMPDIR/missing" ]
+  [ "$(ls -A "$S")" = tmp ]; [ -z "$(ls -A "$S/tmp")" ]; [ "$(cat "$BATS_TEST_TMPDIR/outfile")" = keep ]   # tmp is kept (task 2 ruling); [ -d "$H/vault/.git" ]; [ ! -e "$BATS_TEST_TMPDIR/missing" ]
   S3="$H/worktrees/03/scratch"; ln -s "$H/vault" "$S3/tovault"
   run python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1] + "/core"); import leaselib as L; print(L.clean_window(Path(sys.argv[1]), "03"))' "$H"
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }

@@ -370,11 +370,6 @@ def main() -> int:
                 bind_notes.append("You hold the pen (prime) now: vault commits, promote.")
             if b.get("log"):
                 bind_notes.append(LOG_LINE % b["log"])
-            # v0.13.3 (PROP-049, field report 2026-12-15): a session had nowhere of its own for throwaway work, so
-            # copies and trial builds went under /tmp or beside the worktree and stayed. Its window's scratch folder
-            # is made again when missing (the cleaner empties it, tmp/ with it) and named here.
-            if lease_nn is not None and lease_nn != "prime" and ll.ensure_scratch(root, lease_nn) is not None:
-                bind_notes.append(SCRATCH_LINE % ll.scratch_dir(root, lease_nn))
             if lease_nn is None:
                 # §3.1: an unleased session that is not a visitor is told at start what to run
                 # (the board's own sentence, so the dedup below can recognise it).
@@ -411,6 +406,17 @@ def main() -> int:
             bind_notes.append(ll.NO_LEASES_YET[:1].upper() + ll.NO_LEASES_YET[1:])
     elif visitor:
         bind_notes.append("This is a direct-call session; it holds no lease and cannot take the pen.")
+    # v0.13.3 (PROP-049, field report 2026-12-15): a session had nowhere of its own for throwaway work, so copies and
+    # trial builds went under /tmp or beside the worktree and stayed. Its scratch folder — its window's, or the
+    # shared .claude/scratch for a session holding no window (spec 4.1, the ruling on task 2's review) — is made
+    # when missing and named here. A visitor writes nothing and is told of none.
+    if ll is not None and not visitor and sid:
+        own = lease_nn if lease_nn not in (None, "prime") else None
+        try:
+            if ll.ensure_scratch(root, own) is not None:
+                bind_notes.append(SCRATCH_LINE % ll.scratch_dir(root, own))
+        except Exception:
+            pass
     # The board at start (§4.3), rendered HERE after the bind: an event's hooks
     # run in parallel, so lease-board.py on SessionStart could not be ordered
     # after the numbering and might show this window unleased. Same render,

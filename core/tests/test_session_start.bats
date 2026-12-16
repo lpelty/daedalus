@@ -157,7 +157,7 @@ assert m["transcript_path"].endswith("/transcripts/sN.jsonl"), m
 PY
 }
 
-@test "session start names the window's scratch folder" {
+@test "session start names the window's scratch folder, and a session holding no window the shared one" {
   pid="$(live_pid)"; registry_entry "$pid" sN interactive cli daedalus-01
   run start sN startup; [ "$status" -eq 0 ]
   S="$DAEDALUS_HOME/worktrees/01/scratch"
@@ -171,6 +171,11 @@ PY
   # a visitor holds no window and is told of none
   DIRECT_CALL_ID=c1 run start sV startup
   case "$output" in *"Scratch for this window"*) echo "$output"; return 1 ;; esac
+  # a session holding no window (no terminal registry entry: not numbered) is told the shared one, made if missing
+  [ ! -e "$DAEDALUS_HOME/.claude/scratch" ]
+  run start sH startup; [ "$status" -eq 0 ]
+  case "$output" in *"Scratch for this window: $DAEDALUS_HOME/.claude/scratch (throwaway copies and trial output go here; core/lease.sh clean empties it)."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$DAEDALUS_HOME/.claude/scratch" ] && [ ! -L "$DAEDALUS_HOME/.claude/scratch" ]
 }
 
 @test "a second interactive window numbers 02 and does not take the pen; a derived registry name gets the one-time /rename courtesy" {
