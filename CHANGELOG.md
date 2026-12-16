@@ -55,13 +55,15 @@ repository a build had cloned into a window.
   goes with it. A link inside a scratch folder is removed as a link, its
   target never touched; a link anywhere else is refused.
 - A checkout of a target repository in scratch (a `git worktree add` from
-  one of the home's targets) is real work, and git's own record of it,
-  read from files, decides. Kept on every route: `clean` refuses it and
-  names `git -C target/<repo> worktree remove <path>`. One moved into
-  scratch with `mv` is kept too, and its line names `git -C target/<repo>
-  worktree repair <path>` first. A copy of a checkout (`cp -R`) is scratch
-  and goes, and so does a standalone clone. A `.git` file or a record that
-  cannot be read keeps the entry, and the line says why.
+  one of the home's targets, or from one of their submodules) is real work,
+  and git's own record of it, read from files, decides. When the cleanup has
+  time to look, `clean`, the sweep and `release --remove` keep it, and the
+  line names `git -C target/<repo> worktree remove <path>` (for a submodule,
+  its own checkout). One moved into scratch with `mv` is kept too, and its
+  line names `git -C target/<repo> worktree repair <path>` first. A copy of
+  a checkout (`cp -R`) is scratch and goes, and so does a standalone clone.
+  A `.git` file or a record that cannot be read keeps the entry, and the
+  line says why.
 - When a kept checkout outlives its window, the scratch folder stays with
   it. The next window with that number finds it there, and each typed
   sweep says so until it is removed.
@@ -92,7 +94,8 @@ repository a build had cloned into a window.
 - Inside a hook's time budget nothing large is deleted where it stands: it
   is renamed aside first. At a terminal start the deletes together take at
   most 2 seconds, so other terminals do not wait on the lease lock. Nothing
-  runs a sweep by itself: a later terminal start (2 seconds at a time) or a typed `core/lease.sh sweep` finishes what an earlier cleanup set aside
+  runs a sweep by itself: a later terminal start (2 seconds at a time) or a
+  typed `core/lease.sh sweep` finishes what an earlier cleanup set aside
   ("Finished an interrupted cleanup (120 MB)."), and the lines say so.
 - Each cleanup done without being asked prints one line, such as `Window 03:
   removed its scratch (1.2 GB) and build output (430 MB).`, and is recorded
@@ -180,8 +183,9 @@ re-runs nothing. If you track PROP-049, this release closes it.
   it or remove it by hand, and deletes nothing of it; no sweep follows for
   that folder. A sweep leaves such a folder to go with the parked worktree,
   and its line says so. One found only after the folder was moved aside, or
-  in a leftover, is never entered: the line names it, and after
-  `umount -f <path>`, a later terminal start (2 seconds at a time) or a typed `core/lease.sh sweep` deletes what is left.
+  in a leftover, is never entered: the line names it, and after `umount -f
+  <path>`, a later terminal start (2 seconds at a time) or a typed
+  `core/lease.sh sweep` deletes what is left.
 - A malformed `leases.build_output` stops a typed `clean` before it cleans
   anything, the line naming the key. The cleanups done without being asked
   still remove scratch, and say the build output was not removed.
@@ -198,9 +202,16 @@ re-runs nothing. If you track PROP-049, this release closes it.
   automatically. To remove one by hand, delete its folder
   `state/update-backups/<stamp>/` and its branch
   (`git branch -D local/before-update-<stamp>`) together.
-- A linked worktree moved into scratch with `mv` is found only when the
-  cleanup has time to look inside the folder; a sweep with no time parks it
-  with the worktree for 7 days.
+- When a sweep has no time left to look inside the scratch folder, it reads
+  only git's records of the window's own repositories. It then misses a
+  checkout of another target and one moved in with `mv`, and the scratch
+  folder goes with the parked worktree, deleted after 7 days.
+- A copy of a checkout whose original was deleted without git knowing (`rm
+  -rf`, not `git worktree remove`) reads as a moved checkout, and is kept
+  with the `repair` line.
+- One stray or unreadable `.git` file in a scratch entry keeps that entry,
+  and with it the window's scratch folder after the window goes. A kept
+  checkout nested inside an entry keeps the whole top-level entry.
 - A linked worktree in scratch of a repository that is not one of the
   home's targets is deleted with the window, uncommitted changes included.
 - A `.git` created inside build output while the cleaner is scanning it may
