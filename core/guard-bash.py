@@ -298,6 +298,15 @@ DELETE_FROM_STDIN = ("A delete takes its arguments on the command line, never fr
                      "core/lease.sh release NN --remove … directly.")
 DELETE_NO_SESSION = "The delete runs from a window: this command carries no session."
 DELETE_NUMBER = "Name the window by its number (core/lease.sh release 02 --remove …), not an alias or a variable."
+# v0.13.3 (PROP-049, the controller's ruling 2026-12-15): the tracked settings allow `core/lease.sh clean` and
+# `core/lease.sh release` without a prompt, and lease.sh runs python3 "$DAEDALUS_HOME/core/leaselib.py" through
+# lib.sh, which takes DAEDALUS_HOME from the environment; PATH, BASH_ENV and the PYTHON* variables choose what runs
+# too. `DAEDALUS_HOME=/elsewhere core/lease.sh clean` would run another tree's code unprompted. These two verbs are
+# refused with a variable set in front: a VAR=value prefix, env with assignments or options, or an export (or a
+# plain assignment, which changes an exported variable such as PATH) earlier in the same command line, a shell's
+# -c string included. Plain, with any arguments, they stay allowed; every other verb is untouched.
+UNPROMPTED_LEASE_VERBS = ("clean", "release")
+LEASE_PLAIN = "This command runs without a prompt, so it must be run plain, with no variable set in front of it."
 # git options that take their value as the next word (git.c handle_options).
 GIT_VALUE_OPTS = {"-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
 # bash/sh options that take their value as the next word: `bash -o errexit -c '…'`.
@@ -2835,10 +2844,12 @@ def cd_target(seg: List[str], here: Path, cmd: str) -> Path:
     return resolve(here, op)
 
 
-def check_command(cmd: str, cwd: Path, g: G, depth: int = 0) -> Tuple[Optional[str], List[str]]:
+def check_command(cmd: str, cwd: Path, g: G, depth: int = 0,
+                  exported: bool = False) -> Tuple[Optional[str], List[str]]:
     """(deny reason | None, cross-lease warnings to pass on as context) for one
     command string — and, recursively, for every command inside it: $( ),
-    backticks, `bash -c`, `eval`, and a `!` git alias (§7.3 (2)–(3))."""
+    backticks, `bash -c`, `eval`, and a `!` git alias (§7.3 (2)–(3)). `exported`:
+    the command that runs this one set a variable for it (lease_env_set)."""
     if depth > 4:
         return TOO_DEEP, []
     if "DAEDALUS_TEST_TTY_ANCESTRY" in cmd:                   # Decision 32: the suite's seam
@@ -2871,7 +2882,8 @@ def check_command(cmd: str, cwd: Path, g: G, depth: int = 0) -> Tuple[Optional[s
         prev = raw
         try:
             reason, more, here, branch_created = check_segment(raw, piped, bodies, cmd, here, branch_created,
-                                                                vault, g, depth)
+                                                                vault, g, depth, exported)
+            exported = exported or exports_variable(raw)
         except Exception as e:     # Task 13 review: a crash denies the command, never waves the rest through
             print("daedalus: guard-bash failed on a segment: %r" % e, file=sys.stderr)
             return CANNOT_CHECK % " ".join(raw)[:120], []
@@ -2879,6 +2891,48 @@ def check_command(cmd: str, cwd: Path, g: G, depth: int = 0) -> Tuple[Optional[s
             return reason, []
         contexts += more
     return None, contexts
+
+
+def exports_variable(raw: List[str]) -> bool:
+    """A segment that sets the environment of the commands after it in the same shell: `export NAME…`,
+    `declare -x` / `typeset -x`, `set -a` / `set -o allexport`, or nothing but VAR=value words (a plain
+    assignment changes a variable that is already exported, PATH among them)."""
+    while raw and raw[0] in KEYWORDS:
+        raw = raw[1:]
+    if not raw:
+        return False
+    head, args = raw[0], [a.rstrip(";") for a in raw[1:]]
+    if head == "export":
+        return any(a and not a.startswith("-") for a in args)
+    if head in ("declare", "typeset", "local"):
+        return any(a.startswith("-") and "x" in a[1:] for a in args)
+    if head == "set":
+        return any(a.startswith("-") and "a" in a[1:] for a in args) or "allexport" in args
+    return all(ASSIGN.match(t) for t in raw)
+
+
+def lease_env_set(raw: List[str], exported: bool) -> Optional[str]:
+    """LEASE_PLAIN when the segment runs `lease.sh clean` or `lease.sh release` (by basename, behind any wrapper:
+    exec_index, as check_lease_release finds it) with a variable set for it: a VAR=value word or env with an
+    assignment or an option before it (prefix_env and unwrap read them), or `exported` — an earlier segment of the
+    command line set one (exports_variable). None otherwise."""
+    seg = unwrap(raw)
+    if not seg:
+        return None
+    j = exec_index(seg, LEASE_HEADS)
+    if os.path.basename(seg[j]) != "lease.sh" or seg[j + 1:j + 2] not in ([v] for v in UNPROMPTED_LEASE_VERBS):
+        return None
+    return LEASE_PLAIN if exported or sets_variable(raw, seg, j) else None
+
+
+def sets_variable(raw: List[str], seg: List[str], j: int) -> bool:
+    """Whether the words before seg[j] — the prefix unwrap took off <raw>, then seg's own up to j — set a variable
+    for the command at seg[j]: a VAR=value word (prefix_env's, env's included) or env with an option."""
+    before = raw[:len(raw) - len(seg)] + seg[:j]
+    if prefix_env(raw) or any(ASSIGN.match(t) for t in before):
+        return True
+    return any(os.path.basename(t) == "env" and any(a.startswith("-") for a in before[i + 1:])
+               for i, t in enumerate(before))
 
 
 def check_lease_release(seg: List[str], g: G) -> Optional[str]:
@@ -2961,9 +3015,10 @@ def segments_of(cmd: str, cwd: Path, g: G, depth: int = 0) -> List[List[str]]:
 
 
 def check_segment(raw: List[str], piped: List[str], bodies: List[str], cmd: str, here: Path, branch_created: bool,
-                  vault: Path, g: G, depth: int) -> Tuple[Optional[str], List[str], Path, bool]:
+                  vault: Path, g: G, depth: int, exported: bool = False) -> Tuple[Optional[str], List[str], Path, bool]:
     """One segment of check_command: (deny reason | None, contexts, the cwd after it, whether a
-    branch was created so far)."""
+    branch was created so far). `exported`: an earlier segment, or the command running this one, set a
+    variable (lease_env_set)."""
     contexts: List[str] = []
     while raw and raw[0] in KEYWORDS:
         raw = raw[1:]
@@ -3000,6 +3055,9 @@ def check_segment(raw: List[str], piped: List[str], bodies: List[str], cmd: str,
     reason = check_lease_release(seg, g)                     # design 2026-10-15: the delete's early refusal
     if reason:
         return reason, [], here, branch_created
+    reason = lease_env_set(raw, exported)                   # v0.13.3: the unprompted lease verbs run plain
+    if reason:
+        return reason, [], here, branch_created
     if seg[0] == "builtin" and len(seg) > 1 and seg[1] in ("cd", "pushd", "popd"):
         seg = seg[1:]                                                   # `builtin cd …` is cd
     if seg[0] in ("cd", "pushd", "popd"):
@@ -3034,7 +3092,8 @@ def check_segment(raw: List[str], piped: List[str], bodies: List[str], cmd: str,
     elif head == "watch":
         inner = watch_inner(seg)
     if inner is not None:
-        reason, more = check_command(inner, here, g, depth + 1)
+        # a variable set for the shell, or before it, reaches the commands in its string
+        reason, more = check_command(inner, here, g, depth + 1, exported=exported or sets_variable(raw, seg, k))
         if reason:
             return reason, [], here, branch_created
         contexts += more

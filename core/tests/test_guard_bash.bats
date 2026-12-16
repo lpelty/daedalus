@@ -94,6 +94,27 @@ allowed() { [ -z "$output" ]; }
   run guard 'bash core/lease.sh clean worktrees/01/thing/.build'; allowed
 }
 
+@test "PROP-049: the two lease commands that run without a prompt must be run plain, with no variable set in front" {
+  # v0.13.3: the shipped settings allow core/lease.sh clean and release without a prompt, and lease.sh runs
+  # python3 "$DAEDALUS_HOME/core/leaselib.py": DAEDALUS_HOME, PATH, BASH_ENV or a PYTHON* variable set in front
+  # would run another tree's code unprompted. (`release NN --remove` meets the delete gate first; its refusals stand.)
+  PLAIN='This command runs without a prompt, so it must be run plain, with no variable set in front of it.'
+  for c in 'DAEDALUS_HOME=/x core/lease.sh clean' 'PATH=/x:$PATH core/lease.sh release 03' 'env FOO=1 core/lease.sh clean' \
+           'export BASH_ENV=/x; core/lease.sh clean' 'env -u FOO core/lease.sh clean' 'PYTHONPATH=/x bash core/lease.sh clean' \
+           'export PYTHONSTARTUP=/x && core/lease.sh release 03' 'PATH=/x; core/lease.sh clean' \
+           "bash -c 'DAEDALUS_HOME=/x core/lease.sh clean'" "bash -c 'PATH=/x:\$PATH core/lease.sh release 03'" \
+           "bash -c 'env FOO=1 core/lease.sh clean'" "bash -c 'export BASH_ENV=/x; core/lease.sh clean'" \
+           "export BASH_ENV=/x; bash -c 'core/lease.sh clean'" "DAEDALUS_HOME=/x bash -c 'core/lease.sh clean'"; do
+    run guard "$c"; denied || { echo "allowed: $c"; return 1; }
+    case "$output" in *"$PLAIN"*) : ;; *) echo "$c: $output"; return 1 ;; esac
+  done
+  for c in 'core/lease.sh clean' 'core/lease.sh clean --dry-run' 'core/lease.sh release 03' 'FOO=1 core/lease.sh list' \
+           'env core/lease.sh clean' 'timeout 30 core/lease.sh clean' "bash -c 'core/lease.sh clean'" \
+           'export FOO=1; core/lease.sh list' 'core/lease.sh clean; FOO=1 core/lease.sh list'; do
+    run guard "$c"; allowed || { echo "denied: $c: $output"; return 1; }
+  done
+}
+
 @test "writes to protected paths denied, including bash -c; target's same-named file allowed; reads allowed" {
   run guard 'sed -i "" s/a/b/ core/lib.sh'; denied
   run guard 'echo x > CLAUDE.md'; denied
