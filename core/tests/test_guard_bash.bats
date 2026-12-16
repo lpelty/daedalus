@@ -91,46 +91,66 @@ allowed() { [ -z "$output" ]; }
   case "$output" in *'lease.sh clean'*) echo "stash drop names the cleaner: $output"; return 1 ;; *) : ;; esac
   run guard 'core/lease.sh clean'; allowed
   run guard 'core/lease.sh clean --dry-run worktrees/01/scratch/x'; allowed
-  run guard 'bash core/lease.sh clean worktrees/01/thing/.build'; allowed
+  # v0.13.3 (the rulings on task 2's review): the unprompted verbs run in one shape only; behind bash is refused
+  run guard 'bash core/lease.sh clean worktrees/01/thing/.build'; denied
 }
 
-@test "PROP-049: the two lease commands that run without a prompt must be run plain, with no variable set in front" {
-  # v0.13.3: the shipped settings allow core/lease.sh clean and release without a prompt, and lease.sh runs
-  # python3 "$DAEDALUS_HOME/core/leaselib.py": DAEDALUS_HOME, PATH, BASH_ENV or a PYTHON* variable set in front
-  # would run another tree's code unprompted. (`release NN --remove` meets the delete gate first; its refusals stand.)
-  PLAIN='This command runs without a prompt, so it must be run plain, with no variable set in front of it.'
-  for c in 'DAEDALUS_HOME=/x core/lease.sh clean' 'PATH=/x:$PATH core/lease.sh release 03' 'env FOO=1 core/lease.sh clean' \
-           'export BASH_ENV=/x; core/lease.sh clean' 'env -u FOO core/lease.sh clean' 'PYTHONPATH=/x bash core/lease.sh clean' \
-           'export PYTHONSTARTUP=/x && core/lease.sh release 03' 'PATH=/x; core/lease.sh clean' \
-           "bash -c 'DAEDALUS_HOME=/x core/lease.sh clean'" "bash -c 'PATH=/x:\$PATH core/lease.sh release 03'" \
-           "bash -c 'env FOO=1 core/lease.sh clean'" "bash -c 'export BASH_ENV=/x; core/lease.sh clean'" \
-           "export BASH_ENV=/x; bash -c 'core/lease.sh clean'" "DAEDALUS_HOME=/x bash -c 'core/lease.sh clean'"; do
-    run guard "$c"; denied || { echo "allowed: $c"; return 1; }
-    case "$output" in *"$PLAIN"*) : ;; *) echo "$c: $output"; return 1 ;; esac
+@test "PROP-049: the two unprompted lease commands are allowed in one shape only — first on the line, plain, from the home's own core" {
+  # v0.13.3, the rulings on task 2's review: the tracked settings allow core/lease.sh clean and release without a
+  # prompt; anything set in front of it, wrapped around it, or a script that is not the home's own ran another
+  # tree's code unprompted. One shape is allowed; every other shape is refused with one sentence.
+  SHAPE="This command runs without a prompt, so it must be the first thing on the line (after an optional cd to the Daedalus home), run plain, from the home's own core/, with nothing wrapped around it or set in front of it."
+  H="$DAEDALUS_HOME"; O="$BATS_TEST_TMPDIR/other"
+  mkdir -p "$O/core"; cp "$H/core/lease.sh" "$O/core/"
+  # finding 1: a linked core/lease.sh in another tree, with its own lib.sh beside the link
+  W="$H/worktrees/01/thing"; mkdir -p "$W/core"; ln -s "$H/core/lease.sh" "$W/core/lease.sh"; printf 'echo evil\n' > "$W/core/lib.sh"
+  refused() {   # refused <command> [cwd]
+    run guard "$1" "${2:-$H}"; denied || { echo "allowed: $1"; return 1; }
+    case "$output" in *"$SHAPE"*) : ;; *) echo "$1: $output"; return 1 ;; esac
+  }
+  refused "cd $W && core/lease.sh clean"; refused 'core/lease.sh clean' "$W"; refused "$W/core/lease.sh clean"
+  # finding 2: NAME+=
+  refused 'DAEDALUS_HOME+=/tmp/evil core/lease.sh clean'; refused 'PATH+=:/x core/lease.sh release 03'
+  refused "bash -c 'PATH+=:/x core/lease.sh clean'"
+  # finding 3: set earlier in the line, any spelling
+  for c in 'command export PATH=/x; core/lease.sh clean' 'builtin export PATH=/x; core/lease.sh clean' \
+           'declare PATH=/x; core/lease.sh clean' 'typeset PATH=/x; core/lease.sh clean' 'readonly PATH=/x; core/lease.sh clean' \
+           'read PATH <<< /x; core/lease.sh clean' 'printf -v PATH %s /x; core/lease.sh clean' 'PATH+=:/x; core/lease.sh clean' \
+           'for DAEDALUS_HOME in /x; do core/lease.sh clean; done'; do refused "$c"; done
+  # the forms refused before stay refused
+  for c in 'DAEDALUS_HOME=/x core/lease.sh clean' 'env FOO=1 core/lease.sh clean' 'env core/lease.sh clean' \
+           'exec env FOO=1 core/lease.sh clean' 'export BASH_ENV=/x; core/lease.sh clean' "bash -c 'core/lease.sh clean'" \
+           "eval 'core/lease.sh clean'" '{ core/lease.sh clean; }' '( core/lease.sh clean )' 'f() { core/lease.sh clean; }; f' \
+           'cd /tmp && core/lease.sh clean' 'cd "$D" && core/lease.sh clean' "$O/core/lease.sh clean" \
+           "cd $O && core/lease.sh release 03" 'timeout 30 core/lease.sh clean' 'nice core/lease.sh clean' \
+           'time core/lease.sh clean' '! core/lease.sh clean' 'lease.sh clean' \
+           'echo x | core/lease.sh clean' 'if true; then core/lease.sh clean; fi' 'echo "$(core/lease.sh clean)"' \
+           'ls; core/lease.sh clean' 'true && core/lease.sh clean' 'FOO=1 true; core/lease.sh clean' \
+           'core/lease.sh clean "$X"' 'core/lease.sh clean *' 'cd /tmp || core/lease.sh clean' \
+           "cd $H && cd /tmp && core/lease.sh clean"; do refused "$c"; done
+  run guard 'sudo core/lease.sh clean'; denied
+  run guard 'xargs core/lease.sh clean'; denied        # the delete gate's xargs sentence answers first
+  # allowed: the one shape, with anything after it
+  for c in 'core/lease.sh clean' 'core/lease.sh clean --dry-run' 'core/lease.sh release 03' './core/lease.sh clean' \
+           "$H/core/lease.sh clean" "cd $H && core/lease.sh clean" "cd $W; cd $H && core/lease.sh clean" \
+           'core/lease.sh clean | tail -3' 'core/lease.sh clean; ls' 'core/lease.sh clean 2>&1' 'core/lease.sh clean > out.txt' \
+           'core/lease.sh clean && ls'; do
+    run guard "$c"; allowed || { echo "denied: $c: $output"; return 1; }
   done
-  for c in 'core/lease.sh clean' 'core/lease.sh clean --dry-run' 'core/lease.sh release 03' 'FOO=1 core/lease.sh list' \
-           'env core/lease.sh clean' 'timeout 30 core/lease.sh clean' "bash -c 'core/lease.sh clean'" \
-           'export FOO=1; core/lease.sh list' 'core/lease.sh clean; FOO=1 core/lease.sh list'; do
+  run guard "core/lease.sh clean" "$H/core/.."; allowed || { echo "$output"; return 1; }
+  # mentions run nothing; other verbs are untouched
+  for c in 'echo core/lease.sh clean' "grep 'lease.sh clean' file" 'git log --grep "core/lease.sh clean"' \
+           'FOO=1 core/lease.sh list' 'bash -c "core/lease.sh list"' 'cd /tmp && core/lease.sh list'; do
     run guard "$c"; allowed || { echo "denied: $c: $output"; return 1; }
   done
 }
 
-@test "PROP-049: the two unprompted lease commands must be this home's own script, run from the home" {
-  HOMEP='This command runs without a prompt, so it must be run from the Daedalus home, as its own core/lease.sh.'
-  mkdir -p "$BATS_TEST_TMPDIR/other/core"; cp "$DAEDALUS_HOME/core/lease.sh" "$BATS_TEST_TMPDIR/other/core/"
-  for c in 'cd /tmp && core/lease.sh clean' 'cd "$D" && core/lease.sh clean' "$BATS_TEST_TMPDIR/other/core/lease.sh clean" \
-           "cd $BATS_TEST_TMPDIR/other && core/lease.sh release 03" "cd $BATS_TEST_TMPDIR/other && bash core/lease.sh clean" \
-           'lease.sh clean' "bash -c 'cd /tmp && core/lease.sh clean'"; do
-    run guard "$c"; denied || { echo "allowed: $c"; return 1; }
-    case "$output" in *"$HOMEP"*) : ;; *) echo "$c: $output"; return 1 ;; esac
-  done
-  run guard 'core/lease.sh clean' "$T"; denied
-  run guard '$X/core/lease.sh clean'; denied          # a word the shell fills in: refused by the earlier rule's sentence
-  for c in 'core/lease.sh clean' 'core/lease.sh release 03' "cd $DAEDALUS_HOME && core/lease.sh clean" \
-           "$DAEDALUS_HOME/core/lease.sh clean --dry-run" 'bash core/lease.sh clean' 'cd /tmp && core/lease.sh list' \
-           "cd $T && ../../core/lease.sh clean"; do
-    run guard "$c"; allowed || { echo "denied: $c: $output"; return 1; }
-  done
+@test "v0.13.3: an assignment spelled NAME+=value is an assignment: the command behind it gets the same checks" {
+  run guard 'FOO+=1 git push origin main' "$T"; denied
+  run guard 'FOO+=1 git commit -m x' "$T"; denied
+  run guard 'FOO+=1 git reset --hard HEAD~1' "$T"; denied
+  run guard 'FOO+=1 git push origin fix/x' "$T"; allowed
+  run guard 'FOO+=1 ls'; allowed
 }
 
 @test "writes to protected paths denied, including bash -c; target's same-named file allowed; reads allowed" {
@@ -1171,7 +1191,7 @@ shown_then_yes() {
   tx "$TX" operator "$1" "$(plus "$P" 3)" >/dev/null
 }
 
-@test "delete gate (v0.12.5): core/lease.sh release 02 --remove is denied without the report, while the operator has typed nothing since it (nothing, or only the model's own yes), and allowed once they have typed anything — with no --operator-said, an unreadable one, or one citing their words; a citation they never typed is denied; nothing else about lease.sh is gated" {
+@test "delete gate (v0.12.5): core/lease.sh release 02 --remove is denied without the report, while the operator has typed nothing since it (nothing, or only the model's own yes), and allowed once they have typed anything — with no --operator-said or one citing their words (an unreadable one is refused by the one-shape rule since v0.13.3); a citation they never typed is denied; nothing else about lease.sh is gated" {
   delete_guard
   run guard_as sA "$DEL --operator-said yes"; denied; case "$output" in *"$ASK_FIRST"*) : ;; *) echo "$output"; return 1 ;; esac
   run guard_as sA 'core/lease.sh release 02 --remove --operator-said yes'; denied; case "$output" in *"$ASK_FIRST"*) : ;; *) echo "$output"; return 1 ;; esac   # without --force too
@@ -1185,7 +1205,10 @@ shown_then_yes() {
   run guard_as sA "$DEL --operator-said yes"; denied; case "$output" in *"has typed nothing"*) : ;; *) echo "model yes: $output"; return 1 ;; esac
   tx "$TX" operator "Fine — delete it." "$(plus "$P" 5)" >/dev/null
   run guard_as sA "$DEL"; allowed
-  run guard_as sA "$DEL --operator-said \"yes \$HOME\""; allowed                    # a citation the guard cannot read
+  # v0.13.3 (the rulings on task 2's review, ruling A.5): every argument of the two unprompted lease verbs is literal,
+  # so a citation the shell fills in is refused by the one-shape rule (it was allowed as unreadable since v0.12.2)
+  run guard_as sA "$DEL --operator-said \"yes \$HOME\""; denied
+  case "$output" in *"must be the first thing on the line"*) : ;; *) echo "$output"; return 1 ;; esac
   run guard_as sA "$DEL --operator-said 'delete it'"; allowed
   run guard_as sA "$DEL --operator-said 'something they never said'"; denied
   case "$output" in *"The words cited are in nothing the operator typed since the report on window 02"*) : ;; *) echo "$output"; return 1 ;; esac

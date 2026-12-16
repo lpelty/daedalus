@@ -298,24 +298,24 @@ DELETE_FROM_STDIN = ("A delete takes its arguments on the command line, never fr
                      "core/lease.sh release NN --remove … directly.")
 DELETE_NO_SESSION = "The delete runs from a window: this command carries no session."
 DELETE_NUMBER = "Name the window by its number (core/lease.sh release 02 --remove …), not an alias or a variable."
-# v0.13.3 (PROP-049, the controller's ruling 2026-12-15): the tracked settings allow `core/lease.sh clean` and
-# `core/lease.sh release` without a prompt, and lease.sh runs python3 "$DAEDALUS_HOME/core/leaselib.py" through
-# lib.sh, which takes DAEDALUS_HOME from the environment; PATH, BASH_ENV and the PYTHON* variables choose what runs
-# too. `DAEDALUS_HOME=/elsewhere core/lease.sh clean` would run another tree's code unprompted. These two verbs are
-# refused with a variable set in front: a VAR=value prefix, env with assignments or options, or an export (or a
-# plain assignment, which changes an exported variable such as PATH) earlier in the same command line, a shell's
-# -c string included. Plain, with any arguments, they stay allowed; every other verb is untouched.
+# v0.13.3 (PROP-049, the rulings on task 2's review, 2026-12-15): the tracked settings allow `core/lease.sh clean`
+# and `core/lease.sh release` without a prompt, and lease.sh runs leaselib.py through the lib.sh beside it, from
+# $DAEDALUS_HOME: a variable set in front of it (in any of the shell's spellings, on the line or earlier in it),
+# a wrapper, a `cd` elsewhere or a linked core/lease.sh in another tree ran another tree's code unprompted. The
+# first build ruled those cases out one at a time and review passed it three ways. These two verbs are allowed in
+# ONE shape and refused in every other (lease_shape): first on the line at its top level, after nothing but
+# `cd <literal path>` commands ending in the home; the command word is core/lease.sh, ./core/lease.sh or an
+# absolute path, and both the file and its folder are the home's own core/lease.sh and core/; nothing in front of
+# it; every argument literal. What comes after it on the line is not this rule's business.
 UNPROMPTED_LEASE_VERBS = ("clean", "release")
-LEASE_PLAIN = "This command runs without a prompt, so it must be run plain, with no variable set in front of it."
-# The same ruling, second half: `cd /elsewhere && core/lease.sh clean` matches the allow rule and runs another tree's
-# script. The core/lease.sh these two verbs name must resolve to this home's own, from the directory the guard
-# tracks through `cd`; a directory or a word the guard cannot know is refused, as it is for git.
-LEASE_HOME = "This command runs without a prompt, so it must be run from the Daedalus home, as its own core/lease.sh."
+LEASE_SHAPE = ("This command runs without a prompt, so it must be the first thing on the line (after an optional cd "
+               "to the Daedalus home), run plain, from the home's own core/, with nothing wrapped around it or set in "
+               "front of it.")
 # git options that take their value as the next word (git.c handle_options).
 GIT_VALUE_OPTS = {"-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
 # bash/sh options that take their value as the next word: `bash -o errexit -c '…'`.
 SHELL_VALUE_OPTS = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
-ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")      # v0.13.3: NAME+=value sets NAME too
 PUSH_IN_STRING = re.compile(r"\bgit\b[^;&|\n]*\bpush\b")
 GIT_BUILTINS = {
     "add", "am", "apply", "archive", "bisect", "blame", "branch", "bundle", "cat-file", "check-ignore", "checkout",
@@ -569,7 +569,7 @@ def prefix_env(seg: List[str]) -> Dict[str, str]:
         t = seg[i]
         if ASSIGN.match(t):
             k, _, val = t.partition("=")
-            out[k] = val
+            out[k.rstrip("+")] = val
             i += 1
         elif t == "env" or t in PREFIX_CMDS:
             i += 1
@@ -2848,12 +2848,10 @@ def cd_target(seg: List[str], here: Path, cmd: str) -> Path:
     return resolve(here, op)
 
 
-def check_command(cmd: str, cwd: Path, g: G, depth: int = 0,
-                  exported: bool = False) -> Tuple[Optional[str], List[str]]:
+def check_command(cmd: str, cwd: Path, g: G, depth: int = 0) -> Tuple[Optional[str], List[str]]:
     """(deny reason | None, cross-lease warnings to pass on as context) for one
     command string — and, recursively, for every command inside it: $( ),
-    backticks, `bash -c`, `eval`, and a `!` git alias (§7.3 (2)–(3)). `exported`:
-    the command that runs this one set a variable for it (lease_env_set)."""
+    backticks, `bash -c`, `eval`, and a `!` git alias (§7.3 (2)–(3))."""
     if depth > 4:
         return TOO_DEEP, []
     if "DAEDALUS_TEST_TTY_ANCESTRY" in cmd:                   # Decision 32: the suite's seam
@@ -2881,13 +2879,19 @@ def check_command(cmd: str, cwd: Path, g: G, depth: int = 0,
     here = cwd
     vault = (g.root / "vault").resolve()
     prev: List[str] = []
-    for raw, sep in segments_sep(tokens):
+    leading, cds = depth == 0, False         # lease_shape: still only `cd <literal>` segments so far at the top level
+    for i, (raw, sep) in enumerate(segments_sep(tokens)):
         piped = prev if ("|" in sep and "||" not in sep) else []
         prev = raw
+        first = leading and (sep == "" if i == 0 else (sep == "&&" or set(sep) <= {";", "\n"}))
+        before = here
         try:
             reason, more, here, branch_created = check_segment(raw, piped, bodies, cmd, here, branch_created,
-                                                                vault, g, depth, exported)
-            exported = exported or exports_variable(raw)
+                                                                vault, g, depth)
+            if not reason:
+                reason = lease_shape(raw, before, g, first, cds)
+            leading = first and plain_cd(raw)
+            cds = cds or leading
         except Exception as e:     # Task 13 review: a crash denies the command, never waves the rest through
             print("daedalus: guard-bash failed on a segment: %r" % e, file=sys.stderr)
             return CANNOT_CHECK % " ".join(raw)[:120], []
@@ -2897,65 +2901,44 @@ def check_command(cmd: str, cwd: Path, g: G, depth: int = 0,
     return None, contexts
 
 
-def exports_variable(raw: List[str]) -> bool:
-    """A segment that sets the environment of the commands after it in the same shell: `export NAME…`,
-    `declare -x` / `typeset -x`, `set -a` / `set -o allexport`, or nothing but VAR=value words (a plain
-    assignment changes a variable that is already exported, PATH among them)."""
-    while raw and raw[0] in KEYWORDS:
-        raw = raw[1:]
-    if not raw:
-        return False
-    head, args = raw[0], [a.rstrip(";") for a in raw[1:]]
-    if head == "export":
-        return any(a and not a.startswith("-") for a in args)
-    if head in ("declare", "typeset", "local"):
-        return any(a.startswith("-") and "x" in a[1:] for a in args)
-    if head == "set":
-        return any(a.startswith("-") and "a" in a[1:] for a in args) or "allexport" in args
-    return all(ASSIGN.match(t) for t in raw)
-
-
-def lease_env_set(raw: List[str], exported: bool) -> Optional[str]:
-    """LEASE_PLAIN when the segment runs `lease.sh clean` or `lease.sh release` (by basename, behind any wrapper:
-    exec_index, as check_lease_release finds it) with a variable set for it: a VAR=value word or env with an
-    assignment or an option before it (prefix_env and unwrap read them), or `exported` — an earlier segment of the
-    command line set one (exports_variable). None otherwise."""
-    seg = unwrap(raw)
+def lease_shape(raw: List[str], here: Path, g: G, first: bool, cds: bool) -> Optional[str]:
+    """LEASE_SHAPE when the segment <raw> (as segments_sep gave it, keywords and all) runs `lease.sh clean` or
+    `lease.sh release` — found by basename behind any wrapper (unwrap, exec_index), as check_lease_release finds
+    it; a data command naming the words (echo, grep, git log --grep) runs nothing — and is not in the one allowed
+    shape. <first>: the segment is at the top level, first on the line or after only `cd <literal>` segments
+    joined by `&&`, `;` or a newline; <cds>: there were such `cd`s, so <here> must be the home. None otherwise."""
+    r = list(raw)
+    while r and r[0] in KEYWORDS:
+        r = r[1:]
+    seg = unwrap(r)
     if not seg:
         return None
     j = exec_index(seg, LEASE_HEADS)
     if os.path.basename(seg[j]) != "lease.sh" or seg[j + 1:j + 2] not in ([v] for v in UNPROMPTED_LEASE_VERBS):
         return None
-    return LEASE_PLAIN if exported or sets_variable(raw, seg, j) else None
+    word = raw[0]
+    if not first or word != seg[j] or j != 0 or any(unresolved(t) for t in raw):
+        return LEASE_SHAPE
+    if word not in ("core/lease.sh", "./core/lease.sh") and not os.path.isabs(word):
+        return LEASE_SHAPE
+    home = os.path.realpath(str(g.root))
+    if cds and os.path.realpath(str(here)) != home:
+        return LEASE_SHAPE
+    if not os.path.isabs(word) and here == UNKNOWN_CWD:
+        return LEASE_SHAPE
+    path = word if os.path.isabs(word) else os.path.join(str(here), word)
+    # lease.sh sources the lib.sh beside it by the folder it was named through, links not followed: the file and
+    # the folder must both be the home's own
+    if (os.path.realpath(path) != os.path.realpath(str(g.root / "core" / "lease.sh"))
+            or os.path.realpath(os.path.dirname(path)) != os.path.realpath(str(g.root / "core"))):
+        return LEASE_SHAPE
+    return None
 
 
-def lease_script_elsewhere(raw: List[str], here: Path, g: G, cmd: str) -> Optional[str]:
-    """LEASE_HOME when the segment runs `lease.sh clean` or `lease.sh release` (found as lease_env_set finds it)
-    and that word is not this home's core/lease.sh: resolved against <here>, the directory check_command tracks;
-    refused when <here> is unknown for a relative word, when the word is one the shell fills in, and when a bare
-    `lease.sh` would be looked up on PATH. None otherwise."""
-    seg = unwrap(raw)
-    if not seg:
-        return None
-    j = exec_index(seg, LEASE_HEADS)
-    word = seg[j]
-    if os.path.basename(word) != "lease.sh" or seg[j + 1:j + 2] not in ([v] for v in UNPROMPTED_LEASE_VERBS):
-        return None
-    w = expanded(word, cmd)
-    if unresolved(w) or (j == 0 and "/" not in w) or (not os.path.isabs(w) and here == UNKNOWN_CWD):
-        return LEASE_HOME
-    own = os.path.realpath(str(g.root / "core" / "lease.sh"))
-    return None if os.path.realpath(str(resolve(here, w))) == own else LEASE_HOME
-
-
-def sets_variable(raw: List[str], seg: List[str], j: int) -> bool:
-    """Whether the words before seg[j] — the prefix unwrap took off <raw>, then seg's own up to j — set a variable
-    for the command at seg[j]: a VAR=value word (prefix_env's, env's included) or env with an option."""
-    before = raw[:len(raw) - len(seg)] + seg[:j]
-    if prefix_env(raw) or any(ASSIGN.match(t) for t in before):
-        return True
-    return any(os.path.basename(t) == "env" and any(a.startswith("-") for a in before[i + 1:])
-               for i, t in enumerate(before))
+def plain_cd(raw: List[str]) -> bool:
+    """`cd <one literal path>`, nothing else: the only command lease_shape lets come before the lease command."""
+    return len(raw) == 2 and raw[0] == "cd" and not raw[1].startswith("-") and not unresolved(raw[1]) \
+        and raw[1] not in ("-",) and not raw[1].startswith("+")
 
 
 def check_lease_release(seg: List[str], g: G) -> Optional[str]:
@@ -3038,10 +3021,9 @@ def segments_of(cmd: str, cwd: Path, g: G, depth: int = 0) -> List[List[str]]:
 
 
 def check_segment(raw: List[str], piped: List[str], bodies: List[str], cmd: str, here: Path, branch_created: bool,
-                  vault: Path, g: G, depth: int, exported: bool = False) -> Tuple[Optional[str], List[str], Path, bool]:
+                  vault: Path, g: G, depth: int) -> Tuple[Optional[str], List[str], Path, bool]:
     """One segment of check_command: (deny reason | None, contexts, the cwd after it, whether a
-    branch was created so far). `exported`: an earlier segment, or the command running this one, set a
-    variable (lease_env_set)."""
+    branch was created so far)."""
     contexts: List[str] = []
     while raw and raw[0] in KEYWORDS:
         raw = raw[1:]
@@ -3078,9 +3060,6 @@ def check_segment(raw: List[str], piped: List[str], bodies: List[str], cmd: str,
     reason = check_lease_release(seg, g)                     # design 2026-10-15: the delete's early refusal
     if reason:
         return reason, [], here, branch_created
-    reason = lease_env_set(raw, exported) or lease_script_elsewhere(raw, here, g, cmd)   # v0.13.3: plain, this home's
-    if reason:
-        return reason, [], here, branch_created
     if seg[0] == "builtin" and len(seg) > 1 and seg[1] in ("cd", "pushd", "popd"):
         seg = seg[1:]                                                   # `builtin cd …` is cd
     if seg[0] in ("cd", "pushd", "popd"):
@@ -3095,7 +3074,7 @@ def check_segment(raw: List[str], piped: List[str], bodies: List[str], cmd: str,
     rhead = os.path.basename(run[0])
     if k:
         penv = dict(penv)
-        penv.update(t.split("=", 1) for t in seg[:k] if ASSIGN.match(t))
+        penv.update((t.split("=", 1)[0].rstrip("+"), t.split("=", 1)[1]) for t in seg[:k] if ASSIGN.match(t))
     inner = None
     if rhead in SHELLS:
         inner = shell_inner(run)
@@ -3115,8 +3094,7 @@ def check_segment(raw: List[str], piped: List[str], bodies: List[str], cmd: str,
     elif head == "watch":
         inner = watch_inner(seg)
     if inner is not None:
-        # a variable set for the shell, or before it, reaches the commands in its string
-        reason, more = check_command(inner, here, g, depth + 1, exported=exported or sets_variable(raw, seg, k))
+        reason, more = check_command(inner, here, g, depth + 1)
         if reason:
             return reason, [], here, branch_created
         contexts += more
