@@ -1597,3 +1597,35 @@ PY
   [ -f "$S/.removing-by-hand/notes" ] || { echo "a folder it never names was deleted"; return 1; }
   [ -f "$S/.removing-20200101-000000/notes" ] || { echo "a folder without the pid part was deleted"; return 1; }
 }
+
+@test "wave 2: the safety copy takes from scratch what the cleaner keeps — a worktree of a target whose git folder is outside target/, a moved one — and not a cp -R copy of a checkout" {
+  E="$B/elsewhere-repo"
+  git init -q -b main "$E"; printf 'e\n' > "$E/e.txt"; git -C "$E" add -A; cmt "$E" -m e
+  git -C "$E" worktree add -q -b lwmain "$DAEDALUS_HOME/target/lw" main
+  SC="$DAEDALUS_HOME/worktrees/01/scratch"; mkdir -p "$SC"
+  git -C "$DAEDALUS_HOME/target/lw" worktree add -q -b lwwork "$SC/lwwt" lwmain
+  printf 'L\n' > "$SC/lwwt/lw-untracked.txt"
+  # and one of that target moved in with mv: only git's record, read through the target's own git folder, finds it
+  git -C "$DAEDALUS_HOME/target/lw" worktree add -q -b lwmoved "$B/lw-elsewhere" lwmain
+  printf 'LM\n' > "$B/lw-elsewhere/lw-moved-untracked.txt"; mv "$B/lw-elsewhere" "$SC/lw-moved"
+  git -C "$T" worktree add -q -b movedwork2 "$B/made-elsewhere2" main
+  printf 'M\n' > "$B/made-elsewhere2/moved2-untracked.txt"
+  mv "$B/made-elsewhere2" "$SC/moved-wt"
+  git -C "$T" worktree add -q -b origwork "$B/orig" main
+  printf 'C\n' > "$B/orig/orig-untracked.txt"
+  cp -R "$B/orig" "$SC/copy"; printf 'X\n' > "$SC/copy/copy-only.txt"
+  run python3 "$UP"
+  S="$(newest)"
+  [ -f "$S/manifest.json" ] || { echo "no copy: $output"; return 1; }
+  run python3 - "$S/manifest.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+files = [f["path"] for r in m["repos"] for f in r.get("files", [])]
+assert any(p.endswith("lw-untracked.txt") for p in files), ("outside-git-folder worktree not copied", files)
+assert any(p.endswith("moved2-untracked.txt") for p in files), ("moved worktree not copied", files)
+assert any(p.endswith("lw-moved-untracked.txt") for p in files), ("moved worktree of the outside target not copied", files)
+assert not any(p.endswith("copy-only.txt") for p in files), ("the cp -R copy was copied", files)
+print("ok")
+PY
+  [ "$output" = ok ] || { echo "$output"; return 1; }
+}

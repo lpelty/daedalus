@@ -2024,30 +2024,29 @@ def _snap_repos(root: Path) -> List[dict]:
         return (os.path.basename(real) == "scratch" and os.path.dirname(parent) == trees_real
                 and re.fullmatch(r"[0-9]{2}", os.path.basename(parent)) is not None)
 
-    tgt_real = os.path.realpath(str(tgt))
+    import leaselib as ll
 
     def target_worktree(d: str, name: str) -> bool:
-        """<d>/<name> is a .git FILE whose gitdir: line names a folder inside a target repository's worktrees/ —
-        <d> is a linked worktree of a target, wherever git's record says it is. Read as text, never with git."""
+        """<d>/<name> is a .git FILE (or link), and the cleaner would keep <d> (leaselib.scratch_checkout, the one
+        decision for both: git's own record, read from files): a linked worktree of a target, here or moved here, or
+        one whose record could not be read. A copy of a checkout, or a pruned record's leftover, is not copied."""
         p = os.path.join(d, name)
         try:
-            if not os.path.isfile(p) or os.path.islink(p) or os.path.getsize(p) > 4096:
-                return False
-            with open(p, "rb") as fh:
-                first = fh.read(4097).decode("utf-8", "surrogateescape").splitlines()[:1]
+            if os.path.islink(p):
+                dest: Optional[str] = os.readlink(p)
+            else:
+                dest = ll.parse_gitfile(ll._read_small(p))
         except (OSError, ValueError):
-            return False
-        m = re.match(r"^gitdir:\s*(.+?)\s*$", first[0]) if first else None
-        if not m or "\0" in m.group(1):
-            return False
-        gd = os.path.realpath(os.path.join(d, m.group(1)))
-        return gd.startswith(tgt_real + os.sep) and os.path.basename(os.path.dirname(gd)).casefold() == "worktrees"
+            return True                          # cannot be read: the cleaner keeps it, so it is copied
+        if dest is None:
+            return True
+        return ll.scratch_checkout(root, os.path.realpath(d), dest)[0] != ll.SCRATCH_GOES
 
     def scratch_walk(top: str) -> List[str]:
-        """v0.13.3 final review (Important 3): inside a scratch folder only the linked worktrees of a target are
-        copied — real work kept there on every route of the cleaner — even one moved in with mv, whose record in
-        git names another path and so is not reached through the repository's worktree list. A clone (its own .git
-        folder) is throwaway: neither copied nor walked into."""
+        """v0.13.3 final review (Important 3; wave 2): inside a scratch folder only what the cleaner keeps is copied
+        — a linked worktree of a target, even one moved in with mv (git's record names another path, so the
+        repository's worktree list does not reach it), and one whose record cannot be read. A clone (its own .git
+        folder) and a copy of a checkout are throwaway: not copied, and a clone is not walked into."""
         found = []
         for dirpath, dirnames, filenames in os.walk(top):
             real = os.path.realpath(dirpath)
@@ -2056,7 +2055,7 @@ def _snap_repos(root: Path) -> List[dict]:
                 continue
             walked.add(real)
             gits = [n for n in dirnames + filenames if n.casefold() == ".git"]
-            if any(target_worktree(dirpath, n) for n in gits if n in filenames):
+            if any(target_worktree(dirpath, n) for n in gits if n in filenames or os.path.islink(os.path.join(dirpath, n))):
                 found.append(dirpath)
             if any(n in dirnames for n in gits):
                 dirnames[:] = []           # a repository of its own: throwaway, not walked

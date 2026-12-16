@@ -5335,38 +5335,200 @@ CLEAN_SCRATCH_CHECKOUT = _CheckoutWhy("a checkout of %s in scratch, with work gi
                                       "worktree remove %s` removes it", CLEAN_KEPT_BY_RULE)
 
 
-def target_git_roots(home: Path) -> Optional[List[Tuple[str, str]]]:
-    """Where the home's target repositories keep their git folders, as (the name under target/ — "" for target/
-    itself —, its real path): target/ and each entry directly in it (target/<repo> may be a link, whose real path is
-    elsewhere). None when target/ cannot be listed — the caller cannot tell, and keeps."""
+CLEAN_SCRATCH_MOVED = _CheckoutWhy("a checkout of %s moved into scratch (git's record still names %s); `git -C "
+                                   "target/%s worktree repair %s`, then `git -C target/%s worktree remove %s`, "
+                                   "removes it", CLEAN_KEPT_BY_RULE)
+
+
+class Undecided(Exception):
+    """scratch_checkout could not decide: its words say why. The caller keeps what it was judging."""
+
+
+def parse_gitfile(data: bytes) -> Optional[str]:
+    """The folder a .git FILE's first line names (`gitdir: <path>`), as written; None when it names none git can use
+    (no such line, or a NUL in it). The one reader of a .git file's text for the cleaner and the safety copy."""
+    first = data.decode("utf-8", "surrogateescape").splitlines()[:1]
+    m = re.match(r"^gitdir:\s*(.+?)\s*$", first[0]) if first else None
+    if not m or "\0" in m.group(1):
+        return None
+    return m.group(1)
+
+
+def _read_small(path: str) -> bytes:
+    """A regular file of at most GITFILE_MAX bytes, read without following a link at its last step and without
+    waiting on a FIFO. Raises OSError (EFBIG words for a larger one) or ValueError when it is not a regular file."""
+    fd = os.open(path, _FILE_FLAGS)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("it is not a regular file")
+        data = os.read(fd, GITFILE_MAX + 1)
+    finally:
+        os.close(fd)
+    if len(data) > GITFILE_MAX:
+        raise ValueError("it is larger than %d bytes" % GITFILE_MAX)
+    return data
+
+
+def _git_folder_of(work: str) -> Optional[str]:
+    """The real path of the common git folder of the checkout at <work>, read from files as _common_git_dir reads it
+    (its .git folder, or the folder its .git file names, then that folder's commondir) — but strict: None only when
+    <work> has no .git at all; raises OSError or ValueError when it has one that cannot be read or does not parse
+    (_common_git_dir answers None for both, and "cannot tell" must never read as "not a target")."""
+    g = os.path.join(work, ".git")
+    try:
+        st = os.stat(g)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(st.st_mode):
+        gd = g
+    elif stat.S_ISREG(st.st_mode):
+        dest = parse_gitfile(_read_small(g))
+        if dest is None:
+            raise ValueError("its .git file names no git folder")
+        gd = os.path.join(work, dest)
+    else:
+        return None
+    try:
+        c = _read_small(os.path.join(gd, "commondir")).decode("utf-8", "surrogateescape").strip()
+        if c:
+            gd = os.path.join(gd, c)
+    except FileNotFoundError:
+        pass
+    return os.path.realpath(gd)
+
+
+def _target_of_common(home: Path, common: str) -> Optional[str]:
+    """Which of the home's target repositories has <common> (a real path) as its common git folder — its path under
+    target/ — or None when none has. A target is each folder directly in target/ (through a link too), each
+    repository whose checkout lies under one of them (a nested repository), and each linked worktree of <common>
+    recorded under one of them (a target that is itself a linked worktree). Its git folder may be anywhere: a target
+    that is a linked worktree of a repository elsewhere, or made with --separate-git-dir. Raises Undecided when no
+    target matched and one could not be read: that one might have been it."""
     tgt = home / "target"
     try:
         names = sorted(os.listdir(str(tgt)))
     except FileNotFoundError:
-        return []
-    except OSError:
         return None
+    except OSError as e:
+        raise Undecided("target/ could not be listed (%s)" % _err_words(e))
+    errs: List[str] = []
     roots = [("", os.path.realpath(str(tgt)))]
     for n in names:
-        r = os.path.realpath(str(tgt / n))
-        if not any(r == x or r.startswith(x + os.sep) for _, x in roots):
-            roots.append((n, r))
-    return roots
-
-
-def target_worktree_repo(gitdir: str, roots: List[Tuple[str, str]]) -> Optional[str]:
-    """The target repository (its path under target/) whose linked-worktree record the real path <gitdir> is — a
-    folder directly inside a `worktrees` folder, under one of <roots> (target_git_roots) — else None. Decided on the
-    path alone: a record git has pruned still counts, the checkout's work is there either way."""
-    if os.path.basename(os.path.dirname(gitdir)).casefold() != "worktrees":
-        return None
-    for label, r in roots:
-        if not gitdir.startswith(r + os.sep):
+        w = os.path.join(str(tgt), n)
+        if not os.path.isdir(w):
             continue
-        parts = gitdir[len(r) + 1:].split(os.sep)
-        cut = next((k for k, x in enumerate(parts) if _is_git_marker(x)), len(parts) - 2)
-        return "/".join(x for x in [label] + parts[:cut] if x) or "."
+        roots.append((n, os.path.realpath(w)))
+        try:
+            if _git_folder_of(w) == common:
+                return n
+        except (OSError, ValueError) as e:
+            errs.append("target/%s's git folder could not be read (%s)" % (n, _err_words(e)))
+
+    def label_of(w: str) -> Optional[str]:
+        for label, r in roots:
+            if w == r or w.startswith(r + os.sep):
+                return "/".join(x for x in (label, w[len(r):].strip(os.sep)) if x) or "."
+        return None
+
+    def matches(w: str) -> Optional[str]:
+        lab = label_of(w)
+        if lab is None:
+            return None
+        try:
+            return lab if _git_folder_of(w) == common else None
+        except (OSError, ValueError) as e:
+            errs.append("target/%s's git folder could not be read (%s)" % (lab, _err_words(e)))
+            return None
+
+    if _is_git_marker(os.path.basename(common)):
+        got = matches(os.path.dirname(common))
+        if got:
+            return got
+    try:
+        recs = sorted(os.listdir(os.path.join(common, "worktrees")))
+    except FileNotFoundError:
+        recs = []
+    except OSError as e:
+        recs = []
+        errs.append("%s/worktrees could not be listed (%s)" % (common, _err_words(e)))
+    for r in recs:
+        try:
+            rec = parse_gitdir_record(os.path.join(common, "worktrees", r))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as e:
+            errs.append("git's record %s could not be read (%s)" % (r, _err_words(e)))
+            continue
+        got = matches(os.path.realpath(os.path.dirname(rec)))
+        if got:
+            return got
+    if errs:
+        raise Undecided(errs[0])
     return None
+
+
+def parse_gitdir_record(admin: str) -> str:
+    """The path git records for a linked worktree's .git, from <admin>/gitdir (relative to <admin> when it is not
+    absolute). Raises FileNotFoundError when there is no such file, OSError or ValueError when it cannot be read or
+    is empty."""
+    rec = _read_small(os.path.join(admin, "gitdir")).decode("utf-8", "surrogateescape").strip()
+    if not rec or "\0" in rec:
+        raise ValueError("it is empty or garbled")
+    return rec if os.path.isabs(rec) else os.path.normpath(os.path.join(admin, rec))
+
+
+SCRATCH_GOES, SCRATCH_KEPT, SCRATCH_MOVED, SCRATCH_UNDECIDED = "goes", "kept", "moved", "undecided"
+
+
+def scratch_checkout(home: Path, checkout: str, dest: str) -> Tuple[str, str, str]:
+    """v0.13.3 final review, wave 2: whether the folder <checkout> (a real path in scratch) whose .git FILE (or link)
+    names <dest> is a checkout of one of the home's targets that must be kept. Git's own record decides, read from
+    files, never by running git in the folder. The one decision for the cleaner and the safety copy:
+    (SCRATCH_KEPT, the target, "") — git's record of that worktree names this folder;
+    (SCRATCH_MOVED, the target, the path the record names) — the record names a path that is not there: moved here;
+    (SCRATCH_GOES, "", "") — the record names another checkout that points back at it (this is a copy), or there is
+    no record (pruned), or the folder <dest> names is not a target's worktree record (as a standalone clone);
+    (SCRATCH_UNDECIDED, "", why) — anything that could not be read or does not fit: the caller keeps it.
+    Never raises."""
+    try:
+        admin = os.path.realpath(os.path.join(checkout, dest))
+        if os.path.basename(os.path.dirname(admin)).casefold() != "worktrees":
+            return SCRATCH_GOES, "", ""
+        try:
+            target = _target_of_common(home, os.path.dirname(os.path.dirname(admin)))
+        except Undecided as e:
+            return SCRATCH_UNDECIDED, "", "whose checkout it is cannot be told: %s" % e
+        if target is None:
+            return SCRATCH_GOES, "", ""
+        try:
+            ast = os.lstat(admin)
+        except FileNotFoundError:
+            return SCRATCH_GOES, "", ""          # git pruned the record: nothing of git's is in it
+        if not stat.S_ISDIR(ast.st_mode):
+            return SCRATCH_UNDECIDED, "", "git's record %s of it is not a folder" % admin
+        try:
+            recorded = parse_gitdir_record(admin)
+        except (OSError, ValueError) as e:
+            return SCRATCH_UNDECIDED, "", "git's record %s of it could not be read (%s)" % (admin, _err_words(e))
+        if os.path.realpath(os.path.dirname(recorded)) == os.path.realpath(checkout) and \
+                _is_git_marker(os.path.basename(recorded)):
+            return SCRATCH_KEPT, target, ""
+        try:
+            os.lstat(recorded)
+        except FileNotFoundError:
+            return SCRATCH_MOVED, target, recorded
+        try:
+            back = parse_gitfile(_read_small(recorded))
+        except (OSError, ValueError) as e:
+            return SCRATCH_UNDECIDED, "", ("git's record names %s, which could not be read (%s)"
+                                           % (recorded, _err_words(e)))
+        if back is not None and \
+                os.path.realpath(os.path.join(os.path.dirname(recorded), back)) == admin:
+            return SCRATCH_GOES, "", ""          # a copy of a checkout that is still there
+        return SCRATCH_UNDECIDED, "", "git's record names %s, which does not point back to it" % recorded
+    except Exception as e:                      # nothing unexpected may read as "goes"
+        return SCRATCH_UNDECIDED, "", "it could not be judged (%s)" % (_err_words(e) or type(e).__name__)
 
 
 def _scratch_gitfile_why(fd: int, name: str, seen: os.stat_result, folder: Path, rel: str,
@@ -5377,9 +5539,12 @@ def _scratch_gitfile_why(fd: int, name: str, seen: os.stat_result, folder: Path,
     <name> in the open folder <fd>, its lstat <seen>; <folder> the real path of the folder holding it; <rel> its path
     inside the entry) is read as text, never with git: None — the entry may go — only on positive evidence that it
     is not such a checkout: a .git FOLDER (a clone of its own: throwaway, PROP-049's 8.8 GB copy), a .git git cannot
-    use (a FIFO, a socket, a device), or a .git file or link naming a git folder that is not a target repository's
-    worktree record. A checkout of a target is kept by rule (CLEAN_SCRATCH_CHECKOUT); a .git file too large, that
-    cannot be read or does not parse, or a target/ that cannot be listed, might be one and keeps the entry too."""
+    use (a FIFO, a socket, a device), or a .git file or link that scratch_checkout says goes. Wave 2 (the re-review):
+    the first rule — "its gitdir lies in a worktrees/ folder under target/" — deleted a worktree of a target whose
+    git folder is elsewhere, and kept a cp -R copy of a checkout for good; git's own record decides now
+    (scratch_checkout). A checkout of a target is kept by rule (CLEAN_SCRATCH_CHECKOUT, or CLEAN_SCRATCH_MOVED naming
+    `git worktree repair`); a .git file too large, that cannot be read or does not parse, or any record that cannot be
+    read, keeps the entry with the reason."""
     why = _scratch_gitfile_judge(fd, name, seen, folder, rel, home)
     return None if why is None else _CheckoutWhy(why, _outcome(why), _needs(why))
 
@@ -5411,26 +5576,21 @@ def _scratch_gitfile_judge(fd: int, name: str, seen: os.stat_result, folder: Pat
             os.close(f)
         if len(data) > GITFILE_MAX:
             return CLEAN_GITFILE_BIG % (rel, GITFILE_MAX)
-        first = data.decode("utf-8", "surrogateescape").splitlines()[:1]
-        m = re.match(r"^gitdir:\s*(.+?)\s*$", first[0]) if first else None
-        if not m or "\0" in m.group(1):
+        dest = parse_gitfile(data)
+        if dest is None:
             return CLEAN_GITFILE_UNPARSED % rel
-        dest = m.group(1)
     else:
         return None                   # a FIFO, a socket or a device: git cannot use it as a .git
     if home is None:
         return CLEAN_GITFILE_UNREAD % (rel, "the home it belongs to was not given")
-    roots = target_git_roots(home)
-    if roots is None:
-        return CLEAN_GITFILE_UNREAD % (rel, "target/ could not be listed to tell whose checkout it is")
-    try:
-        gitdir = os.path.realpath(os.path.join(str(folder), dest))
-    except (OSError, ValueError) as e:
-        return CLEAN_GITFILE_UNREAD % (rel, _err_words(e))
-    repo = target_worktree_repo(gitdir, roots)
-    if repo is None:
+    verdict, target, words = scratch_checkout(home, str(folder), dest)
+    if verdict == SCRATCH_GOES:
         return None
-    return CLEAN_SCRATCH_CHECKOUT % (repo, repo, folder)
+    if verdict == SCRATCH_KEPT:
+        return CLEAN_SCRATCH_CHECKOUT % (target, target, folder)
+    if verdict == SCRATCH_MOVED:
+        return CLEAN_SCRATCH_MOVED % (target, words, target, folder, target, folder)
+    return _Why(words, CLEAN_COULD_NOT, NEEDS_GITFILE)
 
 
 def _survey(parent_fd: int, name: str, real: Path, build: bool,

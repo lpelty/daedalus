@@ -5068,18 +5068,19 @@ checkouts_kept() {
 
 @test "final review (Important 3): a linked worktree of the target in scratch is kept by the typed clean, with a line naming git worktree remove; a standalone clone beside it goes" {
   LS create >/dev/null; CLAUDE_CODE_SESSION_ID=sA LS claim 01 >/dev/null
-  scratch_checkouts 01
+  scratch_checkouts 01; RT="$(cd "$BATS_TEST_TMPDIR" && pwd -P)"
   for flag in --dry-run --; do
     run CA "$flag" "$S/wt" "$S/proj"
     [ "$status" -eq 1 ] || { echo "$flag: $status $output"; return 1; }
     case "$output" in *"refused: $S/wt: a checkout of thing in scratch, with work git keeps there; \`git -C target/thing worktree remove $S/wt\` removes it. Nothing was deleted for it."*) : ;; *) echo "$flag: $output"; return 1 ;; esac
-    case "$output" in *"refused: $S/proj: a checkout of thing in scratch, with work git keeps there; \`git -C target/thing worktree remove $S/proj/moved\` removes it."*) : ;; *) echo "$flag: $output"; return 1 ;; esac
+    # wave 2: git's record names the path it was made at, so it was moved here, and needs repair first
+    case "$output" in *"refused: $S/proj: a checkout of thing moved into scratch (git's record still names $RT/made-elsewhere01/.git); \`git -C target/thing worktree repair $S/proj/moved\`, then \`git -C target/thing worktree remove $S/proj/moved\`, removes it."*) : ;; *) echo "$flag: $output"; return 1 ;; esac
     checkouts_kept || return 1
   done
   run CA
   [ "$status" -eq 0 ] || { echo "$status $output"; return 1; }
   case "$output" in *"kept: $S/wt: a checkout of thing in scratch"*) : ;; *) echo "$output"; return 1 ;; esac
-  case "$output" in *"kept: $S/proj: a checkout of thing in scratch"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"kept: $S/proj: a checkout of thing moved into scratch"*) : ;; *) echo "$output"; return 1 ;; esac
   case "$output" in *"deleted: $S/clone ("*) : ;; *) echo "$output"; return 1 ;; esac
   [ ! -e "$S/clone" ] || { echo "the standalone clone stayed"; return 1; }
   checkouts_kept || return 1
@@ -5239,4 +5240,91 @@ PY
   [ "${lines[0]}" = 01 ] || { echo "$output"; return 1; }
   [ ! -e "$W" ] || { echo "the worktree was not parked"; return 1; }
   case "${lines[1]}" in "Window 01's scratch and build output went with its worktree to state/swept-trees/01-"*": its cleanup had no time to remove them first; they are deleted after 7 days.") : ;; *) echo "$output"; return 1 ;; esac
+}
+
+# --- v0.13.3 final review, wave 2: git's own record decides whether a checkout in scratch is kept ------------------
+# outside_targets — two more targets whose common git folder is outside target/: target/lw, a linked worktree of a
+# repository elsewhere, and target/sep, made with --separate-git-dir; then, in window 01's scratch, a linked worktree
+# of each (lwwt, sepwt) with an uncommitted file
+outside_targets() {
+  E="$BATS_TEST_TMPDIR/elsewhere-repo"
+  git init -q -b main "$E"; printf 'e\n' > "$E/e.txt"; git -C "$E" add -A; cmt "$E" -m e
+  git -C "$E" worktree add -q -b lwmain "$DAEDALUS_HOME/target/lw" main
+  git init -q -b main --separate-git-dir "$BATS_TEST_TMPDIR/sep-git" "$DAEDALUS_HOME/target/sep"
+  printf 's\n' > "$DAEDALUS_HOME/target/sep/s.txt"; git -C "$DAEDALUS_HOME/target/sep" add -A; cmt "$DAEDALUS_HOME/target/sep" -m s
+  S="$DAEDALUS_HOME/worktrees/01/scratch"; mkdir -p "$S"
+  git -C "$DAEDALUS_HOME/target/lw" worktree add -q -b lwwork "$S/lwwt" lwmain
+  git -C "$DAEDALUS_HOME/target/sep" worktree add -q -b sepwork "$S/sepwt" main
+  printf 'u\n' > "$S/lwwt/work.txt"; printf 'u\n' > "$S/sepwt/work.txt"
+}
+outside_kept() {
+  [ -f "$S/lwwt/work.txt" ] || { echo "the worktree of the linked target went"; return 1; }
+  [ -f "$S/sepwt/work.txt" ] || { echo "the worktree of the separate-git-dir target went"; return 1; }
+}
+
+@test "wave 2: a linked worktree of a target whose git folder is outside target/ is kept by the typed clean, the sweep and release --remove" {
+  ignore_build
+  LS create >/dev/null; CLAUDE_CODE_SESSION_ID=sA LS claim 01 >/dev/null; outside_targets
+  run CA "$S/lwwt" "$S/sepwt"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $S/lwwt: a checkout of lw in scratch, with work git keeps there; \`git -C target/lw worktree remove $S/lwwt\` removes it."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"refused: $S/sepwt: a checkout of sep in scratch"*) : ;; *) echo "$output"; return 1 ;; esac
+  outside_kept || return 1
+  run CA; outside_kept || return 1
+  CLAUDE_CODE_SESSION_ID=sA LS release 01 >/dev/null; stale_lease 01
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  outside_kept || return 1
+  [ "$(git -C "$S/lwwt" status --porcelain)" = "?? work.txt" ] || { echo "the kept worktree no longer works: $output"; return 1; }
+}
+
+@test "wave 2: release --remove keeps a linked worktree of a target whose git folder is outside target/" {
+  ignore_build
+  LS create >/dev/null; CLAUDE_CODE_SESSION_ID=sA LS claim 01 >/dev/null; outside_targets
+  run LS release 01 --remove --force
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  outside_kept || return 1
+}
+
+@test "wave 2: a cp -R copy of the window's own checkout in scratch is scratch — it goes on every route, and the scratch folder goes with the window" {
+  ignore_build
+  LS create >/dev/null; CLAUDE_CODE_SESSION_ID=sA LS claim 01 >/dev/null
+  S="$DAEDALUS_HOME/worktrees/01/scratch"; W="$DAEDALUS_HOME/worktrees/01/thing"
+  cp -R "$W" "$S/copy1"
+  run CA "$S/copy1"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$S/copy1" ] || { echo "the typed clean kept a copy"; return 1; }
+  cp -R "$W" "$S/copy2"
+  run CA; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$S/copy2" ] || { echo "the no-path clean kept a copy: $output"; return 1; }
+  cp -R "$W" "$S/copy3"
+  CLAUDE_CODE_SESSION_ID=sA LS release 01 >/dev/null; stale_lease 01
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$DAEDALUS_HOME/worktrees/01" ] || { echo "an orphan scratch folder was left: $output"; ls -R "$DAEDALUS_HOME/worktrees/01" | head; return 1; }
+  # release --remove
+  LS create >/dev/null; CLAUDE_CODE_SESSION_ID=sB LS claim 01 >/dev/null
+  cp -R "$DAEDALUS_HOME/worktrees/01/thing" "$DAEDALUS_HOME/worktrees/01/scratch/copy4"
+  run LS release 01 --remove --force
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$DAEDALUS_HOME/worktrees/01" ] || { echo "release --remove left the copy: $output"; return 1; }
+}
+
+@test "wave 2: a copy of a checkout whose record git has pruned goes" {
+  LS create >/dev/null; CLAUDE_CODE_SESSION_ID=sA LS claim 01 >/dev/null
+  S="$DAEDALUS_HOME/worktrees/01/scratch"
+  git -C "$T" worktree add -q -b side "$BATS_TEST_TMPDIR/side" main
+  cp -R "$BATS_TEST_TMPDIR/side" "$S/sidecopy"
+  git -C "$T" worktree remove --force "$BATS_TEST_TMPDIR/side"
+  run CA "$S/sidecopy"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$S/sidecopy" ] || { echo "a copy with no record stayed"; return 1; }
+}
+
+@test "wave 2: a target whose git folder cannot be read keeps the checkout in scratch, with the reason" {
+  LS create >/dev/null; CLAUDE_CODE_SESSION_ID=sA LS claim 01 >/dev/null; outside_targets
+  chmod 000 "$DAEDALUS_HOME/target/lw/.git"
+  run CA "$S/lwwt"
+  chmod 644 "$DAEDALUS_HOME/target/lw/.git"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $S/lwwt: whose checkout it is cannot be told: target/lw's git folder could not be read"*) : ;; *) echo "$output"; return 1 ;; esac
+  outside_kept || return 1
 }
