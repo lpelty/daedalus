@@ -3916,10 +3916,16 @@ def _tree_bytes(p: Path) -> int:
     return n
 
 
+# v0.13.3 final review (minor 7): the finisher deleted any .removing-* it found — a folder made there by hand, or by
+# anything else, went with no check. Only a name _forget_old writes (.removing-<%Y%m%d-%H%M%S>-<pid>) is finished,
+# and only as a real folder inside the real state/upgrade-snapshot (_snap_dir_ok).
+SNAP_REMOVING_RE = re.compile(r"\.removing-[0-9]{8}-[0-9]{6}-[0-9]+")
+
+
 def _finish_removing(root: Path) -> int:
-    """Delete every state/upgrade-snapshot/.removing-* folder an earlier run left; the bytes that went."""
+    """Delete every state/upgrade-snapshot/.removing-<stamp>-<pid> folder an earlier run left; the bytes that went."""
     try:
-        names = [n for n in os.listdir(str(root / SNAPS)) if n.startswith(SNAP_REMOVING)]
+        names = [n for n in os.listdir(str(root / SNAPS)) if SNAP_REMOVING_RE.fullmatch(n)]
     except OSError:
         return 0
     freed = 0

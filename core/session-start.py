@@ -236,6 +236,10 @@ LOG_LINE = ("Your session log for today is %s (the window goes in its frontmatte
             "`core/lease.sh log` prints the path again.")
 SCRATCH_LINE = ("Scratch for this window: %s (throwaway copies and trial output go here; core/lease.sh clean "
                 "empties it).")
+# v0.13.3 final review (minor 5): a session holding no window was told "Scratch for this window" and that `clean`
+# empties it; it has no window, and `clean` with no path cleans nothing for it — an entry goes by name
+SCRATCH_LINE_NO_WINDOW = ("Scratch for this session: %s (it holds no window; throwaway copies and trial output go "
+                          "here; core/lease.sh clean .claude/scratch/<name> removes an entry).")
 
 
 def _windowless_pen(ll, root: Path, sid: object) -> bool:
@@ -424,7 +428,8 @@ def main() -> int:
             ll.note_tmp_borrower(root, asked, sid, deadline=started_at + ADD_BUDGET_SECS)
         try:
             if ll.ensure_scratch(root, own) is not None:
-                bind_notes.append(SCRATCH_LINE % ll.scratch_dir(root, own))
+                bind_notes.append((SCRATCH_LINE if own is not None else SCRATCH_LINE_NO_WINDOW)
+                                  % ll.scratch_dir(root, own))
         except Exception:
             pass
     # v0.13.3 Task 4 (PROP-049 §4.4, field report 2026-12-15): a cleanup at a session's end or in another terminal's
@@ -446,7 +451,8 @@ def main() -> int:
             cleanup_keys = []
         try:
             if time.time() + ll.CENSUS_SECS <= started_at + ADD_BUDGET_SECS:
-                line = ll.scratch_line(root, time.time() + ll.CENSUS_SECS)
+                line = ll.scratch_line(root, time.time() + ll.CENSUS_SECS,
+                                       windowed=lease_nn not in (None, "prime"))
                 if line:
                     bind_notes.append(line)
         except Exception:

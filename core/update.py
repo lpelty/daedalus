@@ -1618,8 +1618,17 @@ def prune_backups(home: Path, made: str = "") -> Optional[str]:
         for n in names:          # a cut-off run's leftovers: their branch, then the folder, or neither
             st = n[len(BACKUP_REMOVING):]
             # never while a folder of that stamp is there too: the branch is that one's
-            if n.startswith(BACKUP_REMOVING) and _backup_key(st) and _backup_dir_ok(home, n) and st != made \
-                    and st not in names and _branch_gone(home, st):
+            if not (n.startswith(BACKUP_REMOVING) and _backup_key(st) and _backup_dir_ok(home, n) and st != made
+                    and st not in names):
+                continue
+            # v0.13.3 final review (minor 7): the name alone was trusted, and a folder named like a leftover went
+            # with its branch whatever it held. Only one carrying the mark as a regular file was a backup this code
+            # set out to remove; any other is left, with its branch, and said
+            if not _marked(home, n):
+                said.append("The update backup in %s/ was left: it carries no %s mark, so nothing shows its update "
+                            "finished; remove it by hand if it is not needed." % ((BACKUPS / n).as_posix(), BACKUP_DONE))
+                continue
+            if _branch_gone(home, st):
                 freed += _purge(base / n)[0]
         ours = bool(made) and _backup_dir_ok(home, made) and _marked(home, made)
         cands = sorted((n for n in names if n != made and _backup_key(n) and _backup_dir_ok(home, n)

@@ -170,11 +170,13 @@ PY
   [ "$(printf '%s' "$output" | grep -o 'Scratch for this window' | wc -l | tr -d ' ')" = "1" ] || { echo "$output"; return 1; }
   # a visitor holds no window and is told of none
   DIRECT_CALL_ID=c1 run start sV startup
-  case "$output" in *"Scratch for this window"*) echo "$output"; return 1 ;; esac
+  case "$output" in *"Scratch for this"*) echo "$output"; return 1 ;; esac
   # a session holding no window (no terminal registry entry: not numbered) is told the shared one, made if missing
   [ ! -e "$DAEDALUS_HOME/.claude/scratch" ]
   run start sH startup; [ "$status" -eq 0 ]
-  case "$output" in *"Scratch for this window: $DAEDALUS_HOME/.claude/scratch (throwaway copies and trial output go here; core/lease.sh clean empties it)."*) : ;; *) echo "$output"; return 1 ;; esac
+  # final review (minor 5): it holds no window, and clean with no path cleans nothing for it — told what works
+  case "$output" in *"Scratch for this session: $DAEDALUS_HOME/.claude/scratch (it holds no window; throwaway copies and trial output go here; core/lease.sh clean .claude/scratch/<name> removes an entry)."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"Scratch for this window"*) echo "$output"; return 1 ;; esac
   [ -d "$DAEDALUS_HOME/.claude/scratch" ] && [ ! -L "$DAEDALUS_HOME/.claude/scratch" ]
 }
 

@@ -1531,3 +1531,22 @@ old_copy() {
   [ -f "$H/state/upgrade-snapshot/20200101-000000/manifest.json" ] || { echo "the copy went"; return 1; }
   case "$(cat "$B/upd.out")" in *Traceback*) cat "$B/upd.out"; return 1 ;; esac
 }
+
+@test "final review (minor 7): a cut-off removal's leftover goes only when it carries the .updated mark; one without it stays with its branch, and the line says so once" {
+  fake_backup 20250101T000000Z file; mv "$H/state/update-backups/20250101T000000Z" "$H/state/update-backups/.removing-20250101T000000Z"
+  git -C "$H" branch -q -D local/before-update-20250101T000000Z
+  fake_backup 20250102T000000Z none; mv "$H/state/update-backups/20250102T000000Z" "$H/state/update-backups/.removing-20250102T000000Z"
+  git -C "$H" branch -q -D local/before-update-20250102T000000Z
+  run python3 - "$REPO/core" "$H" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import update as u
+print(u.prune_backups(Path(sys.argv[2])))
+print(u.prune_backups(Path(sys.argv[2])))
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$H/state/update-backups/.removing-20250101T000000Z" ] || { echo "the marked leftover stayed"; return 1; }
+  [ -f "$H/state/update-backups/.removing-20250102T000000Z/CLAUDE.md" ] || { echo "a leftover with no mark went"; return 1; }
+  [ "${lines[0]}" = "The update backup in state/update-backups/.removing-20250102T000000Z/ was left: it carries no .updated mark, so nothing shows its update finished; remove it by hand if it is not needed." ] || { echo "$output"; return 1; }
+}

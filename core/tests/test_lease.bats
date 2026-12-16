@@ -2909,9 +2909,9 @@ CA() { CLAUDE_CODE_SESSION_ID=sA bash "$DAEDALUS_HOME/core/lease.sh" clean "$@";
   run CA
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   [ "$output" = "Window 01 has no scratch or build output to remove." ] || { echo "$output"; return 1; }
-  # a session holding no window has nothing of its own to clean
+  # a session holding no window cleans nothing with no path, and is told the form that works (final review, minor 5)
   run bash "$H/core/lease.sh" clean
-  [ "$status" -eq 1 ]; case "$output" in *"holds no window"*"name the paths"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ "$status" -eq 1 ]; case "$output" in *"holds no window"*"core/lease.sh clean .claude/scratch/<name>"*) : ;; *) echo "$output"; return 1 ;; esac
   # clean_window runs under the lease lock the sweep already holds: it never takes the lock again (would hang)
   mkdir -p "$H/worktrees/03/thing/.build"; printf 'b\n' > "$H/worktrees/03/thing/.build/o"
   run python3 - "$H" <<'PY'
@@ -5146,4 +5146,97 @@ PY
   case "$output" in *"deleted: $S/other ("*) : ;; *) echo "$output"; return 1 ;; esac
   [ -d "$S/garbled/x" ]; [ -d "$S/big/x" ]; [ -d "$S/locked/x" ]
   [ ! -e "$S/other" ] || { echo "a checkout of a repository outside target/ stayed"; return 1; }
+}
+
+@test "final review (minor 4): the wait seam between a check and its delete honours an automatic cleanup's deadline" {
+  ignore_build
+  LS create >/dev/null; fill_window 01
+  for i in 1 2 3 4; do mkdir -p "$S/e$i"; printf 'x\n' > "$S/e$i/f"; done
+  run --separate-stderr env LEASE_TEST_CLEAN_WAIT_FOR="$BATS_TEST_TMPDIR/never-made" python3 - "$DAEDALUS_HOME" <<'PY'
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+t = time.time()
+L._cleanup_window_locked(Path(sys.argv[1]), "01", time.time() + 1.0)
+d = time.time() - t
+print("within" if d < 1.8 else "past the deadline: %.1f s" % d)
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = within ] || { echo "$output"; return 1; }
+}
+
+@test "final review (minor 5): a session holding no window is told the truth by clean — what works for its scratch is named" {
+  run bash "$DAEDALUS_HOME/core/lease.sh" clean
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  [ "$output" = "daedalus: This session holds no window, so core/lease.sh clean with no path cleans nothing; its scratch folder is .claude/scratch, and an entry there goes by name: core/lease.sh clean .claude/scratch/<name>." ] || { echo "$output"; return 1; }
+  # and that form works, from the home
+  mkdir -p "$DAEDALUS_HOME/.claude/scratch/try"; printf 'x\n' > "$DAEDALUS_HOME/.claude/scratch/try/f"
+  run bash -c 'cd "$DAEDALUS_HOME" && bash core/lease.sh clean .claude/scratch/try'
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$DAEDALUS_HOME/.claude/scratch/try" ] || { echo "the named entry stayed"; return 1; }
+}
+
+@test "final review (minor 5): the scratch-on-disk line for a session holding no window names what it can clean" {
+  mkdir -p "$DAEDALUS_HOME/.claude/scratch"; head -c 3000000 /dev/zero > "$DAEDALUS_HOME/.claude/scratch/x"
+  printf 'leases:\n  scratch_report_mb: 1\n' >> "$DAEDALUS_HOME/config.yaml"
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+print(L.scratch_line(Path(sys.argv[1]), windowed=False))
+print(L.scratch_line(Path(sys.argv[1]), windowed=True))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "${lines[0]}" = "Scratch on disk: 3.0 MB (.claude/scratch: 3.0 MB). This session holds no window; core/lease.sh clean .claude/scratch/<name> removes an entry of .claude/scratch." ] || { echo "$output"; return 1; }
+  [ "${lines[1]}" = "Scratch on disk: 3.0 MB (.claude/scratch: 3.0 MB). core/lease.sh clean empties this window's." ] || { echo "$output"; return 1; }
+}
+
+@test "final review (minor 6): an entry under .claude/scratch the home's repository tracks is refused with the reason; an untracked one goes" {
+  H="$DAEDALUS_HOME"
+  mkdir -p "$H/.claude/scratch/kept/d" "$H/.claude/scratch/loose"
+  printf 't\n' > "$H/.claude/scratch/kept/d/t.txt"; printf 'u\n' > "$H/.claude/scratch/loose/u.txt"
+  printf 't\n' > "$H/.claude/scratch/file.txt"; ln -s "$H/CLAUDE.md" "$H/.claude/scratch/link"
+  git -C "$H" add -f .claude/scratch/kept/d/t.txt .claude/scratch/file.txt .claude/scratch/link
+  git -C "$H" -c user.email=t@x -c user.name=t commit -q -m "files committed in scratch before it was ignored"
+  for flag in --dry-run --; do
+    run bash "$H/core/lease.sh" clean "$flag" "$H/.claude/scratch/kept" "$H/.claude/scratch/file.txt" "$H/.claude/scratch/link"
+    [ "$status" -eq 1 ] || { echo "$flag: $output"; return 1; }
+    for p in kept file.txt link; do
+      case "$output" in *"refused: $H/.claude/scratch/$p: the home's repository tracks files in it; that is work, not scratch. Nothing was deleted for it."*) : ;; *) echo "$flag $p: $output"; return 1 ;; esac
+    done
+  done
+  [ -f "$H/.claude/scratch/kept/d/t.txt" ]; [ -f "$H/.claude/scratch/file.txt" ]; [ -L "$H/.claude/scratch/link" ]
+  run bash "$H/core/lease.sh" clean "$H/.claude/scratch/loose"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$H/.claude/scratch/loose" ] || { echo "the untracked entry stayed"; return 1; }
+}
+
+@test "final review (minor 8): a session end with no time to clean a window whose worktree is parked records it, and the next start says so in a full sentence" {
+  ignore_build
+  LS create >/dev/null; fill_window 01
+  CLAUDE_CODE_SESSION_ID=sA LS claim 01 >/dev/null; CLAUDE_CODE_SESSION_ID=sA LS release 01 >/dev/null
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+L.SESSION_END_PRUNE_BY = 0
+print(L.session_end_sweep(Path(sys.argv[1]), "sA"))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  # the next start is another process: what this one recorded it says
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+print("01")
+print("\n".join(L.pending_cleanups(Path(sys.argv[1]))[0]))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "${lines[0]}" = 01 ] || { echo "$output"; return 1; }
+  [ ! -e "$W" ] || { echo "the worktree was not parked"; return 1; }
+  case "${lines[1]}" in "Window 01's scratch and build output went with its worktree to state/swept-trees/01-"*": its cleanup had no time to remove them first; they are deleted after 7 days.") : ;; *) echo "$output"; return 1 ;; esac
 }

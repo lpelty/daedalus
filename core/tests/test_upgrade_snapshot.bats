@@ -1585,3 +1585,15 @@ PY
   [ "$output" = ok ] || { echo "$output"; return 1; }
   if copied "$c"; then echo "the clone in scratch was copied"; return 1; fi
 }
+
+@test "final review (minor 7): the safety-copy removal finishes only a leftover named as its own code names one, a real folder in the real state/upgrade-snapshot" {
+  run python3 "$UP"                      # an upgrade that finished: nothing pending
+  S="$DAEDALUS_HOME/state/upgrade-snapshot"
+  mkdir -p "$S/.removing-20200101-000000-1/20200101-000000" "$S/.removing-by-hand" "$S/.removing-20200101-000000"
+  printf 'x\n' > "$S/.removing-20200101-000000-1/20200101-000000/f"
+  printf 'mine\n' > "$S/.removing-by-hand/notes"; printf 'mine\n' > "$S/.removing-20200101-000000/notes"
+  run python3 "$UP" --auto-forget
+  [ ! -e "$S/.removing-20200101-000000-1" ] || { echo "its own leftover stayed: $output"; return 1; }
+  [ -f "$S/.removing-by-hand/notes" ] || { echo "a folder it never names was deleted"; return 1; }
+  [ -f "$S/.removing-20200101-000000/notes" ] || { echo "a folder without the pid part was deleted"; return 1; }
+}
