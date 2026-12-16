@@ -1386,8 +1386,10 @@ old_copy() {
 }
 
 @test "an update whose upgrade stopped leaves no marker and removes no older backup and no safety copy; doctor findings alone still count as a finished update" {
+  # three marked older backups: a prune that ran anyway would remove the oldest (fix round 2, finding 1)
   fake_backup 20250101T000000Z file
   fake_backup 20250102T000000Z file
+  fake_backup 20250103T000000Z file
   old_copy 20200101-000000
   local_edit
   : > "$B/stop"
@@ -1395,19 +1397,24 @@ old_copy() {
   [ "$status" -eq 2 ] || { echo "status $status: $output"; return 1; }
   case "$output" in *"The upgrade stopped:"*) : ;; *) echo "$output"; return 1 ;; esac
   case "$output" in *"update backup"*|*"safety copies"*) echo "$output"; return 1 ;; esac
-  [ "$(ls "$H/state/update-backups" | grep -c .)" = 3 ] || { ls "$H/state/update-backups"; return 1; }
+  [ "$(ls "$H/state/update-backups" | grep -c .)" = 4 ] || { ls "$H/state/update-backups"; return 1; }
+  for s in 20250101T000000Z 20250102T000000Z 20250103T000000Z; do
+    has_branch "$s" || { echo "$s's branch went"; return 1; }
+  done
   D="$(ls "$H/state/update-backups" | sort | tail -1)"
-  [ "$D" != 20250102T000000Z ] || { echo "no new backup"; return 1; }
+  [ "$D" != 20250103T000000Z ] || { echo "no new backup"; return 1; }
   [ ! -e "$H/state/update-backups/$D/.updated" ] || { echo "a stopped upgrade marked its backup"; return 1; }
   [ -f "$H/state/upgrade-snapshot/20200101-000000/manifest.json" ] || { echo "a safety copy went"; return 1; }
   # doctor findings alone: the update finished, so it marks and prunes
   git -C "$H" reset -q --hard "v$N"; printf '%s\n' "$N" > "$H/state/upgraded-to"; local_edit
   STUB_DOCTOR_MISSING="a thing doctor wants" run upd update
   [ "$status" -eq 2 ] || { echo "status $status: $output"; return 1; }
-  case "$output" in *"Doctor: a thing doctor wants."*"Removed 1 older update backup (the newest 2 are kept)."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"Doctor: a thing doctor wants."*"Removed 2 older update backups (the newest 2 are kept)."*) : ;; *) echo "$output"; return 1 ;; esac
   E="$(ls "$H/state/update-backups" | sort | tail -1)"
   [ -f "$H/state/update-backups/$E/.updated" ] || { echo "doctor findings alone kept the marker off"; return 1; }
   [ ! -e "$H/state/update-backups/20250101T000000Z" ] || { echo "the oldest marked backup stayed"; return 1; }
+  [ ! -e "$H/state/update-backups/20250102T000000Z" ] || { echo "the second marked backup stayed"; return 1; }
+  [ -d "$H/state/update-backups/20250103T000000Z" ] || { echo "the newest marked backup went"; return 1; }
 }
 
 @test "the backup this update made is never removed, even when two marked backups are dated after it" {
@@ -1432,7 +1439,9 @@ old_copy() {
   STUB_LOCK_BACKUPS=1 run upd update
   chmod 755 "$H/state/update-backups"
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
-  case "$output" in *"update backup"*) echo "$output"; return 1 ;; esac
+  # the folder could not be moved aside: said once, naming it (fix round 2, finding 6)
+  [ "$(printf '%s\n' "$output" | grep -c 'update backup')" = 1 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "The update backup in state/update-backups/20250101T000000Z/ was left: it could not be moved aside to be removed (Permission denied)." || { echo "$output"; return 1; }
   [ -d "$H/state/update-backups/20250101T000000Z" ] || { echo "the folder went"; return 1; }
   has_branch 20250101T000000Z || { echo "the branch went without its folder"; return 1; }
   [ ! -e "$H/state/cleanups.json" ] || { cat "$H/state/cleanups.json"; return 1; }
@@ -1450,10 +1459,49 @@ old_copy() {
   if has_branch 20250102T000000Z; then echo "its branch stayed"; return 1; fi
 }
 
-@test "the safety-copy check run by daedalus update has a time limit: past it every copy stays and the line says so" {
+@test "the safety-copy check run by daedalus update has a time limit: past it the child and its own children are stopped, the copies are safe and the line says so" {
   old_copy 20200101-000000
-  DAEDALUS_UPDATE_FORGET_SECS=0 run upd update
+  mkdir -p "$B/bin"
+  real="$(command -v git)"
+  # a git that hangs only when the check reads the copy's repository, its pid written first
+  printf '#!/bin/bash\ncase " $* " in *" %s "*) echo $$ > "%s/gc.pid"; exec sleep 60 ;; esac\nexec "%s" "$@"\n' "$B/proj" "$B" "$real" > "$B/bin/git"
+  chmod +x "$B/bin/git"
+  DAEDALUS_UPDATE_FORGET_SECS=3 PATH="$B/bin:$PATH" run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
-  printf '%s\n' "$output" | grep -qxF "The upgrade's safety copies were kept: checking them against target/ did not finish within 0 seconds." || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "The removal of the upgrade's safety copies did not finish within 3 seconds; nothing they held is lost, and the next update finishes it." || { echo "$output"; return 1; }
   [ -f "$H/state/upgrade-snapshot/20200101-000000/manifest.json" ] || { echo "the copy went"; return 1; }
+  [ -s "$B/gc.pid" ] || { echo "the check never reached git"; return 1; }
+  gc="$(cat "$B/gc.pid")"
+  i=0; while kill -0 "$gc" 2>/dev/null && [ "$i" -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
+  if kill -0 "$gc" 2>/dev/null; then kill "$gc"; echo "the check's git was left running"; return 1; fi
+}
+
+@test "the time limit takes only a finite positive number of seconds; inf or 1e400 is the default and never fails the update" {
+  for v in inf 1e400 -5 nan; do
+    old_copy 20200101-000000
+    printf '%s\n' "$N" > "$H/state/upgraded-to"; git -C "$H" reset -q --hard "v$N"
+    DAEDALUS_UPDATE_FORGET_SECS="$v" run upd update
+    [ "$status" -eq 0 ] || { echo "$v: status $status: $output"; return 1; }
+    case "$output" in *Traceback*|*"Not updated"*) echo "$v: $output"; return 1 ;; esac
+    printf '%s\n' "$output" | grep -qxF "Removed the upgrade's safety copies (1, 0.3 MB): the target still has everything they held." || { echo "$v: $output"; return 1; }
+  done
+}
+
+@test "a backup's branch counts as absent only when git says there is no such ref: a check that fails leaves the folder and the branch" {
+  fake_backup 20250101T000000Z file
+  fake_backup 20250102T000000Z file
+  fake_backup 20250103T000000Z file
+  local_edit
+  mkdir -p "$B/bin"
+  real="$(command -v git)"
+  printf '#!/bin/bash\ncase " $* " in *" show-ref "*"before-update-"*|*" rev-parse "*"before-update-"*) exit 128 ;; esac\nexec "%s" "$@"\n' "$real" > "$B/bin/git"
+  chmod +x "$B/bin/git"
+  PATH="$B/bin:$PATH" run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  case "$output" in *"Removed"*"update backup"*) echo "$output"; return 1 ;; esac
+  for s in 20250101T000000Z 20250102T000000Z 20250103T000000Z; do
+    [ -f "$H/state/update-backups/$s/.updated" ] || { ls -A "$H/state/update-backups"; return 1; }
+    has_branch "$s" || { echo "$s's branch went"; return 1; }
+  done
+  if ls -A "$H/state/update-backups" | grep -q '^\.removing-'; then ls -A "$H/state/update-backups"; return 1; fi
 }

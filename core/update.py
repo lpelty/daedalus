@@ -72,6 +72,7 @@ from __future__ import annotations
 import difflib
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -1553,41 +1554,53 @@ def _bytes_under(p: Path) -> int:
 
 
 def _branch_gone(home: Path, stamp: str) -> bool:
-    """local/before-update-<stamp> is not there, or was deleted now (git branch -D refuses one checked out
-    anywhere: then False)."""
+    """local/before-update-<stamp> is not there, or was deleted now. Fix round 2 (finding 4): any failure of the
+    check (a timeout, git not runnable) was read as "no branch", and the folder went while the branch might still
+    be there. Absent is only git show-ref --verify's own answer for a missing ref, exit 1 (checked by running it:
+    0 when the ref exists, 1 when it does not, 128 when git cannot read the repository); anything else is "cannot
+    tell", and so is a git branch -D that fails or is refused (a branch checked out anywhere): False, the pair stays."""
     branch = "local/before-update-" + stamp
-    if git(home, "rev-parse", "-q", "--verify", "refs/heads/" + branch)[0] != 0:
+    code = git(home, "show-ref", "--verify", "--quiet", "refs/heads/" + branch)[0]
+    if code == 1:
         return True
+    if code != 0:
+        return False
     return git(home, "branch", "-q", "-D", branch)[0] == 0
 
 
-def _purge(path: Path) -> int:
-    """Delete <path> (a folder renamed aside); the bytes that really went — what a failed delete left is finished by
-    a later run."""
+def _purge(path: Path) -> Tuple[int, bool]:
+    """Delete <path> (a folder renamed aside): (the bytes that really went, whether it is gone). What a failed delete
+    left is finished, and counted, by a later run (fix round 2, finding 5)."""
     size = _bytes_under(path)
     shutil.rmtree(str(path), ignore_errors=True)
-    return size - (_bytes_under(path) if os.path.lexists(str(path)) else 0)
+    if os.path.lexists(str(path)):
+        return size - _bytes_under(path), False
+    return size, True
 
 
-def _drop_backup(home: Path, stamp: str) -> Tuple[int, Optional[str]]:
+def _drop_backup(home: Path, stamp: str) -> Tuple[int, bool, Optional[str]]:
     """Remove one backup, its folder and its branch together or neither (fix round 1, finding 4: the branch went
     first, and a rename that then failed left the marked folder without it). The folder is renamed aside to
-    .removing-<stamp> first; then the branch is deleted; if that fails or is refused, the folder is renamed back and
-    nothing counts. (bytes freed, or -1 when the backup stays; a sentence when the folder could not be put back.)"""
+    .removing-<stamp> first; then the branch is deleted; if that fails, is refused, or its absence cannot be told,
+    the folder is renamed back and nothing counts. Returns (bytes freed, whether the backup is gone, a sentence
+    when the folder could not be moved aside or put back — fix round 2, finding 6: a first rename that failed was
+    silent, and that backup could never be removed)."""
     aside = home / BACKUPS / (BACKUP_REMOVING + stamp)
     try:
         os.rename(str(home / BACKUPS / stamp), str(aside))
-    except OSError:
-        return -1, None
+    except OSError as e:
+        return 0, False, ("The update backup in %s/ was left: it could not be moved aside to be removed (%s)."
+                          % ((BACKUPS / stamp).as_posix(), e.strerror or e))
     if not _branch_gone(home, stamp):
         try:
             os.rename(str(aside), str(home / BACKUPS / stamp))
-            return -1, None
+            return 0, False, None
         except OSError as e:
-            return -1, ("The update backup %s could not be put back after its branch local/before-update-%s could not "
-                        "be deleted (%s); it is in %s/ and is removed with its branch by a later update."
-                        % (stamp, stamp, e.strerror or e, (BACKUPS / aside.name).as_posix()))
-    return _purge(aside), None
+            return 0, False, ("The update backup %s could not be put back after its branch local/before-update-%s "
+                              "could not be deleted (%s); it is in %s/ and is removed with its branch by a later "
+                              "update." % (stamp, stamp, e.strerror or e, (BACKUPS / aside.name).as_posix()))
+    freed, gone = _purge(aside)
+    return freed, gone, None
 
 
 def prune_backups(home: Path, made: str = "") -> Optional[str]:
@@ -1603,21 +1616,23 @@ def prune_backups(home: Path, made: str = "") -> Optional[str]:
         freed = 0
         said: List[str] = []
         for n in names:          # a cut-off run's leftovers: their branch, then the folder, or neither
-            if n.startswith(BACKUP_REMOVING) and _backup_key(n[len(BACKUP_REMOVING):]) and _backup_dir_ok(home, n) \
-                    and n[len(BACKUP_REMOVING):] != made and _branch_gone(home, n[len(BACKUP_REMOVING):]):
-                freed += _purge(base / n)
+            st = n[len(BACKUP_REMOVING):]
+            # never while a folder of that stamp is there too: the branch is that one's
+            if n.startswith(BACKUP_REMOVING) and _backup_key(st) and _backup_dir_ok(home, n) and st != made \
+                    and st not in names and _branch_gone(home, st):
+                freed += _purge(base / n)[0]
         ours = bool(made) and _backup_dir_ok(home, made) and _marked(home, made)
         cands = sorted((n for n in names if n != made and _backup_key(n) and _backup_dir_ok(home, n)
                         and _marked(home, n)), key=_backup_key)
         keep = BACKUPS_KEEP - (1 if ours else 0)
         gone = 0
         for n in cands[:-keep] if keep > 0 else cands:
-            size, line = _drop_backup(home, n)
+            size, went, line = _drop_backup(home, n)
             if line:
                 said.append(line)
-            if size >= 0:
+            freed += size
+            if went:
                 gone += 1
-                freed += size
         if freed:
             note_cleanup(home, "update backups", freed)
         if gone:
@@ -1629,35 +1644,63 @@ def prune_backups(home: Path, made: str = "") -> Optional[str]:
 
 
 FORGET_SECS = 600       # the most `daedalus update` waits for the safety-copy check (fix round 1, finding 5)
-FORGET_TIMEOUT = ("The upgrade's safety copies were kept: checking them against target/ did not finish within %s "
-                  "seconds.")
+# fix round 2 (finding 3): a stop can land after the checks passed, during the renames or the delete, so the line
+# says only what is true either way
+FORGET_TIMEOUT = ("The removal of the upgrade's safety copies did not finish within %s seconds; nothing they held is "
+                  "lost, and the next update finishes it.")
+FORGET_FAILED = "The upgrade's safety copies were kept: the check of them could not run (%s)."
 
 
 def _forget_secs() -> float:
-    """FORGET_SECS; a test sets a shorter wait through DAEDALUS_UPDATE_FORGET_SECS (it changes the wait only)."""
+    """FORGET_SECS; a test sets a shorter wait through DAEDALUS_UPDATE_FORGET_SECS (it changes the wait only). Only a
+    finite positive number is taken; anything else (inf, 1e400, nan, 0, a word) is FORGET_SECS (fix round 2,
+    finding 2: inf raised OverflowError out of the update)."""
     try:
         val = float(os.environ.get("DAEDALUS_UPDATE_FORGET_SECS", ""))
-        return val if val >= 0 else FORGET_SECS
     except ValueError:
         return FORGET_SECS
+    return val if math.isfinite(val) and 0 < val <= FORGET_SECS else FORGET_SECS
 
 
 def forget_copies(home: Path) -> List[str]:
     """core/upgrade.py --auto-forget, from the updated tree: the safety copies no longer needed removed, its lines.
-    [] when it says nothing, or cannot run. Its standard input is /dev/null, never a pipe. Fix round 1 (finding 5):
-    it ran with no time limit while the update lock was held; past _forget_secs() the child is stopped (it deletes
-    only after every check passed, and only what it renamed aside first), every copy stays, and the line says so."""
-    env = _env()
-    env["DAEDALUS_HOME"] = str(home)
+    [] when it says nothing. Its standard input is /dev/null, never a pipe; its output goes to a temporary file.
+    Fix round 1 (finding 5): it ran with no time limit while the update lock was held. Past _forget_secs() the child
+    and every process it started (its own process group: the git it runs included — fix round 2, finding 3) are
+    stopped. The child deletes nothing before every check has passed, and only copies it first renamed aside, which a
+    later run finishes; so nothing a copy held that target/ lacks is lost, whichever step the stop lands in. Whatever
+    goes wrong here, the update does not fail for it (fix round 2, finding 2)."""
     secs = _forget_secs()
     try:
-        r = subprocess.run([sys.executable, str(home / "core" / "upgrade.py"), "--auto-forget"], cwd=str(home),
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=secs)
-    except subprocess.TimeoutExpired:
-        return [FORGET_TIMEOUT % ("%g" % secs)]
-    except OSError:
-        return []
-    return [ln for ln in r.stdout.splitlines() if ln.strip()] if r.returncode == 0 else []
+        env = _env()
+        env["DAEDALUS_HOME"] = str(home)
+        with tempfile.TemporaryFile() as out:
+            pr = subprocess.Popen([sys.executable, str(home / "core" / "upgrade.py"), "--auto-forget"],
+                                  cwd=str(home), stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
+                                  env=env, start_new_session=True)
+            try:
+                code = pr.wait(timeout=secs)
+            except subprocess.TimeoutExpired:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(pr.pid, sig)
+                    except OSError:
+                        pass
+                    try:
+                        pr.wait(timeout=2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                try:
+                    os.killpg(pr.pid, signal.SIGKILL)     # what is left of the group: the git it was running
+                except OSError:
+                    pass
+                return [FORGET_TIMEOUT % ("%g" % secs)]
+            out.seek(0)
+            text = out.read().decode("utf-8", "replace")
+        return [ln for ln in text.splitlines() if ln.strip()] if code == 0 else []
+    except Exception as e:
+        return [FORGET_FAILED % ("%s: %s" % (type(e).__name__, e))]
 
 
 def tidy(home: Path, done: Tuple[List[str], int, bool], made: str = "") -> Tuple[List[str], int]:
