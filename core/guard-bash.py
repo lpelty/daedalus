@@ -2905,7 +2905,7 @@ def lease_shape(raw: List[str], here: Path, g: G, first: bool, cds: bool) -> Opt
     """LEASE_SHAPE when the segment <raw> (as segments_sep gave it, keywords and all) runs `lease.sh clean` or
     `lease.sh release` — found by basename behind any wrapper (unwrap, exec_index), as check_lease_release finds
     it; a data command naming the words (echo, grep, git log --grep) runs nothing — and is not in the one allowed
-    shape. <first>: the segment is at the top level, first on the line or after only `cd <literal>` segments
+    shape (every word literal but the value of release's --operator-said). <first>: the segment is at the top level, first on the line or after only `cd <literal>` segments
     joined by `&&`, `;` or a newline; <cds>: there were such `cd`s, so <here> must be the home. None otherwise."""
     r = list(raw)
     while r and r[0] in KEYWORDS:
@@ -2917,7 +2917,10 @@ def lease_shape(raw: List[str], here: Path, g: G, first: bool, cds: bool) -> Opt
     if os.path.basename(seg[j]) != "lease.sh" or seg[j + 1:j + 2] not in ([v] for v in UNPROMPTED_LEASE_VERBS):
         return None
     word = raw[0]
-    if not first or word != seg[j] or j != 0 or any(unresolved(t) for t in raw):
+    # the one exception (v0.12.2, kept by the ruling on review round 1): the value of release's --operator-said is
+    # the operator's words quoted as a citation, read by leaselib as the word after the first --operator-said
+    cited = raw.index("--operator-said") + 1 if raw[1:2] == ["release"] and "--operator-said" in raw else None
+    if not first or word != seg[j] or j != 0 or any(unresolved(t) for i, t in enumerate(raw) if i != cited):
         return LEASE_SHAPE
     if word not in ("core/lease.sh", "./core/lease.sh") and not os.path.isabs(word):
         return LEASE_SHAPE
