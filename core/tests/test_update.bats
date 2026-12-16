@@ -26,7 +26,14 @@ setup() {
   deploy origin "$R"
   export N N1 R H B
 }
-teardown() { teardown_live; }
+teardown() {
+  # task 5: only the pids a test recorded itself (a hanging git shim, an update it started); never anything else
+  local f
+  for f in "$B/gc.pid" "$B/upd.pid"; do
+    [ -s "$f" ] && kill -9 "$(cat "$f")" 2>/dev/null
+  done
+  teardown_live
+}
 
 # seed_release <bare> <branch> — the bare remote with release N (every file of the tree under test git would
 # track, committed or not yet: an executor runs this before committing) and release N+1 on <branch>, each tagged.
@@ -1468,7 +1475,7 @@ old_copy() {
   chmod +x "$B/bin/git"
   DAEDALUS_UPDATE_FORGET_SECS=3 PATH="$B/bin:$PATH" run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
-  printf '%s\n' "$output" | grep -qxF "The removal of the upgrade's safety copies did not finish within 3 seconds; nothing they held is lost, and the next update finishes it." || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "The removal of the upgrade's safety copies did not finish within 3 seconds; nothing they held is lost, and a later update removes what is no longer needed." || { echo "$output"; return 1; }
   [ -f "$H/state/upgrade-snapshot/20200101-000000/manifest.json" ] || { echo "the copy went"; return 1; }
   [ -s "$B/gc.pid" ] || { echo "the check never reached git"; return 1; }
   gc="$(cat "$B/gc.pid")"
@@ -1504,4 +1511,23 @@ old_copy() {
     has_branch "$s" || { echo "$s's branch went"; return 1; }
   done
   if ls -A "$H/state/update-backups" | grep -q '^\.removing-'; then ls -A "$H/state/update-backups"; return 1; fi
+}
+
+@test "an update stopped while it waits for the safety-copy check stops that check and the git it runs too" {
+  old_copy 20200101-000000
+  mkdir -p "$B/bin"
+  real="$(command -v git)"
+  printf '#!/bin/bash\ncase " $* " in *" %s "*) echo $$ > "%s/gc.pid"; exec sleep 60 ;; esac\nexec "%s" "$@"\n' "$B/proj" "$B" "$real" > "$B/bin/git"
+  chmod +x "$B/bin/git"
+  PATH="$B/bin:$PATH" python3 "$H/core/update.py" update --home "$H" </dev/null > "$B/upd.out" 2>&1 &
+  echo $! > "$B/upd.pid"
+  i=0; while [ ! -s "$B/gc.pid" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done
+  [ -s "$B/gc.pid" ] || { cat "$B/upd.out"; echo "the check never reached git"; return 1; }
+  gc="$(cat "$B/gc.pid")"
+  kill -TERM "$(cat "$B/upd.pid")"
+  wait "$(cat "$B/upd.pid")" || true
+  i=0; while kill -0 "$gc" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+  if kill -0 "$gc" 2>/dev/null; then cat "$B/upd.out"; echo "the check's git runs on after the update was stopped"; return 1; fi
+  [ -f "$H/state/upgrade-snapshot/20200101-000000/manifest.json" ] || { echo "the copy went"; return 1; }
+  case "$(cat "$B/upd.out")" in *Traceback*) cat "$B/upd.out"; return 1 ;; esac
 }

@@ -1646,9 +1646,11 @@ def prune_backups(home: Path, made: str = "") -> Optional[str]:
 FORGET_SECS = 600       # the most `daedalus update` waits for the safety-copy check (fix round 1, finding 5)
 # fix round 2 (finding 3): a stop can land after the checks passed, during the renames or the delete, so the line
 # says only what is true either way
+# fix round 3 (finding 3): both lines true whichever step the stop or the failure landed in
 FORGET_TIMEOUT = ("The removal of the upgrade's safety copies did not finish within %s seconds; nothing they held is "
-                  "lost, and the next update finishes it.")
-FORGET_FAILED = "The upgrade's safety copies were kept: the check of them could not run (%s)."
+                  "lost, and a later update removes what is no longer needed.")
+FORGET_FAILED = ("The upgrade's safety copies may not all have been checked (%s); nothing was removed that was not "
+                 "checked.")
 
 
 def _forget_secs() -> float:
@@ -1662,6 +1664,36 @@ def _forget_secs() -> float:
     return val if math.isfinite(val) and 0 < val <= FORGET_SECS else FORGET_SECS
 
 
+def _stop_group(pr: subprocess.Popen) -> None:
+    """Stop the process group <pr> leads (start_new_session: its pid is the group's id) — SIGTERM, then SIGKILL,
+    each followed by a bounded wait for the leader — then whatever of the group is left (the git it ran), only while
+    the group still exists: a probe with signal 0 that finds nothing means nothing is signalled again (fix round 3,
+    finding 2). A process group's id is not reused while any member lives, so the probe never reaches another's."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if pr.poll() is not None:
+            break
+        try:
+            os.killpg(pr.pid, sig)
+        except OSError:
+            break
+        try:
+            pr.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            continue
+    try:
+        os.killpg(pr.pid, 0)
+    except OSError:
+        return
+    try:
+        os.killpg(pr.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+class _Stopped(BaseException):
+    """SIGTERM arrived while the update waited for the safety-copy check."""
+
+
 def forget_copies(home: Path) -> List[str]:
     """core/upgrade.py --auto-forget, from the updated tree: the safety copies no longer needed removed, its lines.
     [] when it says nothing. Its standard input is /dev/null, never a pipe; its output goes to a temporary file.
@@ -1669,11 +1701,24 @@ def forget_copies(home: Path) -> List[str]:
     and every process it started (its own process group: the git it runs included — fix round 2, finding 3) are
     stopped. The child deletes nothing before every check has passed, and only copies it first renamed aside, which a
     later run finishes; so nothing a copy held that target/ lacks is lost, whichever step the stop lands in. Whatever
-    goes wrong here, the update does not fail for it (fix round 2, finding 2)."""
+    goes wrong here, the update does not fail for it (fix round 2, finding 2).
+    Fix round 3 (finding 1): an update stopped during the wait (Ctrl-C, or SIGTERM, which is turned into an exception
+    for the wait when nothing else handles it) left the child, in its own session out of the terminal's reach,
+    running with no limit and holding the upgrade lock. Any exit from the wait now stops its group first."""
     secs = _forget_secs()
+    old = None
+    pr: Optional[subprocess.Popen] = None
+
+    def _term(signum, frame):
+        raise _Stopped()
     try:
         env = _env()
         env["DAEDALUS_HOME"] = str(home)
+        try:
+            if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+                old = signal.signal(signal.SIGTERM, _term)
+        except ValueError:          # not the main thread: the default stays
+            old = None
         with tempfile.TemporaryFile() as out:
             pr = subprocess.Popen([sys.executable, str(home / "core" / "upgrade.py"), "--auto-forget"],
                                   cwd=str(home), stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
@@ -1681,26 +1726,26 @@ def forget_copies(home: Path) -> List[str]:
             try:
                 code = pr.wait(timeout=secs)
             except subprocess.TimeoutExpired:
-                for sig in (signal.SIGTERM, signal.SIGKILL):
-                    try:
-                        os.killpg(pr.pid, sig)
-                    except OSError:
-                        pass
-                    try:
-                        pr.wait(timeout=2)
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
-                try:
-                    os.killpg(pr.pid, signal.SIGKILL)     # what is left of the group: the git it was running
-                except OSError:
-                    pass
+                _stop_group(pr)
                 return [FORGET_TIMEOUT % ("%g" % secs)]
+            except BaseException:
+                _stop_group(pr)
+                raise
             out.seek(0)
             text = out.read().decode("utf-8", "replace")
         return [ln for ln in text.splitlines() if ln.strip()] if code == 0 else []
+    except _Stopped:
+        if pr is not None and pr.poll() is None:
+            _stop_group(pr)       # the signal landed before the wait began
+        raise SystemExit(128 + signal.SIGTERM)
     except Exception as e:
         return [FORGET_FAILED % ("%s: %s" % (type(e).__name__, e))]
+    finally:
+        if old is not None:
+            try:
+                signal.signal(signal.SIGTERM, old)
+            except ValueError:
+                pass
 
 
 def tidy(home: Path, done: Tuple[List[str], int, bool], made: str = "") -> Tuple[List[str], int]:
