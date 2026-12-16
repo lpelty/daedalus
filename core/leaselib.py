@@ -4451,6 +4451,9 @@ CLEAN_TRACKED = _Why("git tracks files in it; that is work, not build output", C
 CLEAN_OWN_REPO = _Why("it is a git repository of its own, not build output", CLEAN_KEPT_BY_RULE)
 CLEAN_WORKTREE_ELSEWHERE = _Why("it holds a git worktree whose repository is elsewhere (%s)", CLEAN_KEPT_BY_RULE)
 CLEAN_ODD_GIT = _Why("it holds a .git that is not a file or a folder (%s)", CLEAN_KEPT_BY_RULE)
+# a link carrying a build-output name inside a checkout, met by the window search: stable and expected, like the
+# three above (the same words as CLEAN_SYMLINK, which stays a refusal for a link the operator named)
+CLEAN_BUILD_LINK = _Why(CLEAN_SYMLINK, CLEAN_KEPT_BY_RULE)
 
 
 def _outcome(why: object) -> str:
@@ -5498,7 +5501,7 @@ def _window_build_output(win: Path, names: List[str]) -> Tuple[List[Path], List[
             try:
                 if e.is_symlink():
                     if depth > 0 and e.name in names:
-                        kept.append((p, CLEAN_SYMLINK))
+                        kept.append((p, CLEAN_BUILD_LINK))
                     continue
                 if not e.is_dir(follow_symlinks=False):
                     continue
@@ -5516,8 +5519,11 @@ def _window_build_output(win: Path, names: List[str]) -> Tuple[List[Path], List[
 
 def _clean_window(root: Path, nn: str, dry: bool,
                   git_secs: float = CLEAN_GIT_SECS) -> Tuple[List[str], int, int, List[Tuple[str, str]]]:
-    """(lines, scratch bytes, build bytes, and everything the window route found and did not delete — each path
-    with its reason, whether its check refused it or its delete failed; _outcome sorts a reason)."""
+    """(lines, scratch bytes, build bytes, and what the window route found and did not delete, each path with its
+    reason — less the folders that are not candidates). The session asked "clean my window" (the ruling on round
+    4): a folder git tracks files in is not build output and is not part of the answer, so it has no line and is
+    not returned; a folder kept by rule has one line, `kept: <path>: <reason>.`; what could not be cleaned has its
+    `refused:` or `failed:` line. _outcome sorts a reason; nothing here reads a reason's words."""
     names = build_output_names(root)
     base = root.resolve()
     win = base / "worktrees" / nn
@@ -5525,13 +5531,19 @@ def _clean_window(root: Path, nn: str, dry: bool,
     sbytes = bbytes = 0
     kept: List[Tuple[str, str]] = []
 
-    def refuse(p: Path, why: str) -> None:
-        lines.append(_refused_line(p, why))
+    def note(p: Path, why: str, line: str) -> None:
+        """<p> was found and not deleted, for <why>; <line> is what the explicit-path route would print."""
+        outcome = _outcome(why)
+        if outcome == CLEAN_NOT_CANDIDATE:
+            return
+        lines.append("kept: %s: %s." % (p, why) if outcome == CLEAN_KEPT_BY_RULE else line)
         kept.append((str(p), why))
 
+    def refuse(p: Path, why: str) -> None:
+        note(p, why, _refused_line(p, why))
+
     def fail(p: Path, why: str, tail: str) -> None:
-        lines.append("failed: %s: %s. %s" % (p, why, tail))
-        kept.append((str(p), why))
+        note(p, why, "failed: %s: %s. %s" % (p, why, tail))
 
     def one(p: Path) -> int:
         """Judge and clean one found entry; the bytes that went."""
@@ -5548,10 +5560,12 @@ def _clean_window(root: Path, nn: str, dry: bool,
             refuse(p, "it could not be checked (%s)" % _err_words(e))
             return 0
         whys: List[str] = []
-        n, ok = _clean_one(real, seen, dry, lines, q, whys)
+        said: List[str] = []
+        n, ok = _clean_one(real, seen, dry, said, q, whys)
         if not ok:
-            kept.append((str(real), whys[-1] if whys else "it could not be removed"))
+            note(real, whys[-1] if whys else "it could not be removed", said[-1])
             return 0
+        lines.extend(said)
         return n
 
     def kind(p: Path) -> str:
@@ -5668,8 +5682,10 @@ def clean_cli(root: Path, args: List[str]) -> int:
             sys.stderr.write("daedalus: %s\n" % CLEAN_NO_WINDOW)
             return 1
         else:
-            lines, _, _, kept = _clean_window(root, mine, dry)
-            status = 1 if kept else 0
+            lines, _, _, notes = _clean_window(root, mine, dry)
+            # the ruling on round 4: a folder kept by rule has its line and is not a failure; exit 1 only when
+            # something could not be cleaned
+            status = 1 if any(_outcome(why) == CLEAN_COULD_NOT for _, why in notes) else 0
             if not lines:
                 lines = ["Window %s has no scratch or build output to remove." % mine]
     except Refused as e:

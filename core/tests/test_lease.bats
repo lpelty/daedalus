@@ -2840,11 +2840,12 @@ CA() { CLAUDE_CODE_SESSION_ID=sA bash "$DAEDALUS_HOME/core/lease.sh" clean "$@";
   W="$H/worktrees/01/thing"
   mkdir -p "$W/__pycache__"; printf 't\n' > "$W/__pycache__/kept.txt"; git -C "$W" add -f __pycache__/kept.txt
   run CA
-  [ "$status" -eq 1 ] || { echo "$output"; return 1; }       # the tracked __pycache__ is refused, and named
+  # the ruling on round 4: with no path a folder git tracks is not build output — not printed, not a refusal
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   case "$output" in *"deleted: $H/worktrees/01/scratch/copy (2.0 MB)"*) : ;; *) echo "$output"; return 1 ;; esac
   case "$output" in *"deleted: $W/.build (1.0 MB)"*) : ;; *) echo "$output"; return 1 ;; esac
   case "$output" in *"deleted: $W/sub/__pycache__ ("*) : ;; *) echo "$output"; return 1 ;; esac
-  case "$output" in *"refused: $W/__pycache__: git tracks files in it"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"git tracks files in it"*) echo "a tracked folder is not part of the answer with no path: $output"; return 1 ;; *) : ;; esac
   [ -d "$H/worktrees/01/scratch" ]; [ -z "$(ls -A "$H/worktrees/01/scratch")" ]
   [ ! -e "$W/.build" ]; [ ! -e "$W/sub/__pycache__" ]; [ -f "$W/__pycache__/kept.txt" ]; [ -f "$W/a.txt" ]; [ -f "$W/sub/n.txt" ]
   [ -f "$H/worktrees/02/scratch/copy/big" ]; [ -f "$H/worktrees/03/scratch/copy/big" ]
@@ -2987,7 +2988,8 @@ PY
   mkdir -p "$W/sub/__pycache__"; printf 'c\n' > "$W/sub/__pycache__/m.pyc"
   PATH="$G:$PATH" run CA
   n60="$(wc -l < "$G/log" | tr -d ' ')"; rm "$G/log"
-  [ "$status" -eq 1 ] || { echo "$output"; return 1; }       # the tracked folders are refused and named
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }       # the tracked folders stay, and are not part of the answer
+  case "$output" in *"git tracks files in it"*) echo "a tracked folder is not part of the answer with no path: $output"; return 1 ;; *) : ;; esac
   [ "$n6" -eq "$n60" ] || { echo "git calls: $n6 for 6 folders, $n60 for 60"; return 1; }
   # round 2, ruling 2: three calls per checkout — rev-parse (toplevel and HEAD's tree), ls-files, ls-tree
   # round 3, ruling 3: at most four per checkout (a fourth only when HEAD's tree cannot be read); these have commits
@@ -2995,7 +2997,6 @@ PY
   for i in $(seq 11 70); do
     if [ $((i % 10)) -eq 0 ]; then
       [ -f "$W/d$i/__pycache__/kept.txt" ] && [ -f "$W/d$i/__pycache__/x.pyc" ] || { echo "tracked d$i lost"; return 1; }
-      case "$output" in *"refused: $W/d$i/__pycache__: git tracks files in it"*) : ;; *) echo "d$i not named: $output"; return 1 ;; esac
     else
       [ ! -e "$W/d$i/__pycache__" ] || { echo "d$i left: $output"; return 1; }
     fi
@@ -3031,8 +3032,8 @@ PY
   [ "$status" -eq 1 ] || { echo "$output"; return 1; }
   case "$output" in *"refused: $W/inner/.build: git tracks files in it; that is work, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
   run CA
-  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
-  case "$output" in *"refused: $W/inner/.build: git tracks files in it; that is work, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"git tracks files in it"*) echo "a tracked folder is not part of the answer with no path: $output"; return 1 ;; *) : ;; esac
   [ -f "$W/inner/.build/x" ]
 }
 
@@ -3048,7 +3049,7 @@ PY
     run env "$e" CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean "$W/.build"
     [ "$status" -eq 1 ] || { echo "$e: $output"; return 1; }
     run env "$e" CLAUDE_CODE_SESSION_ID=sA bash "$H/core/lease.sh" clean
-    case "$output" in *"refused: $W/.build: git tracks files in it"*) : ;; *) echo "$e: $output"; return 1 ;; esac
+    case "$output" in *"$W/.build"*) echo "$e: the tracked .build is in the answer: $output"; return 1 ;; *) : ;; esac
     [ -f "$W/.build/t" ] && [ -f "$W/.build/x/o" ] || { echo "$e: .build went"; return 1; }
   done
 }
@@ -3245,7 +3246,7 @@ PY
   [ "$status" -eq 1 ] || { echo "$output"; return 1; }
   case "$output" in *"refused: $W/.build: git tracks files in it"*) : ;; *) echo "$output"; return 1 ;; esac
   run CA
-  case "$output" in *"refused: $W/.build: git tracks files in it"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"$W/.build"*) echo "the tracked .build is in the answer: $output"; return 1 ;; *) : ;; esac
   [ -f "$W/.build/t" ]; [ -f "$W/.build/x/o" ]
 }
 
@@ -3320,7 +3321,8 @@ PY
   [ "$status" -eq 1 ] || { echo "$output"; return 1; }
   case "$output" in *"refused: $W/.build: it is a git repository of its own, not build output. Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
   run CA
-  case "$output" in *"refused: $W/.build: it is a git repository of its own, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"kept: $W/.build: it is a git repository of its own, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
   [ -d "$W/.build/.git" ]; [ "$(git -C "$W/.build" log --oneline | wc -l | tr -d ' ')" = 1 ]
   [ -n "$(git -C "$W/.build" status --porcelain)" ]
 }
@@ -3345,7 +3347,8 @@ PY
   [ "$status" -eq 1 ] || { echo "$output"; return 1; }
   case "$output" in *"refused: $W/sub/__pycache__: it holds a git worktree whose repository is elsewhere (wt). Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
   run CA
-  case "$output" in *"refused: $W/sub/__pycache__: it holds a git worktree whose repository is elsewhere (wt)."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"kept: $W/sub/__pycache__: it holds a git worktree whose repository is elsewhere (wt)."*) : ;; *) echo "$output"; return 1 ;; esac
   [ -f "$W/sub/__pycache__/wt/uncommitted.txt" ]; [ -f "$W/sub/__pycache__/wt/.git" ]
   # a .git file that cannot be parsed keeps the folder too
   mkdir -p "$W/.build/odd"; printf 'not a gitdir line\n' > "$W/.build/odd/.git"
@@ -3507,7 +3510,7 @@ committed_build() {
   [ "$status" -eq 1 ] || { echo "$output"; return 1; }
   case "$output" in *"refused: $F/.build: git tracks files in it; that is work, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
   run CA
-  case "$output" in *"refused: $F/.build: git tracks files in it"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"$F/.build"*) echo "the tracked .build is in the answer: $output"; return 1 ;; *) : ;; esac
   [ -f "$F/.build/o" ]
 }
 
@@ -3529,9 +3532,9 @@ committed_build() {
   done
   for flag in --dry-run --; do
     within 20 CA "$flag"
-    [ "$status" -eq 1 ] || { echo "$flag: $status $output"; return 1; }
+    [ "$status" -eq 0 ] || { echo "$flag: $status $output"; return 1; }       # kept by rule: said, not a failure
     for d in "$W/.build" "$W/sub/__pycache__" "$W/sub/.pytest_cache"; do
-      case "$output" in *"refused: $d: it holds a .git that is not a file or a folder (dep/.git)."*) : ;; *) echo "$flag $d: $output"; return 1 ;; esac
+      case "$output" in *"kept: $d: it holds a .git that is not a file or a folder (dep/.git)."*) : ;; *) echo "$flag $d: $output"; return 1 ;; esac
     done
   done
   [ -p "$W/.build/dep/.git" ]; [ -S "$W/sub/__pycache__/dep/.git" ]; [ -L "$W/sub/.pytest_cache/dep/.git" ]; [ -d "$H/vault/.git" ]
@@ -3560,9 +3563,9 @@ committed_build() {
   case "$output" in *"would delete: $W/.build ("*", including 1 dependency checkout)"*) : ;; *) echo "$output"; return 1 ;; esac
   case "$output" in *"refused: $W/.pytest_cache: it is a git repository of its own, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
   run CA
-  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
-  case "$output" in *"refused: $W/sub/__pycache__: it holds a git worktree whose repository is elsewhere (wt)."*) : ;; *) echo "$output"; return 1 ;; esac
-  case "$output" in *"refused: $W/.pytest_cache: it is a git repository of its own, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"kept: $W/sub/__pycache__: it holds a git worktree whose repository is elsewhere (wt)."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"kept: $W/.pytest_cache: it is a git repository of its own, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
   [ -f "$W/sub/__pycache__/wt/uncommitted.txt" ]; [ -d "$W/.pytest_cache/.GIT" ]
   run python3 - "$H" <<'PY'
 import sys
@@ -3576,7 +3579,7 @@ PY
   [ "$output" = "[] []" ] || { echo "$output"; return 1; }
 }
 
-@test "round 4: whatever the window route finds and could not clean reaches the caller through CleanFailed with its reason — a folder too deep to search, a link, a folder that cannot be read; a tracked folder is not reported" {
+@test "round 4: whatever the window route finds and could not clean reaches the caller through CleanFailed with its reason — a folder too deep to search, a folder that cannot be read; a link carrying a build-output name is kept by rule, a tracked folder is not reported" {
   clean_home
   W="$H/worktrees/01/thing"; S="$H/worktrees/01/scratch"
   mkdir -p "$W/a"; ( cd "$W/a" && for i in $(seq 1 205); do mkdir a && cd a; done && mkdir __pycache__ && printf 'c\n' > __pycache__/c.pyc )
@@ -3604,9 +3607,9 @@ PY
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   case "$output" in "CleanFailed: could not remove "*) : ;; *) echo "$output"; return 1 ;; esac
   case "$output" in *"$W/a/a/a/"*" (it is nested too deeply to check (more than 200 levels))"*) : ;; *) echo "$output"; return 1 ;; esac
-  case "$output" in *"$W/.pytest_cache (it is a symlink; remove links by hand)"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"$W/.pytest_cache (it is a symlink"*|*"failed $W/.pytest_cache"*) echo "the link is a failure: $output"; return 1 ;; *) : ;; esac
   case "$output" in *"git tracks files in it"*|*"$W/__pycache__"*) echo "the tracked folder was reported: $output"; return 1 ;; *) : ;; esac
-  case "$output" in *"bytes True True"*"failed $W/.pytest_cache"*"kept []"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"bytes True True"*"kept [('$W/.pytest_cache', 'it is a symlink; remove links by hand')]"*) : ;; *) echo "$output"; return 1 ;; esac
   if [ -n "$locked" ]; then
     case "$output" in *"$locked (it could not be read ("*"failed $locked"*) : ;; *) echo "$output"; return 1 ;; esac
   fi
@@ -3769,6 +3772,15 @@ PY
   [ "$(printf '%s\n' "$output" | sed -n 1p)" = "result True True [('$W/sub/.build', 'it is a git repository of its own, not build output')] True" ] || { echo "$output"; return 1; }
   [ "$(printf '%s\n' "$output" | sed -n 2p)" = "['not a candidate', 'kept by rule', 'kept by rule', 'kept by rule', 'could not be cleaned', 'could not be cleaned']" ] || { echo "$output"; return 1; }
   [ -f "$W/.build/t" ]; [ -d "$W/sub/.build/.git" ]; [ ! -e "$W/sub/__pycache__" ]
+  # the command with no path says the same: the tracked folder is not in the answer, the kept one has its line, exit 0
+  mkdir -p "$BATS_TEST_TMPDIR/outside"; ln -s "$BATS_TEST_TMPDIR/outside" "$W/.pytest_cache"
+  for flag in --dry-run --; do
+    run CA "$flag"
+    [ "$status" -eq 0 ] || { echo "$flag: $output"; return 1; }
+    [ "$output" = "kept: $W/.pytest_cache: it is a symlink; remove links by hand.
+kept: $W/sub/.build: it is a git repository of its own, not build output." ] || { echo "$flag: $output"; return 1; }
+  done
+  rm "$W/.pytest_cache"
   # with a failure beside them: raised, the three sorted into nothing, kept and failed
   mkdir -p "$H/worktrees/01/scratch/again" "$W/sub/__pycache__"; head -c 100000 /dev/zero > "$W/sub/__pycache__/m.pyc"
   mkdir -p "$W/a"; ( cd "$W/a" && for i in $(seq 1 205); do mkdir a && cd a; done && mkdir __pycache__ && printf 'c\n' > __pycache__/c.pyc )
