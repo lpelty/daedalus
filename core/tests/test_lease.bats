@@ -4960,3 +4960,190 @@ PY
   [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
   [ "$output" = None ] || { echo "$output"; return 1; }
 }
+
+# --- v0.13.3 final review, the fix wave ---------------------------------------------------------------------------
+
+@test "final review (Important 1): a session that claims another window keeps its temporary folder — the next holder's session end and a release plus sweep of the window it left both leave it" {
+  ignore_build
+  LS create >/dev/null; LS create >/dev/null; LS create >/dev/null; fill_window 03
+  # sB was started for window 03: its TMPDIR is 03's tmp/
+  held_live 03 sB
+  CLAUDE_CODE_SESSION_ID=sB TMPDIR="$S/tmp" run LS claim 01
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"This session was window 03"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ ! -e "$DAEDALUS_HOME/state/leases/03.json" ] || { echo "03's lease stayed"; return 1; }
+  [ -n "$(ls "$DAEDALUS_HOME/state/tmp-borrowers" 2>/dev/null)" ] || { echo "no borrower recorded at the claim"; return 1; }
+  printf 'b\n' > "$S/tmp/borrowed.txt"
+  # the next session to hold 03 ends: 03's tmp/ is sB's TMPDIR, so it is not emptied
+  held_live 03 sC
+  run SEND sC; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -f "$S/tmp/borrowed.txt" ] || { echo "the next holder's session end emptied sB's temporary folder"; return 1; }
+  # 03 is released and its session has ended: the sweep parks it and leaves scratch/tmp where it is
+  CLAUDE_CODE_SESSION_ID=sC LS release 03 >/dev/null; stale_lease 03
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -f "$S/tmp/borrowed.txt" ] || { echo "the sweep took sB's temporary folder: $output"; return 1; }
+  printf '%s\n' "$output" | grep -qF "its temporary folder worktrees/03/scratch/tmp stays: another session is using it" || { echo "$output"; return 1; }
+}
+
+@test "final review (Important 1): a claim from a session whose TMPDIR is not the window it leaves records no borrower" {
+  ignore_build
+  LS create >/dev/null; LS create >/dev/null
+  held_live 02 sB
+  CLAUDE_CODE_SESSION_ID=sB TMPDIR="$BATS_TEST_TMPDIR" run LS claim 01
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -z "$(ls "$DAEDALUS_HOME/state/tmp-borrowers" 2>/dev/null)" ] || { echo "a borrower was recorded for a TMPDIR elsewhere"; return 1; }
+}
+
+@test "final review (Important 1): a sweep that removes the lease of a session still open keeps that session's temporary folder from the window's next holder" {
+  ignore_build
+  LS create >/dev/null; fill_window 01
+  held_live 01 sA
+  CLAUDE_CODE_SESSION_ID=sA LS release 01 >/dev/null
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"worktree and branch kept: the window's session is still open"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -n "$(ls "$DAEDALUS_HOME/state/tmp-borrowers" 2>/dev/null)" ] || { echo "no borrower recorded for the open session"; return 1; }
+  printf 'b\n' > "$S/tmp/borrowed.txt"
+  held_live 01 sC
+  run SEND sC; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -f "$S/tmp/borrowed.txt" ] || { echo "the next holder's session end emptied sA's temporary folder"; return 1; }
+}
+
+@test "final review (Important 2): a start's reclaim deletes for two seconds at most in all — a large leftover and a released window's scratch are moved aside, the rest is left, and the next sweep finishes it" {
+  ignore_build
+  LS create >/dev/null; fill_window 01; released_ended 01
+  for i in $(seq 1 400); do printf 'x\n' > "$S/copy/f$i"; done
+  pq="$(live_pid)"; Q="$DAEDALUS_HOME/state/.cleaning-$pq-abcdef12"
+  mkdir -p "$Q/001/d"; for i in $(seq 1 600); do printf 'x\n' > "$Q/001/d/f$i"; done
+  kill "$pq"; wait "$pq" 2>/dev/null || true
+  run --separate-stderr PYL <<'PY'
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+spent = [0.0]
+real_unlink = os.unlink
+def slow_unlink(*a, **k):          # every file takes 10 ms to delete: 1,000 files are 10 s unbounded
+    t = time.time(); time.sleep(0.01); real_unlink(*a, **k); spent[0] += time.time() - t
+L.os.unlink = slow_unlink
+t = time.time()
+with L.lock(root):
+    out = L.reclaim_idle_locked(root, L.read_all(root), L.trunks_of(root, root / "target"))
+took = time.time() - t
+L.os.unlink = real_unlink
+print("deleting", "capped" if spent[0] <= 2.3 else "not capped %.1f" % spent[0])
+print("took", "short" if took < 8 else "long %.1f" % took)
+for _, line in out:
+    print(line)
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "deleting capped" || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "took short" || { echo "$output"; return 1; }
+  case "$output" in *"Swept window 01: it was released and its session has ended"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"the next sweep"*) : ;; *) echo "no line says the rest is left for the next sweep: $output"; return 1 ;; esac
+  # the scratch was moved aside, not left in the window
+  [ ! -e "$S/copy" ] || { echo "the scratch was not moved aside"; return 1; }
+  ls -A "$DAEDALUS_HOME/state" | grep -q '^\.cleaning-' || { echo "nothing was left for the sweep: the cap did not bite"; return 1; }
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"interrupted cleanup"*) : ;; *) echo "$output"; return 1 ;; esac
+  no_quarantine
+}
+
+# scratch_checkouts <NN> — in window NN's scratch: a linked worktree of the target with an uncommitted change (wt),
+# one nested in a folder and moved there with mv (proj/moved), and a standalone clone with a commit (clone)
+scratch_checkouts() {
+  S="$DAEDALUS_HOME/worktrees/$1/scratch"; mkdir -p "$S/proj"
+  git -C "$T" worktree add -q -b "scratchwork$1" "$S/wt" main
+  printf 'uncommitted\n' > "$S/wt/work.txt"
+  git -C "$T" worktree add -q -b "movedwork$1" "$BATS_TEST_TMPDIR/made-elsewhere$1" main
+  printf 'uncommitted\n' > "$BATS_TEST_TMPDIR/made-elsewhere$1/work.txt"
+  mv "$BATS_TEST_TMPDIR/made-elsewhere$1" "$S/proj/moved"
+  git clone -q "$T" "$S/clone"; printf 'c\n' > "$S/clone/c.txt"
+}
+checkouts_kept() {
+  [ -f "$S/wt/work.txt" ] || { echo "the linked worktree's uncommitted change went"; return 1; }
+  [ -f "$S/proj/moved/work.txt" ] || { echo "the moved linked worktree's uncommitted change went"; return 1; }
+  [ "$(git -C "$S/wt" status --porcelain)" = "?? work.txt" ] || { echo "the linked worktree no longer works"; return 1; }
+}
+
+@test "final review (Important 3): a linked worktree of the target in scratch is kept by the typed clean, with a line naming git worktree remove; a standalone clone beside it goes" {
+  LS create >/dev/null; CLAUDE_CODE_SESSION_ID=sA LS claim 01 >/dev/null
+  scratch_checkouts 01
+  for flag in --dry-run --; do
+    run CA "$flag" "$S/wt" "$S/proj"
+    [ "$status" -eq 1 ] || { echo "$flag: $status $output"; return 1; }
+    case "$output" in *"refused: $S/wt: a checkout of thing in scratch, with work git keeps there; \`git -C target/thing worktree remove $S/wt\` removes it. Nothing was deleted for it."*) : ;; *) echo "$flag: $output"; return 1 ;; esac
+    case "$output" in *"refused: $S/proj: a checkout of thing in scratch, with work git keeps there; \`git -C target/thing worktree remove $S/proj/moved\` removes it."*) : ;; *) echo "$flag: $output"; return 1 ;; esac
+    checkouts_kept || return 1
+  done
+  run CA
+  [ "$status" -eq 0 ] || { echo "$status $output"; return 1; }
+  case "$output" in *"kept: $S/wt: a checkout of thing in scratch"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"kept: $S/proj: a checkout of thing in scratch"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"deleted: $S/clone ("*) : ;; *) echo "$output"; return 1 ;; esac
+  [ ! -e "$S/clone" ] || { echo "the standalone clone stayed"; return 1; }
+  checkouts_kept || return 1
+  # git's record is untouched: the branch is still checked out there
+  git -C "$T" worktree list --porcelain | grep -qxF "worktree $S/wt" || { git -C "$T" worktree list; return 1; }
+}
+
+@test "final review (Important 3): a sweep keeps a target's checkout in scratch — the scratch folder stays where it is with it, the line says so — and the clone goes" {
+  ignore_build
+  LS create >/dev/null; fill_window 01; scratch_checkouts 01; released_ended 01
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  checkouts_kept || return 1
+  [ ! -e "$S/clone" ] || { echo "the standalone clone stayed"; return 1; }
+  [ ! -e "$S/copy" ] || { echo "the rest of the scratch stayed"; return 1; }
+  [ ! -e "$DAEDALUS_HOME/worktrees/01/thing" ] || { echo "the window's repositories were not parked"; return 1; }
+  case "$output" in *"kept: worktrees/01/scratch/wt: a checkout of thing in scratch, with work git keeps there; \`git -C target/thing worktree remove $S/wt\` removes it."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"scratch/wt"*"went with the worktree"*) echo "a kept checkout is said to have been parked: $output"; return 1 ;; esac
+  # a later sweep keeps it too
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  checkouts_kept || return 1
+}
+
+@test "final review (Important 3): a sweep with no time for the cleanup still leaves a target's checkout in scratch where it is" {
+  ignore_build
+  LS create >/dev/null; fill_window 01; scratch_checkouts 01; released_ended 01
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+L.SWEEP_CLEAN_CEILING_SECS = 0
+print("\n".join(L.sweep(Path(sys.argv[1]))))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ -f "$S/wt/work.txt" ] || { echo "the linked worktree went with the parked tree: $output"; return 1; }
+  [ "$(git -C "$S/wt" status --porcelain)" = "?? work.txt" ] || { echo "the linked worktree no longer works"; return 1; }
+  case "$output" in *"its scratch folder stays where it is: a target repository's git records a checkout in it"*) : ;; *) echo "$output"; return 1 ;; esac
+}
+
+@test "final review (Important 3): release --remove keeps a target's checkout in scratch and says so; the clone goes" {
+  ignore_build
+  LS create >/dev/null; CLAUDE_CODE_SESSION_ID=sA LS claim 01 >/dev/null; scratch_checkouts 01
+  run LS release 01 --remove --force
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  checkouts_kept || return 1
+  [ ! -e "$S/clone" ] || { echo "the standalone clone stayed"; return 1; }
+  case "$output" in *"kept: worktrees/01/scratch/wt: a checkout of thing in scratch"*) : ;; *) echo "$output"; return 1 ;; esac
+}
+
+@test "final review (Important 3): a .git file in scratch that cannot be read, is too large or does not parse keeps its entry; one naming a repository outside target/ does not" {
+  LS create >/dev/null; CLAUDE_CODE_SESSION_ID=sA LS claim 01 >/dev/null
+  S="$DAEDALUS_HOME/worktrees/01/scratch"
+  mkdir -p "$S/garbled/x" "$S/big/x" "$S/locked/x" "$S/other/x" "$BATS_TEST_TMPDIR/elsewhere/.git/worktrees/w"
+  printf 'not a gitdir line\n' > "$S/garbled/x/.git"
+  { printf 'gitdir: %s\n' "$T/.git/worktrees/w"; head -c 5000 /dev/zero | tr '\0' '\n'; } > "$S/big/x/.git"
+  printf 'gitdir: %s\n' "$T/.git/worktrees/w" > "$S/locked/x/.git"; chmod 000 "$S/locked/x/.git"
+  printf 'gitdir: %s\n' "$BATS_TEST_TMPDIR/elsewhere/.git/worktrees/w" > "$S/other/x/.git"
+  run CA "$S/garbled" "$S/big" "$S/locked" "$S/other"
+  chmod 644 "$S/locked/x/.git"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $S/garbled: its .git file x/.git names no git folder"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"refused: $S/big: its .git file x/.git is larger than 4096 bytes"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"refused: $S/locked: its .git file x/.git could not be read"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"deleted: $S/other ("*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$S/garbled/x" ]; [ -d "$S/big/x" ]; [ -d "$S/locked/x" ]
+  [ ! -e "$S/other" ] || { echo "a checkout of a repository outside target/ stayed"; return 1; }
+}

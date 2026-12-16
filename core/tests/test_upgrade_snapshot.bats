@@ -1559,3 +1559,29 @@ PY
   case "$output" in "The upgrade's safety copies ($NC, "*") are older than 14 days and were kept: "*) : ;; *) echo "$output"; return 1 ;; esac
   [ "$(snaps | grep -c .)" = "$NC" ] || { echo "copies: $(snaps)"; return 1; }
 }
+
+@test "final review (Important 3): a linked worktree of the target moved into a window's scratch with mv is still copied, though git's record names another path; a clone beside it is not" {
+  SC="$DAEDALUS_HOME/worktrees/01/scratch"
+  mkdir -p "$SC"
+  git clone -q "$B/sub-origin.git" "$SC/clone"
+  printf 'C\n' > "$SC/clone/c.txt"; git -C "$SC/clone" add -A; cmt "$SC/clone" -m "CLONE IN SCRATCH"
+  c="$(git -C "$SC/clone" rev-parse HEAD)"
+  git -C "$T" worktree add -q -b movedwork "$B/made-elsewhere" main
+  printf 'M\n' > "$B/made-elsewhere/moved-untracked.txt"
+  mkdir -p "$SC/deeper"; mv "$B/made-elsewhere" "$SC/deeper/moved-wt"
+  [ -f "$SC/deeper/moved-wt/.git" ] || { echo "the fixture made no linked worktree"; return 1; }
+  run python3 "$UP"
+  S="$(newest)"
+  [ -f "$S/manifest.json" ] || { echo "no copy: $output"; return 1; }
+  run python3 - "$S/manifest.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+labels = [r["label"] for r in m["repos"]]
+assert not [l for l in labels if "scratch" in l], ("a repository in a scratch folder was copied", labels)
+thing = next(r for r in m["repos"] if r["label"] == "target/thing")
+assert any(f["path"].endswith("moved-untracked.txt") for f in thing["files"]), [f["path"] for f in thing["files"]]
+print("ok")
+PY
+  [ "$output" = ok ] || { echo "$output"; return 1; }
+  if copied "$c"; then echo "the clone in scratch was copied"; return 1; fi
+}

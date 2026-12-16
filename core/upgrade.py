@@ -2024,6 +2024,46 @@ def _snap_repos(root: Path) -> List[dict]:
         return (os.path.basename(real) == "scratch" and os.path.dirname(parent) == trees_real
                 and re.fullmatch(r"[0-9]{2}", os.path.basename(parent)) is not None)
 
+    tgt_real = os.path.realpath(str(tgt))
+
+    def target_worktree(d: str, name: str) -> bool:
+        """<d>/<name> is a .git FILE whose gitdir: line names a folder inside a target repository's worktrees/ —
+        <d> is a linked worktree of a target, wherever git's record says it is. Read as text, never with git."""
+        p = os.path.join(d, name)
+        try:
+            if not os.path.isfile(p) or os.path.islink(p) or os.path.getsize(p) > 4096:
+                return False
+            with open(p, "rb") as fh:
+                first = fh.read(4097).decode("utf-8", "surrogateescape").splitlines()[:1]
+        except (OSError, ValueError):
+            return False
+        m = re.match(r"^gitdir:\s*(.+?)\s*$", first[0]) if first else None
+        if not m or "\0" in m.group(1):
+            return False
+        gd = os.path.realpath(os.path.join(d, m.group(1)))
+        return gd.startswith(tgt_real + os.sep) and os.path.basename(os.path.dirname(gd)).casefold() == "worktrees"
+
+    def scratch_walk(top: str) -> List[str]:
+        """v0.13.3 final review (Important 3): inside a scratch folder only the linked worktrees of a target are
+        copied — real work kept there on every route of the cleaner — even one moved in with mv, whose record in
+        git names another path and so is not reached through the repository's worktree list. A clone (its own .git
+        folder) is throwaway: neither copied nor walked into."""
+        found = []
+        for dirpath, dirnames, filenames in os.walk(top):
+            real = os.path.realpath(dirpath)
+            if real in walked:
+                dirnames[:] = []
+                continue
+            walked.add(real)
+            gits = [n for n in dirnames + filenames if n.casefold() == ".git"]
+            if any(target_worktree(dirpath, n) for n in gits if n in filenames):
+                found.append(dirpath)
+            if any(n in dirnames for n in gits):
+                dirnames[:] = []           # a repository of its own: throwaway, not walked
+                continue
+            dirnames[:] = [d for d in dirnames if d.casefold() != ".git"]
+        return found
+
     def walk(top: str) -> List[str]:
         found = []
         for dirpath, dirnames, filenames in os.walk(top):
@@ -2035,6 +2075,9 @@ def _snap_repos(root: Path) -> List[dict]:
             # .GIT is .git where git ignores case (macOS's default)
             if any(n.casefold() == ".git" for n in dirnames + filenames):
                 found.append(dirpath)
+            for d in dirnames:
+                if d.casefold() != ".git" and is_scratch(os.path.join(dirpath, d)):
+                    found += scratch_walk(os.path.join(dirpath, d))
             dirnames[:] = [d for d in dirnames if d.casefold() != ".git" and not is_scratch(os.path.join(dirpath, d))]
         return found
 
