@@ -82,6 +82,19 @@ REFUTER_SETTINGS = json.dumps({"disableAllHooks": True, "autoMemoryEnabled": Fal
 # A called session is a visitor (spec §4.8): it never inherits its caller's
 # window, pen or tree override.
 BINDING_VARS = ("DAEDALUS_LEASE", "DAEDALUS_SESSION_ID", "DAEDALUS_HOOK_PID", "DAEDALUS_TARGET_OVERRIDE")
+# v0.13.3 (PROP-049): `daedalus start --window NN` points a session's TMPDIR at its window's scratch, inside the
+# home, so the refuter's empty working directory, made from TMPDIR, landed inside the home and the review was
+# refused. The refuter's files and the reviewer's own TMPDIR use the system's temporary folder, never TMPDIR.
+SYSTEM_TMP_DIRS = ("/tmp", "/var/tmp", "/usr/tmp")
+
+
+def system_tmp() -> Optional[str]:
+    """The system's own temporary folder, whatever TMPDIR says: the first of SYSTEM_TMP_DIRS that is a folder this
+    process can write in; None when none is (tempfile's own choice is used then, and checked as before)."""
+    for d in SYSTEM_TMP_DIRS:
+        if os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK):
+            return d
+    return None
 # Only the launcher's own re-capture may run capture for a call, and it runs
 # in the caller's environment without these (spec §8.5).
 CALL_VARS = ("CAPTURE_DEFER_TO_CALLER", "DIRECT_CALL_ID", "DIRECT_CALL_RECEIPT_DIR", "DIRECT_CALL_CALLER")
@@ -834,7 +847,7 @@ def render_charter(root: Path, dist: Optional[Dict[str, Optional[str]]] = None) 
         tree = dist.get("core_tree")
         want = ((charter, dist.get("charter_sha")),
                 (renderer, committed_id(root, "%s:agentdef.py" % tree) if tree else None))
-        copy_dir = Path(tempfile.mkdtemp(prefix="daedalus-charter-"))
+        copy_dir = Path(tempfile.mkdtemp(prefix="daedalus-charter-", dir=system_tmp()))
         try:
             copies = []
             for src, oid in want:
@@ -861,7 +874,7 @@ def render_charter(root: Path, dist: Optional[Dict[str, Optional[str]]] = None) 
         name = next(iter(json.loads(p.stdout)))
     except (ValueError, StopIteration):
         raise Refusal("refuter charter at %s names no agent — cannot run the rung-2 refuter" % charter)
-    fd, path = tempfile.mkstemp(prefix="daedalus-refuter-", suffix=".json")
+    fd, path = tempfile.mkstemp(prefix="daedalus-refuter-", suffix=".json", dir=system_tmp())
     with os.fdopen(fd, "w") as fh:
         fh.write(p.stdout)
     return path, name
@@ -1042,7 +1055,7 @@ def launch_refuter(root: Path, conf: Dict[str, str], rec: dict, call_dir: Path, 
     except BaseException:
         os.unlink(agents)
         raise
-    workdir = tempfile.mkdtemp(prefix="daedalus-refuter-")
+    workdir = tempfile.mkdtemp(prefix="daedalus-refuter-", dir=system_tmp())
     try:
         Path(workdir).resolve().relative_to(root)
     except ValueError:
@@ -1058,6 +1071,8 @@ def launch_refuter(root: Path, conf: Dict[str, str], rec: dict, call_dir: Path, 
     cmd += ["--resume", rec["session_id"]] if resumed else ["--session-id", rec["session_id"]]
     env = child_env(rec["call_id"], call_dir, SELF_NAME)
     env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    if system_tmp() is not None:
+        env["TMPDIR"] = system_tmp()        # never the caller window's scratch (v0.13.3)
     return {"cmd": cmd, "cwd": Path(workdir), "timeout": rs["timeout"], "env": env, "output": "text",
             "stdin": request, "marker": None, "transcript": None, "settings": None,
             "cleanup": [agents, workdir], "dist": dist}

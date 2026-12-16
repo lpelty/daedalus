@@ -2221,6 +2221,57 @@ PY
   [ -d "$W" ]
 }
 
+# --- v0.13.3 (PROP-049): each window has a scratch folder beside its checkouts --------------------------------------
+
+@test "a window's worktree comes with a scratch folder beside its checkouts, outside every repository" {
+  LS create >/dev/null
+  S="$DAEDALUS_HOME/worktrees/01/scratch"
+  [ -d "$S" ] && [ ! -L "$S" ] && [ -d "$S/tmp" ] && [ ! -L "$S/tmp" ] || { ls -la "$DAEDALUS_HOME/worktrees/01" 2>&1; return 1; }
+  [ -d "$DAEDALUS_HOME/worktrees/01/thing/.git" ] || [ -f "$DAEDALUS_HOME/worktrees/01/thing/.git" ]
+  # no checkout holds it: the only repository git finds above it is the home, which ignores worktrees/
+  [ "$(git -C "$S/tmp" rev-parse --show-toplevel)" = "$DAEDALUS_HOME" ] || { git -C "$S/tmp" rev-parse --show-toplevel; return 1; }
+  git -C "$DAEDALUS_HOME" check-ignore -q worktrees/01/scratch/tmp
+  [ -z "$(ls -A "$S/tmp")" ]
+  # a scratch that is a link is never followed: nothing is made where it points
+  mkdir -p "$BATS_TEST_TMPDIR/elsewhere-02" "$DAEDALUS_HOME/worktrees/02"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere-02" "$DAEDALUS_HOME/worktrees/02/scratch"
+  run LS create; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -d "$DAEDALUS_HOME/worktrees/02/thing" ]
+  [ -z "$(ls -A "$BATS_TEST_TMPDIR/elsewhere-02")" ] || { ls -la "$BATS_TEST_TMPDIR/elsewhere-02"; return 1; }
+}
+
+@test "the sweep, unpromoted and the board are unchanged by a scratch folder beside the checkouts" {
+  LS create >/dev/null; LS create >/dev/null
+  pid="$(live_pid)"; registry_entry "$pid" sA interactive cli daedalus-01
+  CLAUDE_CODE_SESSION_ID=sA LS claim 01 >/dev/null
+  for nn in 01 02; do
+    S="$DAEDALUS_HOME/worktrees/$nn/scratch"
+    [ -d "$S" ] || { echo "no scratch for $nn"; return 1; }
+    mkdir -p "$S/copy/.build" "$S/tmp/x"; printf 'trial\n' > "$S/copy/out.txt"; printf 't\n' > "$S/tmp/x/f"
+  done
+  board() { printf '{"hook_event_name":"UserPromptSubmit","session_id":"sA","prompt":"hello there"}' | python3 "$DAEDALUS_HOME/core/lease-board.py"; }
+  with_board="$(board)"; with_doctor="$(python3 "$LL" doctor-lines)"; with_unpromoted="$(LS unpromoted 02 2>&1)"
+  mv "$DAEDALUS_HOME/worktrees/02/scratch" "$BATS_TEST_TMPDIR/scratch-02"
+  mv "$DAEDALUS_HOME/worktrees/01/scratch" "$BATS_TEST_TMPDIR/scratch-01"
+  [ "$(board)" = "$with_board" ] || { echo "board with scratch: $with_board"; board; return 1; }
+  [ "$(python3 "$LL" doctor-lines)" = "$with_doctor" ] || { echo "doctor with scratch: $with_doctor"; python3 "$LL" doctor-lines; return 1; }
+  [ "$(LS unpromoted 02 2>&1)" = "$with_unpromoted" ] || { echo "unpromoted with scratch: $with_unpromoted"; LS unpromoted 02; return 1; }
+  mv "$BATS_TEST_TMPDIR/scratch-02" "$DAEDALUS_HOME/worktrees/02/scratch"
+  mv "$BATS_TEST_TMPDIR/scratch-01" "$DAEDALUS_HOME/worktrees/01/scratch"
+  # window 02 is stale, merged and clean: its scratch does not keep its worktree and branch (they go, as before)
+  stale_lease 02
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"removed the lease of window 02 (stale), and its worktree and branch: nothing uncommitted, nothing trunk lacks"*) : ;; *) echo "$output"; return 1 ;; esac
+  nothing_named 02
+  # a window kept for its work names its work, never its scratch
+  W="$DAEDALUS_HOME/worktrees/01/thing"
+  printf 'w\n' >> "$W/a.txt"; git -C "$W" -c user.email=t@x -c user.name=t commit -q -am "work"
+  stale_lease 01
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"kept lease/01: 1 commit not on main"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *scratch*) echo "the sweep named the scratch folder: $output"; return 1 ;; esac
+}
+
 # --- v0.12.2: nothing to lose needs no yes; one report and one yes for several windows ---------------------
 # stale_window <NN> — window NN's lease held by a session that has ended (a dead recorded process)
 stale_window() {

@@ -157,6 +157,22 @@ assert m["transcript_path"].endswith("/transcripts/sN.jsonl"), m
 PY
 }
 
+@test "session start names the window's scratch folder" {
+  pid="$(live_pid)"; registry_entry "$pid" sN interactive cli daedalus-01
+  run start sN startup; [ "$status" -eq 0 ]
+  S="$DAEDALUS_HOME/worktrees/01/scratch"
+  case "$output" in *"Scratch for this window: $S (throwaway copies and trial output go here; core/lease.sh clean empties it)."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$S/tmp" ]
+  # emptied by the cleaner, or removed by hand: the next start makes it again and says it once
+  rm -r "$S"
+  run start sN resume; [ "$status" -eq 0 ]
+  [ -d "$S/tmp" ] || { ls -la "$DAEDALUS_HOME/worktrees/01"; return 1; }
+  [ "$(printf '%s' "$output" | grep -o 'Scratch for this window' | wc -l | tr -d ' ')" = "1" ] || { echo "$output"; return 1; }
+  # a visitor holds no window and is told of none
+  DIRECT_CALL_ID=c1 run start sV startup
+  case "$output" in *"Scratch for this window"*) echo "$output"; return 1 ;; esac
+}
+
 @test "a second interactive window numbers 02 and does not take the pen; a derived registry name gets the one-time /rename courtesy" {
   p1="$(live_pid)"; registry_entry "$p1" sA interactive cli daedalus-01; start sA startup >/dev/null
   p2="$(live_pid)"; registry_entry "$p2" sB interactive cli daedalus-x7

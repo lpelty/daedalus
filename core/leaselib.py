@@ -1609,6 +1609,8 @@ def add_worktrees(root: Path, nn: str, trunks: Dict[str, str], timeout: int = 20
                 s, msg = "failed", "the pre-push hook could not be installed in target/%s (%s)" % (repo, e)
             if s not in ("installed", "unchanged"):
                 sys.stderr.write("daedalus: %s; run core/doctor.sh\n" % msg)
+    # v0.13.3 (PROP-049): the window's scratch folder comes with its worktree, beside the checkouts (ensure_scratch)
+    ensure_scratch(root, nn)
     return True
 
 
@@ -4139,7 +4141,9 @@ def swept_tree_checks(root: Path, nn: str, lease: dict, timeout: int = 20) -> li
     base = root / "worktrees" / nn
     out = []
     if base.is_dir():
-        tops = {r.split("/", 1)[0] for r in trunks}
+        # v0.13.3 (PROP-049): worktrees/<NN>/scratch is the window's own throwaway folder (ensure_scratch), not
+        # something else put beside the repositories — it keeps nothing; it goes with the tree
+        tops = {r.split("/", 1)[0] for r in trunks} | {"scratch"}
         try:
             other = sorted(p.name for p in base.iterdir() if p.name not in tops)
         except OSError as e:
@@ -4514,6 +4518,38 @@ def scratch_dir(root: Path, nn: Optional[str]) -> Path:
     if nn is None or nn == "prime":
         return root / ".claude" / "scratch"
     return root / "worktrees" / nn / "scratch"
+
+
+# v0.13.3 (PROP-049, field report 2026-12-15): sessions had nowhere of their own for throwaway work, so copies and
+# trial builds went under /tmp by a typed path or beside the worktree, and nothing removed them. Each window's
+# scratch folder and its tmp/ are made when the window's worktree is cut, at session start, and by `daedalus start
+# --window NN`, which points TMPDIR at tmp/. The cleaner empties the scratch folder, tmp/ with it, so every one of
+# those makes tmp/ again when it is missing. Plain folders only: the cleaner refuses a scratch folder that is a
+# link or a git checkout, and so does this — nothing is made through a link or inside a checkout.
+def ensure_scratch(root: Path, nn: Optional[str]) -> Optional[Path]:
+    """Make <nn>'s scratch folder and its tmp/ when missing (scratch_dir; worktrees/<NN>/ too when it is not there
+    yet) and return tmp/'s path; None when they cannot be had as plain folders: a level below the home that is a
+    link or not a folder, a scratch folder that holds a git marker, or an OS error. Takes no lock; never raises."""
+    sd = scratch_dir(root, nn)
+    try:
+        cur = root
+        for part in sd.relative_to(root).parts + ("tmp",):
+            if part == "tmp" and _has_git_marker(cur):
+                return None
+            cur = cur / part
+            try:
+                st = os.lstat(str(cur))
+            except FileNotFoundError:
+                try:
+                    os.mkdir(str(cur))
+                except FileExistsError:
+                    pass
+                st = os.lstat(str(cur))
+            if not stat.S_ISDIR(st.st_mode):
+                return None
+        return cur
+    except (OSError, ValueError):
+        return None
 
 
 def _block_list(root: Path) -> bool:

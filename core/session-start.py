@@ -234,6 +234,8 @@ def memory_note(root: Path) -> Optional[str]:
 LOG_LINE = ("Your session log for today is %s (the window goes in its frontmatter, never the filename); a restart "
             "today continues that file under `## Continued HH:MM`, and a session that runs past midnight keeps it. "
             "`core/lease.sh log` prints the path again.")
+SCRATCH_LINE = ("Scratch for this window: %s (throwaway copies and trial output go here; core/lease.sh clean "
+                "empties it).")
 
 
 def _windowless_pen(ll, root: Path, sid: object) -> bool:
@@ -368,6 +370,11 @@ def main() -> int:
                 bind_notes.append("You hold the pen (prime) now: vault commits, promote.")
             if b.get("log"):
                 bind_notes.append(LOG_LINE % b["log"])
+            # v0.13.3 (PROP-049, field report 2026-12-15): a session had nowhere of its own for throwaway work, so
+            # copies and trial builds went under /tmp or beside the worktree and stayed. Its window's scratch folder
+            # is made again when missing (the cleaner empties it, tmp/ with it) and named here.
+            if lease_nn is not None and lease_nn != "prime" and ll.ensure_scratch(root, lease_nn) is not None:
+                bind_notes.append(SCRATCH_LINE % ll.scratch_dir(root, lease_nn))
             if lease_nn is None:
                 # §3.1: an unleased session that is not a visitor is told at start what to run
                 # (the board's own sentence, so the dedup below can recognise it).
