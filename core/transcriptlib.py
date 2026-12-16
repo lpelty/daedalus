@@ -715,12 +715,22 @@ def temp_roots() -> Set[Path]:
     reports it from the user's record (confstr). Never TMPDIR/TEMP/TMP
     (tempfile.gettempdir honours them): the caller sets those."""
     roots = {Path(p).resolve() for p in ("/tmp", "/private/tmp", "/var/tmp")}
-    if sys.platform == "darwin":
-        try:
-            roots.add(Path(os.confstr(_CS_DARWIN_USER_TEMP_DIR)).resolve())
-        except (ValueError, OSError, TypeError):
-            pass
+    user = user_temp_dir()
+    if user is not None:
+        roots.add(user)
     return roots
+
+
+def user_temp_dir() -> Optional[Path]:
+    """macOS's per-user temp directory as libc reports it from the user's record (confstr), resolved; never
+    TMPDIR. None elsewhere, or when libc gives none."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        d = os.confstr(_CS_DARWIN_USER_TEMP_DIR)
+        return Path(d).resolve() if d else None
+    except (ValueError, OSError, TypeError):
+        return None
 
 
 def seam_allowed(root: Path) -> bool:

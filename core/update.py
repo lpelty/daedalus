@@ -72,11 +72,13 @@ from __future__ import annotations
 import difflib
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1247,9 +1249,10 @@ def _moved(plan: Dict[str, Any]) -> List[str]:
 
 
 def migrate_and_reset(home: Path, c: Dict[str, Any], hist: Dict[str, Set[str]], head: str, target: str,
-                      branch_name: str, remote: str, trunk: str) -> Tuple[str, List[str]]:
+                      branch_name: str, remote: str, trunk: str) -> Tuple[str, List[str], str]:
     """The local-layer migration, then the reset to the release, SOUL.md's journal written back; a failure from
-    the backup to the end restores the home. Returns the move's sentence and the report sentences."""
+    the backup to the end restores the home. Returns the move's sentence, the report sentences and the backup's
+    stamp."""
     stamp = _new_stamp(home)
     branch = "local/before-update-" + stamp
     bdir_rel = (BACKUPS / stamp).as_posix()
@@ -1283,7 +1286,7 @@ def migrate_and_reset(home: Path, c: Dict[str, Any], hist: Dict[str, Set[str]], 
     moved = _moved(plan)
     where = "backup at %s and %s/" % (branch, bdir_rel)
     line = ("Local edits moved to %s; %s." % (" and ".join(moved), where)) if moved else "Backup at %s." % where[10:]
-    return line, _notes(plan, soul_release, bdir_rel)
+    return line, _notes(plan, soul_release, bdir_rel), stamp
 
 
 class MergeConflict(Exception):
@@ -1361,13 +1364,14 @@ def restore_merge(home: Path, orig_head: str, branch: str, bdir: Path, moved_bef
 
 
 def migrate_and_merge(home: Path, c: Dict[str, Any], hist: Dict[str, Set[str]], head: str, target: str,
-                      branch_name: str, gitignore_text: Optional[str], ver: str) -> Tuple[str, List[str], bool]:
+                      branch_name: str, gitignore_text: Optional[str], ver: str) -> Tuple[str, List[str], bool, str]:
     """Merge mode, for a home that tracks paths no release has (its vault): the backup, the local layer, then one
     local commit that sets every release path to the release's copy (the migrated CLAUDE.md and settings, pinned
     and dirty copies) and writes the carried .gitignore, then the release merged into the home's branch, SOUL.md
     and .gitignore resolved to ours. Never a reset of the working tree, never a deployment path written, never the
     branch's tracking moved: the home keeps its history and pushes to its own remote. A failure restores
-    (restore_merge). Returns the move's sentence, the reports, and whether the release was already merged."""
+    (restore_merge). Returns the move's sentence, the reports, whether the release was already merged, and the
+    backup's stamp."""
     stamp = _new_stamp(home)
     branch = "local/before-update-" + stamp
     bdir_rel = (BACKUPS / stamp).as_posix()
@@ -1462,7 +1466,7 @@ def migrate_and_merge(home: Path, c: Dict[str, Any], hist: Dict[str, Set[str]], 
                       "core/vault-commit.sh stages and commits it" % shown) if n == 1 else
                      ("%d changes that were staged in this home's own files (%s) are unstaged now, their files as they "
                       "were; core/vault-commit.sh stages and commits them" % (n, shown)))
-    return line, notes, already
+    return line, notes, already, stamp
 
 
 def git_blob_of(home: Path, data: bytes) -> str:
@@ -1473,6 +1477,385 @@ def git_blob_of(home: Path, data: bytes) -> str:
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return r.stdout.decode().strip() if r.returncode == 0 else ""
+
+
+# --- Update backups do not pile up (v0.13.3 Task 5, PROP-049) ------------------------------------------------------
+# PROP-049 (field report, 2026-12-15): every update that moved the home left a backup, state/update-backups/<stamp>/
+# and the branch local/before-update-<stamp>, and nothing ever removed them. After an update that completed and whose
+# upgrade finished (doctor findings alone still count), only the newest BACKUPS_KEEP backups of such updates stay:
+#   - such an update writes <its backup>/.updated as its very last step (mark_backup, in tidy). An update that was
+#     restored, refused, stopped by an error after the move, or whose upgrade stopped never writes it, so its backup is
+#     never removed by this, and never counted; an update whose upgrade stopped prunes nothing either (fix round 1,
+#     finding 1: finish() says whether the upgrade finished, never read from its sentence). Backups made before
+#     v0.13.3 carry no marker and stay; nothing guesses about them;
+#   - a candidate is a folder directly under state/update-backups/ (neither it nor that folder a symlink, its real
+#     path inside this home's state/) whose name is a stamp _new_stamp writes and whose .updated is a regular file.
+#     Anything else there is left alone and not counted. "Newest" is the stamp's order (its time, then its -N),
+#     never file times. The backup this update made is never a candidate and is always one of those kept, whatever
+#     the stamps say (fix round 1, finding 3);
+#   - each one removed goes with its branch, named exactly local/before-update-<stamp>, or neither goes (fix round 1,
+#     finding 4): the folder is renamed to .removing-<stamp>, then the branch is deleted (git branch -D refuses one
+#     checked out anywhere), and if that fails the folder is renamed back; only then is it deleted. A leftover
+#     .removing-<stamp> (a run cut off) is finished by the next tidy once its branch is gone;
+#   - the line: "Removed 3 older update backups (the newest 2 are kept)." It is recorded in state/cleanups.json
+#     (kind "update backups") with the bytes really removed, so the next session start says it once.
+# Then the upgrade's own clean-up of safety copies no longer needed runs (core/upgrade.py --auto-forget, its line
+# relayed, at most FORGET_SECS waited for): never inside a session's hook, and said once per update (upgrade.py skips
+# it under --caller update).
+BACKUPS_KEEP = 2
+BACKUP_DONE = ".updated"
+BACKUP_STAMP_RE = re.compile(r"([0-9]{8}T[0-9]{6}Z)(?:-([0-9]+))?")
+BACKUP_REMOVING = ".removing-"
+
+
+def mark_backup(home: Path, stamp: str) -> None:
+    """<the backup of stamp>/.updated, an empty regular file: this update succeeded. Never raises."""
+    try:
+        if _backup_dir_ok(home, stamp):
+            (home / BACKUPS / stamp / BACKUP_DONE).write_text("")
+    except OSError:
+        pass
+
+
+def _backup_key(name: str) -> Optional[Tuple[str, int]]:
+    m = BACKUP_STAMP_RE.fullmatch(name)
+    return (m.group(1), int(m.group(2) or 1)) if m else None
+
+
+def _backup_dir_ok(home: Path, name: str) -> bool:
+    """state/update-backups/<name> is a real folder of this home's: neither it nor state/update-backups a symlink,
+    and its real path <the home's real state/>/update-backups/<name>."""
+    base = home / BACKUPS
+    p = base / name
+    try:
+        if os.path.islink(str(base)) or not stat.S_ISDIR(os.lstat(str(p)).st_mode):
+            return False
+    except OSError:
+        return False
+    return os.path.realpath(str(p)) == os.path.join(os.path.realpath(str(home / "state")), BACKUPS.name, name)
+
+
+def _marked(home: Path, name: str) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(str(home / BACKUPS / name / BACKUP_DONE)).st_mode)
+    except OSError:
+        return False
+
+
+def _bytes_under(p: Path) -> int:
+    n = 0
+    for dp, dns, fns in os.walk(str(p)):
+        for f in fns + [d for d in dns if os.path.islink(os.path.join(dp, d))]:
+            try:
+                n += os.lstat(os.path.join(dp, f)).st_size
+            except OSError:
+                pass
+    return n
+
+
+def _branch_gone(home: Path, stamp: str) -> bool:
+    """local/before-update-<stamp> is not there, or was deleted now. Fix round 2 (finding 4): any failure of the
+    check (a timeout, git not runnable) was read as "no branch", and the folder went while the branch might still
+    be there. Absent is only git show-ref --verify's own answer for a missing ref, exit 1 (checked by running it:
+    0 when the ref exists, 1 when it does not, 128 when git cannot read the repository); anything else is "cannot
+    tell", and so is a git branch -D that fails or is refused (a branch checked out anywhere): False, the pair stays."""
+    branch = "local/before-update-" + stamp
+    code = git(home, "show-ref", "--verify", "--quiet", "refs/heads/" + branch)[0]
+    if code == 1:
+        return True
+    if code != 0:
+        return False
+    return git(home, "branch", "-q", "-D", branch)[0] == 0
+
+
+def _purge(path: Path) -> Tuple[int, bool]:
+    """Delete <path> (a folder renamed aside): (the bytes that really went, whether it is gone). What a failed delete
+    left is finished, and counted, by a later run (fix round 2, finding 5)."""
+    size = _bytes_under(path)
+    # v0.13.3 final review, wave 2 (item 6): rmtree took the folder in directory order, so a delete cut off part-way
+    # could take .updated first; the leftover then failed the mark check forever and repeated an untrue line.
+    # Everything else goes first, the mark last, then the folder: a cut-off leftover always carries its mark.
+    try:
+        names = os.listdir(str(path))
+    except OSError:
+        names = []
+    for n in names:
+        if n == BACKUP_DONE:
+            continue
+        p = path / n
+        if os.path.isdir(str(p)) and not os.path.islink(str(p)):
+            shutil.rmtree(str(p), ignore_errors=True)
+        else:
+            try:
+                os.unlink(str(p))
+            except OSError:
+                pass
+    # wave 3 (item 3): the mark, and the folder, go only when nothing else is left in it: a part that would not go
+    # (not a cut-off, a failure) took the mark with the final delete, and the leftover then read as unmarked forever
+    try:
+        rest = [n for n in os.listdir(str(path)) if n != BACKUP_DONE]
+    except OSError:
+        rest = ["?"]
+    if not rest:
+        shutil.rmtree(str(path), ignore_errors=True)
+    if os.path.lexists(str(path)):
+        return size - _bytes_under(path), False
+    return size, True
+
+
+def _drop_backup(home: Path, stamp: str) -> Tuple[int, bool, Optional[str]]:
+    """Remove one backup, its folder and its branch together or neither (fix round 1, finding 4: the branch went
+    first, and a rename that then failed left the marked folder without it). The folder is renamed aside to
+    .removing-<stamp> first; then the branch is deleted; if that fails, is refused, or its absence cannot be told,
+    the folder is renamed back and nothing counts. Returns (bytes freed, whether the backup is gone, a sentence
+    when the folder could not be moved aside or put back — fix round 2, finding 6: a first rename that failed was
+    silent, and that backup could never be removed)."""
+    aside = home / BACKUPS / (BACKUP_REMOVING + stamp)
+    try:
+        os.rename(str(home / BACKUPS / stamp), str(aside))
+    except OSError as e:
+        return 0, False, ("The update backup in %s/ was left: it could not be moved aside to be removed (%s)."
+                          % ((BACKUPS / stamp).as_posix(), e.strerror or e))
+    if not _branch_gone(home, stamp):
+        try:
+            os.rename(str(aside), str(home / BACKUPS / stamp))
+            return 0, False, None
+        except OSError as e:
+            return 0, False, ("The update backup %s could not be put back after its branch local/before-update-%s "
+                              "could not be deleted (%s); it is in %s/ and is removed with its branch by a later "
+                              "update." % (stamp, stamp, e.strerror or e, (BACKUPS / aside.name).as_posix()))
+    freed, gone = _purge(aside)
+    return freed, gone, None
+
+
+def prune_backups(home: Path, made: str = "") -> Optional[str]:
+    """Only the newest BACKUPS_KEEP backups of successful updates stay (the comment above); the line, or None.
+    <made>: the stamp of the backup this update made, never a candidate whatever the stamps say (fix round 1,
+    finding 3: a clock that was once ahead leaves marked backups dated after it) and always one of those kept.
+    Never raises."""
+    try:
+        base = home / BACKUPS
+        if os.path.islink(str(base)) or not base.is_dir():
+            return None
+        names = os.listdir(str(base))
+        freed = 0
+        said: List[str] = []
+        for n in names:          # a cut-off run's leftovers: their branch, then the folder, or neither
+            st = n[len(BACKUP_REMOVING):]
+            # never while a folder of that stamp is there too: the branch is that one's
+            if not (n.startswith(BACKUP_REMOVING) and _backup_key(st) and _backup_dir_ok(home, n) and st != made
+                    and st not in names):
+                continue
+            # v0.13.3 final review (minor 7): the name alone was trusted, and a folder named like a leftover went
+            # with its branch whatever it held. Only one carrying the mark as a regular file was a backup this code
+            # set out to remove; any other is left, with its branch, and said
+            if not _marked(home, n):
+                said.append("The update backup in %s/ was left: it carries no %s mark, so nothing shows its update "
+                            "finished; remove it by hand if it is not needed." % ((BACKUPS / n).as_posix(), BACKUP_DONE))
+                continue
+            if _branch_gone(home, st):
+                freed += _purge(base / n)[0]
+        ours = bool(made) and _backup_dir_ok(home, made) and _marked(home, made)
+        cands = sorted((n for n in names if n != made and _backup_key(n) and _backup_dir_ok(home, n)
+                        and _marked(home, n)), key=_backup_key)
+        keep = BACKUPS_KEEP - (1 if ours else 0)
+        gone = 0
+        for n in cands[:-keep] if keep > 0 else cands:
+            size, went, line = _drop_backup(home, n)
+            if line:
+                said.append(line)
+            freed += size
+            if went:
+                gone += 1
+        if freed:
+            note_cleanup(home, "update backups", freed)
+        if gone:
+            said.insert(0, "Removed %d older update backup%s (the newest %d are kept)."
+                        % (gone, "" if gone == 1 else "s", BACKUPS_KEEP))
+        return " ".join(said) or None
+    except Exception:
+        return None
+
+
+FORGET_SECS = 600       # the most `daedalus update` waits for the safety-copy check (fix round 1, finding 5)
+# fix round 2 (finding 3): a stop can land after the checks passed, during the renames or the delete, so the line
+# says only what is true either way
+# fix round 3 (finding 3): both lines true whichever step the stop or the failure landed in
+FORGET_TIMEOUT = ("The removal of the upgrade's safety copies did not finish within %s seconds; nothing they held is "
+                  "lost, and a later update removes what is no longer needed.")
+FORGET_FAILED = ("The upgrade's safety copies may not all have been checked (%s); nothing was removed that was not "
+                 "checked.")
+
+
+def _forget_secs() -> float:
+    """FORGET_SECS; a test sets a shorter wait through DAEDALUS_UPDATE_FORGET_SECS (it changes the wait only). Only a
+    finite positive number is taken; anything else (inf, 1e400, nan, 0, a word) is FORGET_SECS (fix round 2,
+    finding 2: inf raised OverflowError out of the update)."""
+    try:
+        val = float(os.environ.get("DAEDALUS_UPDATE_FORGET_SECS", ""))
+    except ValueError:
+        return FORGET_SECS
+    return val if math.isfinite(val) and 0 < val <= FORGET_SECS else FORGET_SECS
+
+
+def _stop_group(pr: subprocess.Popen) -> None:
+    """Stop the process group <pr> leads (start_new_session: its pid is the group's id) — SIGTERM, then SIGKILL,
+    each followed by a bounded wait for the leader — then whatever of the group is left (the git it ran), only while
+    the group still exists: a probe with signal 0 that finds nothing means nothing is signalled again (fix round 3,
+    finding 2). A process group's id is not reused while any member lives, so the probe never reaches another's."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if pr.poll() is not None:
+            break
+        try:
+            os.killpg(pr.pid, sig)
+        except OSError:
+            break
+        try:
+            pr.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            continue
+    try:
+        os.killpg(pr.pid, 0)
+    except OSError:
+        return
+    try:
+        os.killpg(pr.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+class _Stopped(BaseException):
+    """SIGTERM arrived while the update waited for the safety-copy check."""
+
+
+def forget_copies(home: Path) -> List[str]:
+    """core/upgrade.py --auto-forget, from the updated tree: the safety copies no longer needed removed, its lines.
+    [] when it says nothing. Its standard input is /dev/null, never a pipe; its output goes to a temporary file.
+    Fix round 1 (finding 5): it ran with no time limit while the update lock was held. Past _forget_secs() the child
+    and every process it started (its own process group: the git it runs included — fix round 2, finding 3) are
+    stopped. The child deletes nothing before every check has passed, and only copies it first renamed aside, which a
+    later run finishes; so nothing a copy held that target/ lacks is lost, whichever step the stop lands in. Whatever
+    goes wrong here, the update does not fail for it (fix round 2, finding 2).
+    Fix round 3 (finding 1): an update stopped during the wait (Ctrl-C, or SIGTERM, which is turned into an exception
+    for the wait when nothing else handles it) left the child, in its own session out of the terminal's reach,
+    running with no limit and holding the upgrade lock. Any exit from the wait now stops its group first."""
+    secs = _forget_secs()
+    old = None
+    pr: Optional[subprocess.Popen] = None
+
+    def _term(signum, frame):
+        raise _Stopped()
+    try:
+        env = _env()
+        env["DAEDALUS_HOME"] = str(home)
+        try:
+            if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+                old = signal.signal(signal.SIGTERM, _term)
+        except ValueError:          # not the main thread: the default stays
+            old = None
+        with tempfile.TemporaryFile() as out:
+            pr = subprocess.Popen([sys.executable, str(home / "core" / "upgrade.py"), "--auto-forget"],
+                                  cwd=str(home), stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
+                                  env=env, start_new_session=True)
+            try:
+                code = pr.wait(timeout=secs)
+            except subprocess.TimeoutExpired:
+                _stop_group(pr)
+                return [FORGET_TIMEOUT % ("%g" % secs)]
+            except BaseException:
+                _stop_group(pr)
+                raise
+            out.seek(0)
+            text = out.read().decode("utf-8", "replace")
+        return [ln for ln in text.splitlines() if ln.strip()] if code == 0 else []
+    except _Stopped:
+        if pr is not None and pr.poll() is None:
+            _stop_group(pr)       # the signal landed before the wait began
+        raise SystemExit(128 + signal.SIGTERM)
+    except Exception as e:
+        return [FORGET_FAILED % ("%s: %s" % (type(e).__name__, e))]
+    finally:
+        if old is not None:
+            try:
+                signal.signal(signal.SIGTERM, old)
+            except ValueError:
+                pass
+
+
+def tidy(home: Path, done: Tuple[List[str], int, bool], made: str = "") -> Tuple[List[str], int]:
+    """After an update that completed and whose upgrade finished (doctor findings alone still count; fix round 1,
+    finding 1: an update whose upgrade stopped neither marks its backup nor prunes): <made>'s backup marked, the
+    older update backups removed, then the safety copies no longer needed; their lines after the update's own."""
+    lines, code, upgraded = done
+    if code in (0, 2) and upgraded:
+        if made:
+            mark_backup(home, made)       # the last step of the update itself: nothing after it restores or refuses
+        gone = prune_backups(home, made)
+        lines = lines + ([gone] if gone else []) + forget_copies(home)
+    return lines, code
+
+
+# --- the record of each cleanup, written as leaselib writes it (v0.13.3 Task 5, PROP-049) ------------------------
+# This file must not import leaselib (it runs before the new tree's leaselib is trusted), so it writes
+# state/cleanups.json itself, in exactly leaselib.note_cleanup's format (the comment above leaselib's CLEANUPS_FILE):
+# a JSON list, oldest first, the newest 50 kept; each entry {"at", "window": "home", "kind", "bytes", "seen": false};
+# written under an exclusive flock on state/cleanups.lock, waited for at most 1 s and then written anyway; replaced
+# atomically (a temporary file in state/, then os.replace). A file over 1 MB, or one that cannot be read or parsed
+# (whatever the error), is replaced. A failure to record never fails the update.
+CLEANUPS_FILE = Path("state") / "cleanups.json"
+CLEANUPS_LOCK = Path("state") / "cleanups.lock"
+CLEANUPS_KEEP = 50
+CLEANUPS_LOCK_SECS = 1.0
+CLEANUPS_MAX_BYTES = 1000000
+
+
+def _read_cleanups(home: Path) -> list:
+    try:
+        with open(str(home / CLEANUPS_FILE), "rb") as fh:
+            raw = fh.read(CLEANUPS_MAX_BYTES + 1)
+        if len(raw) > CLEANUPS_MAX_BYTES:
+            return []
+        d = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return []
+    return d if isinstance(d, list) else []
+
+
+def note_cleanup(home: Path, kind: str, nbytes: int) -> None:
+    """One entry in state/cleanups.json for this home ("window": "home"). Never raises."""
+    fd = None
+    try:
+        entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "window": "home", "kind": str(kind), "bytes": int(nbytes),
+                 "seen": False}
+        (home / "state").mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(str(home / CLEANUPS_LOCK), os.O_RDWR | os.O_CREAT, 0o644)
+            until = time.time() + CLEANUPS_LOCK_SECS
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.time() >= until:
+                        break
+                    time.sleep(0.02)
+        except OSError:
+            pass
+        f = home / CLEANUPS_FILE
+        tmp = f.parent / (".cleanups.%d.tmp" % os.getpid())
+        try:
+            tmp.write_text(json.dumps((_read_cleanups(home) + [entry])[-CLEANUPS_KEEP:]) + "\n")
+            os.replace(str(tmp), str(f))
+        finally:
+            try:
+                os.unlink(str(tmp))
+            except OSError:
+                pass
+    except Exception:
+        pass
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 # --- the hand-off (Decision 13) -------------------------------------------------------------------------------------
@@ -1589,8 +1972,9 @@ def _sentence(s: str) -> str:
 
 
 def finish(home: Path, first: str, move: str = "", notes: Optional[List[str]] = None,
-           after: str = "") -> Tuple[List[str], int]:
-    """The upgrade, then doctor; the lines to print and the exit code. The first line is the result alone —
+           after: str = "") -> Tuple[List[str], int, bool]:
+    """The upgrade, then doctor; the lines to print, the exit code, and whether the upgrade finished (False when it
+    stopped; doctor findings alone leave it True). The first line is the result alone —
     "<first>; doctor OK." when the upgrade finished and doctor is clean, else "<first>." — and every later line one
     sentence: the move, `after` (said once the upgrade finished), the upgrade's stop, each doctor finding, the notes."""
     _test_raise("finish")
@@ -1607,7 +1991,7 @@ def finish(home: Path, first: str, move: str = "", notes: Optional[List[str]] = 
         else:
             lines, code = [first + "; doctor OK."] + later, 0
     lines += [_sentence(n[:1].upper() + n[1:]) for n in (notes or [])]
-    return lines, code
+    return lines, code, not stop
 
 
 # --- which home a command means: the registry and the resolver (daedalus-start design §2) ----------------------------
@@ -2269,9 +2653,10 @@ def _update(home: Path, fd: int, handed_off: bool) -> Tuple[List[str], int]:
     contains = git(home, "merge-base", "--is-ancestor", target, head)[0] == 0
     if contains and not others:
         if _stamp(home) == ver:
-            return ["Daedalus is up to date (%s)." % ver], 0
+            return tidy(home, (["Daedalus is up to date (%s)." % ver], 0, True))
         # up to date, but an earlier upgrade stopped: run it now, so a second run finishes it
-        return finish(home, "Daedalus is up to date (%s)" % ver, after="The upgrade that had stopped has finished.")
+        return tidy(home, finish(home, "Daedalus is up to date (%s)" % ver,
+                                 after="The upgrade that had stopped has finished."))
     ancestor = git(home, "merge-base", "--is-ancestor", head, target)[0] == 0
     soul_dirty = c["wt"].get(JOURNAL, ZERO) != c["head"].get(JOURNAL, ZERO)
     soul_moves = c["head"].get(JOURNAL, ZERO) != c["target"].get(JOURNAL, ZERO)
@@ -2280,6 +2665,7 @@ def _update(home: Path, fd: int, handed_off: bool) -> Tuple[List[str], int]:
     notes: List[str] = []
     move = ""
     already = False
+    made = ""           # the stamp of the backup this update made, marked once the update has finished
     if not merging and ancestor and not [p for p in c["dirty"] if p != JOURNAL] and not (soul_dirty and soul_moves):
         code, msg = fast_forward(home, target)
         if code != 0:
@@ -2291,9 +2677,10 @@ def _update(home: Path, fd: int, handed_off: bool) -> Tuple[List[str], int]:
         new_ver = new_ver.split("\n", 1)[0].strip() if new_ver else target[:7]
         try:
             if merging:
-                move, notes, already = migrate_and_merge(home, c, hist, head, target, branch, gitignore_text, new_ver)
+                move, notes, already, made = migrate_and_merge(home, c, hist, head, target, branch, gitignore_text,
+                                                               new_ver)
             else:
-                move, notes = migrate_and_reset(home, c, hist, head, target, branch, remote, trunk)
+                move, notes, made = migrate_and_reset(home, c, hist, head, target, branch, remote, trunk)
         except Unmovable as e:
             raise Refuse(NOT_UPDATED + "%s; %s" % (e, fetched))
     auto = auto_mode_note(home)
@@ -2304,7 +2691,7 @@ def _update(home: Path, fd: int, handed_off: bool) -> Tuple[List[str], int]:
         first = "Daedalus is up to date (%s)" % new
     else:
         first = "Daedalus updated %s -> %s" % (old, new if new != old else "%s (%s)" % (new, target[:7]))
-    return finish(home, first, move=move, notes=notes)
+    return tidy(home, finish(home, first, move=move, notes=notes), made)
 
 
 def _stamp(home: Path) -> str:

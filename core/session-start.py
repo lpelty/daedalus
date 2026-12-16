@@ -234,6 +234,12 @@ def memory_note(root: Path) -> Optional[str]:
 LOG_LINE = ("Your session log for today is %s (the window goes in its frontmatter, never the filename); a restart "
             "today continues that file under `## Continued HH:MM`, and a session that runs past midnight keeps it. "
             "`core/lease.sh log` prints the path again.")
+SCRATCH_LINE = ("Scratch for this window: %s (throwaway copies and trial output go here; core/lease.sh clean "
+                "empties it).")
+# v0.13.3 final review (minor 5): a session holding no window was told "Scratch for this window" and that `clean`
+# empties it; it has no window, and `clean` with no path cleans nothing for it — an entry goes by name
+SCRATCH_LINE_NO_WINDOW = ("Scratch for this session: %s (it holds no window; throwaway copies and trial output go "
+                          "here; core/lease.sh clean .claude/scratch/<name> removes an entry).")
 
 
 def _windowless_pen(ll, root: Path, sid: object) -> bool:
@@ -404,6 +410,53 @@ def main() -> int:
             bind_notes.append(ll.NO_LEASES_YET[:1].upper() + ll.NO_LEASES_YET[1:])
     elif visitor:
         bind_notes.append("This is a direct-call session; it holds no lease and cannot take the pen.")
+    # v0.13.3 (PROP-049, field report 2026-12-15): a session had nowhere of its own for throwaway work, so copies and
+    # trial builds went under /tmp or beside the worktree and stayed. Its scratch folder — its window's, or the
+    # shared .claude/scratch for a session holding no window (spec 4.1, the ruling on task 2's review) — is made
+    # when missing and named here. A visitor writes nothing and is told of none.
+    if ll is not None and not visitor and sid:
+        own = lease_nn if lease_nn not in (None, "prime") else None
+        # a bind refused (the window held elsewhere, say) under `daedalus start --window NN`: the session's TMPDIR
+        # is still window NN's tmp/, whatever window it ends up with, so it is told that window's scratch, the one
+        # its temporary files land in (the rulings on task 2's review)
+        asked = os.environ.get("DAEDALUS_LEASE") or ""
+        if own != asked and ll.valid_id(asked) and asked != "prime" and os.environ.get("TMPDIR") and \
+                os.path.realpath(os.environ["TMPDIR"]) == os.path.realpath(str(ll.scratch_dir(root, asked) / "tmp")):
+            own = asked
+            # v0.13.3 Task 3 fix round 1 (Important 1): recorded as borrowing window NN's tmp/, so NN's session end
+            # does not empty it and a sweep of NN leaves it, until this session ends
+            ll.note_tmp_borrower(root, asked, sid, deadline=started_at + ADD_BUDGET_SECS)
+        try:
+            if ll.ensure_scratch(root, own) is not None:
+                bind_notes.append((SCRATCH_LINE if own is not None else SCRATCH_LINE_NO_WINDOW)
+                                  % ll.scratch_dir(root, own))
+        except Exception:
+            pass
+    # v0.13.3 Task 4 (PROP-049 §4.4, field report 2026-12-15): a cleanup at a session's end or in another terminal's
+    # sweep printed its line where nobody read it, and scratch grew unseen. Each start says, once, what was cleaned
+    # up since the last one (state/cleanups.json; a cleanup this start's own reclaim made was said by its own line),
+    # and how much scratch is on disk when that is over leases.scratch_report_mb — counted within one second, and
+    # only while the start's budget has a second to spare. A visitor writes nothing (marking seen is a write) and is
+    # told neither. Nothing here can break or slow the start: any failure, a corrupt file, a count out of time, says
+    # nothing. Fix round 1 (task 4 review): the cleanups are read here and marked seen only after the emit below —
+    # a start killed or an emit that failed in between leaves them for the next start (Important 2); with the
+    # worktree budget spent there is no report at all, and nothing is marked (Important 3).
+    cleanup_keys = []
+    if ll is not None and not visitor and sid and time.time() < started_at + ADD_BUDGET_SECS:
+        try:
+            cleaned, cleanup_keys = ll.pending_cleanups(root)
+            if cleaned:
+                bind_notes.append("\n".join(cleaned))
+        except Exception:
+            cleanup_keys = []
+        try:
+            if time.time() + ll.CENSUS_SECS <= started_at + ADD_BUDGET_SECS:
+                line = ll.scratch_line(root, time.time() + ll.CENSUS_SECS,
+                                       windowed=lease_nn not in (None, "prime"))
+                if line:
+                    bind_notes.append(line)
+        except Exception:
+            pass
     # The board at start (§4.3), rendered HERE after the bind: an event's hooks
     # run in parallel, so lease-board.py on SessionStart could not be ordered
     # after the numbering and might show this window unleased. Same render,
@@ -578,6 +631,15 @@ def main() -> int:
     v.emit({"hookSpecificOutput": {"hookEventName": "SessionStart",
                                    "additionalContext": "\n\n".join([head] + hot_top + bind_notes + notes + hot_tail
                                                                       + ([board] if board else []))}})
+    # v0.13.3 Task 4 fix round 1 (Important 2, 3): emitted, so exactly the entries read above are marked seen —
+    # their lock waited for at most a second and never past the hook's budget; not had, they are said again
+    if cleanup_keys:
+        try:
+            left = started_at + HOOK_BUDGET_SECS - 1 - time.time()
+            if left > 0:
+                ll.mark_cleanups_seen(root, cleanup_keys, time.time() + min(ll.CLEANUPS_LOCK_SECS, left))
+        except Exception:
+            pass
     return 0
 
 

@@ -2,7 +2,7 @@
 # `daedalus start` and which home a command means (daedalus-start design, 2026-10-19). Fixture homes only, under
 # scratch: each is core/update.py, core/start.py and core/banner.txt from the tree under test, a fake core/status.py,
 # a config.yaml and VERSION. HOME and XDG_CONFIG_HOME point at scratch, so the registry and the shim are scratch
-# files; `claude` is a fake on PATH that prints where it ran, its pid, its arguments and DAEDALUS_LEASE. Every
+# files; `claude` is a fake on PATH that prints where it ran, its pid, its arguments, DAEDALUS_LEASE, TMPDIR and GIT_CEILING_DIRECTORIES. Every
 # command runs from a scratch directory: an update.py run with no --home resolves from the current directory.
 bats_require_minimum_version 1.5.0
 
@@ -15,7 +15,7 @@ setup() {
   export SHELL=/nonexistent          # the shim install's login-shell check falls back to this PATH at once
   cat > "$B/bin/claude" <<'EOF'
 #!/bin/bash
-{ echo "cwd=$(pwd -P)"; echo "pid=$$"; echo "lease=${DAEDALUS_LEASE:-}"; printf 'arg=%s\n' "$@"; } > "$CLAUDE_OUT"
+{ echo "cwd=$(pwd -P)"; echo "pid=$$"; echo "lease=${DAEDALUS_LEASE:-}"; echo "tmpdir=${TMPDIR:-}"; echo "ceiling=${GIT_CEILING_DIRECTORIES:-}"; printf 'arg=%s\n' "$@"; } > "$CLAUDE_OUT"
 echo "claude ran"
 EOF
   chmod +x "$B/bin/claude"
@@ -29,7 +29,7 @@ EOF
 home() {
   local h="$1"
   mkdir -p "$h/core"
-  cp "$REPO/core/update.py" "$REPO/core/start.py" "$REPO/core/banner.txt" "$h/core/"
+  cp "$REPO/core/update.py" "$REPO/core/start.py" "$REPO/core/banner.txt" "$REPO/core/leaselib.py" "$REPO/core/verifylib.py" "$h/core/"
   cat > "$h/core/status.py" <<'EOF'
 import os, sys, time
 time.sleep(float(os.environ.get("STATUS_SLEEP", "0")))
@@ -128,6 +128,59 @@ ran_in() { grep -qx "cwd=$1" "$CLAUDE_OUT" || { echo "claude ran in: $(cat "$CLA
   grep -qx "lease=" "$CLAUDE_OUT"
   run D start lares --window 100
   [ "$status" -eq 2 ] || { echo "status $status: $output"; return 1; }
+}
+
+@test "daedalus start --window 03 gives the session a temporary directory inside window 03's scratch; without --window TMPDIR is untouched" {
+  home "$B/daedalus"
+  registry "{\"homes\": {\"main\": \"$B/daedalus\"}}"
+  mkdir -p "$B/system-tmp"
+  export TMPDIR="$B/system-tmp"
+  run D start --window 3
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  grep -qx "tmpdir=$B/daedalus/worktrees/03/scratch/tmp" "$CLAUDE_OUT" || { cat "$CLAUDE_OUT"; return 1; }
+  # the folder is there before claude runs, a plain directory: a tool asking for a temporary file can make one
+  [ -d "$B/daedalus/worktrees/03/scratch/tmp" ] && [ ! -L "$B/daedalus/worktrees/03/scratch" ] \
+    && [ ! -L "$B/daedalus/worktrees/03/scratch/tmp" ] || { ls -la "$B/daedalus/worktrees/03" 2>&1; return 1; }
+  # tmp removed by hand (the cleaner empties it and keeps it): the next start makes it again
+  rm -r "$B/daedalus/worktrees/03/scratch/tmp"
+  run D start --window 03
+  grep -qx "tmpdir=$B/daedalus/worktrees/03/scratch/tmp" "$CLAUDE_OUT" || { cat "$CLAUDE_OUT"; return 1; }
+  [ -d "$B/daedalus/worktrees/03/scratch/tmp" ]
+  run D start
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  grep -qx "tmpdir=$B/system-tmp" "$CLAUDE_OUT" || { cat "$CLAUDE_OUT"; return 1; }
+  if [ -e "$B/daedalus/worktrees/01" ] || [ -e "$B/daedalus/.claude/scratch" ]; then
+    echo "a start with no window made a scratch folder"; return 1
+  fi
+}
+
+@test "daedalus start --window 03 stops git at window 03's scratch: git in a temporary folder there finds no repository, git in the window's checkout is unaffected, and an operator's own ceiling is kept" {
+  home "$B/daedalus"
+  registry "{\"homes\": {\"main\": \"$B/daedalus\"}}"
+  git init -q "$B/daedalus"                                   # the home is a git checkout, as a deployment's is
+  printf 'worktrees/\n' > "$B/daedalus/.gitignore"
+  mkdir -p "$B/daedalus/worktrees/03"; git init -q "$B/daedalus/worktrees/03/thing"
+  unset GIT_CEILING_DIRECTORIES
+  run D start --window 3
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  S="$B/daedalus/worktrees/03/scratch"
+  grep -qx "ceiling=$S" "$CLAUDE_OUT" || { cat "$CLAUDE_OUT"; return 1; }
+  mkdir -p "$S/tmp/x"
+  # without the ceiling git finds the home's repository from there; with it, none
+  [ "$(git -C "$S/tmp/x" rev-parse --show-toplevel)" = "$B/daedalus" ]
+  if GIT_CEILING_DIRECTORIES="$S" git -C "$S/tmp/x" rev-parse --show-toplevel 2>/dev/null; then
+    echo "git found a repository above the window's scratch"; return 1
+  fi
+  [ "$(GIT_CEILING_DIRECTORIES="$S" git -C "$B/daedalus/worktrees/03/thing" rev-parse --show-toplevel)" = "$B/daedalus/worktrees/03/thing" ]
+  [ "$(cd "$B/daedalus/worktrees/03/thing" && GIT_CEILING_DIRECTORIES="$S" git rev-parse --show-toplevel)" = "$B/daedalus/worktrees/03/thing" ]
+  # an operator's own value is kept, the window's appended
+  GIT_CEILING_DIRECTORIES="/opt/a" run D start --window 3
+  grep -qx "ceiling=/opt/a:$S" "$CLAUDE_OUT" || { cat "$CLAUDE_OUT"; return 1; }
+  # no --window: untouched
+  GIT_CEILING_DIRECTORIES="/opt/a" run D start
+  grep -qx "ceiling=/opt/a" "$CLAUDE_OUT" || { cat "$CLAUDE_OUT"; return 1; }
+  run D start
+  grep -qx "ceiling=" "$CLAUDE_OUT" || { cat "$CLAUDE_OUT"; return 1; }
 }
 
 @test "start: a status.py that fails or hangs prints services: couldn't check, and claude still starts within about 2 seconds" {

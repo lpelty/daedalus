@@ -49,3 +49,7 @@ __pycache__/
 # Lease worktrees (spec §4.2): one checkout of the target per window, cut from
 # target/<repo>. Untracked noise in every boundary-hook status otherwise.
 worktrees/
+
+# A session's scratch when it holds no window (v0.13.3): throwaway copies and trial output, never product content.
+# A window's own is worktrees/<NN>/scratch/, ignored above.
+.claude/scratch/

@@ -849,6 +849,28 @@ assert r["attempts"][1]["advisory"] is True and r["attempts"][1]["resumed_by"] =
 PY
 }
 
+@test "a review started from a session whose TMPDIR is the window's scratch still launches: its working directory is outside the home" {
+  refuter_fixture
+  S="$DAEDALUS_HOME/worktrees/02/scratch/tmp"; mkdir -p "$S"
+  TMPDIR="$S" FAKE_HOOK='printf "%s" "$TMPDIR" > "$BATS_TEST_TMPDIR/child-tmpdir"' review
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  case "$stderr" in *"landed inside"*) echo "$stderr"; return 1 ;; esac
+  cwd="$(cat "$FAKE_CLAUDE_DIR/1.cwd")"
+  case "$cwd" in "$DAEDALUS_HOME"*|"$(cd "$DAEDALUS_HOME" && pwd -P)"*) echo "the reviewer ran in $cwd"; return 1 ;; esac
+  [ ! -d "$cwd" ] || { echo "its working directory was left behind: $cwd"; return 1; }
+  # made in the per-user temporary folder transcriptlib finds, when there is one (macOS), else /tmp
+  user="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import transcriptlib as t; d = t.user_temp_dir(); print(d or "")' "$DAEDALUS_HOME/core")"
+  want="${user:-$(cd /tmp && pwd -P)}"
+  [ "$(cd "$(dirname "$cwd")" 2>/dev/null && pwd -P || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$(dirname "$cwd")")" = "$want" ] \
+    || { echo "the reviewer ran in $cwd, not in $want"; return 1; }
+  agents="$(python3 -c 'import sys; a=open(sys.argv[1]).read().split("\n"); print(a[a.index("--agents")+1])' "$FAKE_CLAUDE_DIR/1.argv")"
+  case "$agents" in "$DAEDALUS_HOME"*) echo "the charter file was written in the home: $agents"; return 1 ;; esac
+  # the reviewer is not given the window's temporary directory either
+  child="$(cat "$BATS_TEST_TMPDIR/child-tmpdir")"
+  case "$child" in "$DAEDALUS_HOME"*|"") echo "the reviewer's TMPDIR: '$child'"; return 1 ;; esac
+  [ -z "$(ls -A "$S")" ] || { ls -la "$S"; return 1; }
+}
+
 @test "A6: a resumed review runs under the same charter with the full launch set — the resume's --agents file is byte-identical to the first attempt's and its prompt is the refuter charter" {
   refuter_fixture
   printf '{"run_id":"20261021-000000-0000a1","lease":"02","result":"PASS"}' > "$DAEDALUS_HOME/state/evidence/20261021-000000-0000a1/run.json"

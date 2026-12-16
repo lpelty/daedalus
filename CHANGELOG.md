@@ -4,6 +4,220 @@ Releases are annotated git tags (`git tag -a vX.Y.Z -F <notes>`); the notes
 for each release live here first, and the tag message repeats the headline.
 Earlier releases (v0.1.0 – v0.6.0) are described by their tag messages only.
 
+## v0.13.3 — build scratch does not get left behind
+
+**In short.** Each window has a scratch folder for throwaway work, and a
+session started with `daedalus start --window` has its temporary directory
+there. `core/lease.sh clean` removes a window's own scratch and untracked
+build output, and runs without a prompt. When a window's worktree goes, its
+scratch and build output go first; when a session ends, its temporary folder
+is emptied. Each cleanup done without being asked prints one line, and the
+next session start says what was cleaned since the last one. The upgrade's
+safety copies and the update's backups no longer pile up. A path typed under
+`/tmp` is the one place none of this reaches. There is nothing to configure.
+
+**What went wrong.** PROP-049 (one deployment, field report 2026-12-15). A
+session's delete of its own window's `.build` folder (6,448 untracked files)
+was refused twice: `rm -r` by auto mode (Claude Code's mode that runs
+commands without asking, behind a classifier that can refuse one), and
+`git clean` by the guard. The operator approved that delete by hand. The
+field records count about twenty such refusals in four weeks. Nothing
+removed scratch when a window finished: a swept worktree was kept 7 days
+with its build output in it, and one copy left behind was 8.8 GB. Files a
+session wrote under `/tmp` stayed there. The upgrade's safety copies and the
+update's backups were never removed, and the safety copy took whole any
+repository a build had cloned into a window.
+
+**What changed.**
+
+- Each window has a scratch folder, `worktrees/<NN>/scratch/`, made when its
+  worktree is cut and at session start. Its `tmp/` is the temporary directory
+  (`TMPDIR`) of a session started with `daedalus start --window NN`, which
+  also sets `GIT_CEILING_DIRECTORIES` to the scratch folder: git run there
+  stops looking at it and does not find the home's repository. A session
+  with no window uses `.claude/scratch/`, which the home's repository now
+  ignores. Session start names the folder: "Scratch for this window", or
+  "Scratch for this session" for a session holding no window.
+- `core/lease.sh clean [--dry-run] [PATH …]` with no path removes the
+  caller's window's scratch (it empties `tmp/` and keeps it) and its build
+  output: each folder in its worktree named in `leases.build_output`
+  (default `.build`, `__pycache__`, `.pytest_cache`) in which git tracks
+  nothing. A session holding no window is told that the no-path form cleans
+  nothing for it, and that an entry of `.claude/scratch` goes by name.
+- With paths, `clean` removes an entry inside a scratch folder, or a
+  build-output folder itself: the path must be a folder with a configured
+  name inside a window's repository. A file or folder inside `.build` is
+  refused. Nothing another window holds is touched.
+- `clean` refuses anything git tracks, an entry of `.claude/scratch` the
+  home's own repository tracks included, anything on another volume, and a
+  build-output folder that is a repository of its own. A dependency checkout
+  inside build output (a Swift package's `.build` holds one per package)
+  goes with it. A link inside a scratch folder is removed as a link, its
+  target never touched; a link anywhere else is refused.
+- A checkout of a target repository in scratch (a `git worktree add` from
+  one of the home's targets, or from one of their submodules) is real work,
+  and git's own record of it, read from files, decides. When the cleanup has
+  time to look, `clean`, the sweep and `release --remove` keep it, and the
+  line names `git -C target/<repo> worktree remove <path>` (for a submodule,
+  its own checkout). One moved into scratch with `mv` is kept too, and its
+  line names `git -C target/<repo> worktree repair <path>` first. A copy of
+  a checkout (`cp -R`) is scratch and goes, and so does a standalone clone.
+  A `.git` file or a record that cannot be read keeps the entry, and the
+  line says why.
+- When a kept checkout outlives its window, the scratch folder stays with
+  it. The next window with that number finds it there, and each typed
+  sweep says so until it is removed.
+- Everything is moved aside into `state/.cleaning-<pid>-<id>` first, then
+  deleted. A visiting direct-call session is refused.
+- `clean` prints one line for each entry (`deleted:`, `would delete:`,
+  `emptied:`, `kept:`, `refused:` or `failed:`). Its deletes are not
+  recorded and not repeated at the next session start.
+- The tracked `.claude/settings.json` allows `Bash(core/lease.sh clean:*)`
+  beside the release rule (the rule that lets `core/lease.sh release` run
+  without a prompt), so `clean` runs without a prompt too.
+- `core/guard-bash.py` has a new rule. The two unprompted lease commands are
+  accepted only typed plain (the limits below say how). Any other form is
+  refused with the reason: a `cd` in front, a wrapper, an absolute path, a
+  trailing `; cmd`. Some forms of `release` that were accepted before are
+  refused now.
+- The guard's refusal of `git clean -f`, `-fd`, `-fdx` and the like names
+  `core/lease.sh clean`.
+- When a sweep (by hand, at a terminal start or at a session's end) or
+  `release --remove` removes a window's worktree, its build output and its
+  scratch folder go first, while there is time. A window kept for its work
+  keeps both, and the sweep's line says so. When a session ends and its
+  window stays, only its temporary folder is emptied.
+- A folder another live session uses as its temporary directory is left
+  until that session ends. That includes a session that gave up its window
+  for another with `claim`, and a session still open whose released lease a
+  sweep removed.
+- Inside a hook's time budget nothing large is deleted where it stands: it
+  is renamed aside first. At a terminal start the deletes together take at
+  most 2 seconds, so other terminals do not wait on the lease lock. Nothing
+  runs a sweep by itself: a later terminal start (2 seconds at a time) or a
+  typed `core/lease.sh sweep` finishes what an earlier cleanup set aside
+  ("Finished an interrupted cleanup (120 MB)."), and the lines say so.
+- Each cleanup done without being asked prints one line, such as `Window 03:
+  removed its scratch (1.2 GB) and build output (430 MB).`, and is recorded
+  in `state/cleanups.json`. The next session start says it once: `Cleaned up
+  since last time: window 03, scratch (1.2 GB) and build output (430 MB).`
+  A cleanup that ran out of time before the worktree was parked is recorded
+  too, and the next start says what went with the parked worktree and when
+  it is deleted.
+- Session start also says how much scratch is on disk, and where, when that
+  is over `leases.scratch_report_mb` (default 500).
+- `core/upgrade.py`: the safety copy no longer walks into a window's scratch
+  folder or `.claude/scratch/`, so a repository cloned there is not copied.
+  The copy takes from scratch exactly what the cleaner keeps: a checkout of
+  a target, even one moved there with `mv`, and one whose record cannot be
+  read. A copy of a checkout is not copied.
+- The upgrade's safety copies are removed, all together, when the newest is
+  older than 14 days (by the stamp in its name) when the run ends, and
+  nothing in any of them is missing from `target/`. This runs only at the
+  end of `daedalus update` and of `python3 core/upgrade.py` from a terminal,
+  never at a session start.
+- A line is printed when the copies are removed, when an earlier removal is
+  finished, and when copies older than 14 days are kept: one holds something
+  `target/` lacks, a check could not finish, or they could not be moved
+  aside. Nothing is printed while the newest copy is younger than 14 days,
+  or when a copy's folder is not one Daedalus wrote.
+- `daedalus update` keeps the newest two backups of updates that finished;
+  each older one goes with its branch `local/before-update-<stamp>`, or both
+  stay. An update marks its backup (`.updated`) only when it finished. The
+  backup of an update that was put back, refused or stopped is never
+  removed. A removal cut off part-way is finished only when its folder
+  carries that mark; one that does not is left, and the line says so.
+- The refuter (the reviewer `core/refute.sh` calls) keeps its working files
+  in the system's temporary folder, not in the caller window's scratch.
+
+**For a deployment.** Nothing to configure. Run `daedalus update`. A local
+cleaner script and the allow rule a deployment wrote for this (PROP-049) can
+be deleted. From now on throwaway work belongs in the window's scratch
+folder. The guard now accepts `core/lease.sh clean` and `core/lease.sh
+release` only typed plain; a habit of `cd <home> && core/lease.sh release`
+must change. An update that finds the newest safety copy older than 14 days
+removes the copies, if nothing in them is still needed. Both new keys are
+under `leases:`, which the gates' config hash leaves out, so setting them
+re-runs nothing. If you track PROP-049, this release closes it.
+
+**Not in this release.** These are the limits, stated as they are.
+
+- A path a session types as `/tmp/...` is not cleaned.
+- Only a session started with `daedalus start --window` gets the temporary
+  directory setting. A plain `claude` session keeps the system's, and so
+  does a session given its window number by the session-start hook rather
+  than by `daedalus start --window`.
+- Whether auto mode runs the shipped `clean` rule without a prompt is
+  untested. The headless check (`core/tests/automode-allow-rule.sh`) was run
+  for the release rule only.
+- The two unprompted lease commands, `core/lease.sh clean` and
+  `core/lease.sh release`, must be typed plain: first on the line, from the
+  home, with no `cd` in front, no `./` or absolute path, and no wrapper or
+  variable in front. Arguments are plain words (letters, digits and
+  `_ . / = @ : + , -`), so a path with a space or a quote cannot be passed;
+  the no-path form covers the whole window. Only `2>&1`, `>/dev/null` and
+  `2>/dev/null` may follow, each once, then at most one `| tail -N`,
+  `| tail -n N` or the same with `head` (`-n20`, with no space, is refused).
+  Anything else is refused with the reason, not prompted.
+- `--operator-said` belongs to `release` only and comes last; nothing may
+  follow its value but the redirects and the pipe above. A single-quoted
+  value may not hold an apostrophe. A double-quoted value may not hold a
+  backslash or a backtick. One that holds `$` may hold only a plain `$NAME`
+  and plain ASCII characters. So: words with an apostrophe go in double
+  quotes, with no `$` unless the words are plain ASCII.
+- A session can make its own files scratch by moving or renaming them into
+  its scratch folder, or a folder to a build-output name, and the cleaner
+  then removes them. The scratch folder is for throwaway work only.
+- A target that does not ignore its own build output still shows it as
+  changed files.
+- A target repository named `scratch` takes the same name as a window's
+  scratch folder, `worktrees/<NN>/scratch`, and is not supported.
+- `.claude/scratch/` is never cleaned automatically; a session removes what
+  it put there by naming each entry to `clean`.
+- A sweep gives one window's cleanup 20 seconds and all its cleanups 60
+  seconds. Past those limits a window is still swept, and its build output
+  and scratch go with the parked worktree, deleted after 7 days. The line
+  says so.
+- A volume mounted inside a folder about to be cleaned is found before
+  anything moves. `clean` refuses the whole folder, with a line to unmount
+  it or remove it by hand, and deletes nothing of it; no sweep follows for
+  that folder. A sweep leaves such a folder to go with the parked worktree,
+  and its line says so. One found only after the folder was moved aside, or
+  in a leftover, is never entered: the line names it, and after `umount -f
+  <path>`, a later terminal start (2 seconds at a time) or a typed
+  `core/lease.sh sweep` deletes what is left.
+- A malformed `leases.build_output` stops a typed `clean` before it cleans
+  anything, the line naming the key. The cleanups done without being asked
+  still remove scratch, and say the build output was not removed.
+- Build output nested more than 200 levels deep is not cleaned.
+- Session start says nothing about scratch when the count cannot finish in
+  one second, when the start has no second to spare, or when all scratch
+  together is under 1 MB, whatever `scratch_report_mb` says.
+- The safety copies go by the age of the newest copy when a run ends. An
+  update whose upgrade just took a fresh copy removes nothing that time. A
+  home updated often with nothing new in `target/` takes no new copy, so its
+  copies do go once the newest is 14 days old. A home that never runs
+  `daedalus update` or the upgrade from a terminal keeps them.
+- Update backups made before v0.13.3 carry no marker and are never removed
+  automatically. To remove one by hand, delete its folder
+  `state/update-backups/<stamp>/` and its branch
+  (`git branch -D local/before-update-<stamp>`) together.
+- When a sweep has no time left to look inside the scratch folder, it reads
+  only git's records of the window's own repositories. It then misses a
+  checkout of another target and one moved in with `mv`, and the scratch
+  folder goes with the parked worktree, deleted after 7 days.
+- A copy of a checkout whose original was deleted without git knowing (`rm
+  -rf`, not `git worktree remove`) reads as a moved checkout, and is kept
+  with the `repair` line.
+- One stray or unreadable `.git` file in a scratch entry keeps that entry,
+  and with it the window's scratch folder after the window goes. A kept
+  checkout nested inside an entry keeps the whole top-level entry.
+- A linked worktree in scratch of a repository that is not one of the
+  home's targets is deleted with the window, uncommitted changes included.
+- A `.git` created inside build output while the cleaner is scanning it may
+  be missed. A checkout that has lost all its refs and its index looks like a
+  new repository with no commits, and its untracked build output is cleaned.
+
 ## v0.13.2 — the review gate measures the right thing
 
 **In short.** A branch review is measured against the staging branch it lands

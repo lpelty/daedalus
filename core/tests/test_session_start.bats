@@ -157,6 +157,136 @@ assert m["transcript_path"].endswith("/transcripts/sN.jsonl"), m
 PY
 }
 
+@test "session start names the window's scratch folder, and a session holding no window the shared one" {
+  pid="$(live_pid)"; registry_entry "$pid" sN interactive cli daedalus-01
+  run start sN startup; [ "$status" -eq 0 ]
+  S="$DAEDALUS_HOME/worktrees/01/scratch"
+  case "$output" in *"Scratch for this window: $S (throwaway copies and trial output go here; core/lease.sh clean empties it)."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$S/tmp" ]
+  # emptied by the cleaner, or removed by hand: the next start makes it again and says it once
+  rm -r "$S"
+  run start sN resume; [ "$status" -eq 0 ]
+  [ -d "$S/tmp" ] || { ls -la "$DAEDALUS_HOME/worktrees/01"; return 1; }
+  [ "$(printf '%s' "$output" | grep -o 'Scratch for this window' | wc -l | tr -d ' ')" = "1" ] || { echo "$output"; return 1; }
+  # a visitor holds no window and is told of none
+  DIRECT_CALL_ID=c1 run start sV startup
+  case "$output" in *"Scratch for this"*) echo "$output"; return 1 ;; esac
+  # a session holding no window (no terminal registry entry: not numbered) is told the shared one, made if missing
+  [ ! -e "$DAEDALUS_HOME/.claude/scratch" ]
+  run start sH startup; [ "$status" -eq 0 ]
+  # final review (minor 5): it holds no window, and clean with no path cleans nothing for it — told what works
+  case "$output" in *"Scratch for this session: $DAEDALUS_HOME/.claude/scratch (it holds no window; throwaway copies and trial output go here; core/lease.sh clean .claude/scratch/<name> removes an entry)."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"Scratch for this window"*) echo "$output"; return 1 ;; esac
+  [ -d "$DAEDALUS_HOME/.claude/scratch" ] && [ ! -L "$DAEDALUS_HOME/.claude/scratch" ]
+}
+
+# v0.13.3 Task 4 (PROP-049 §4.4): what was cleaned up since the last start, and how much scratch is on disk
+@test "a cleanup in a closed window is reported at the next session start, once" {
+  for r in "$T" "$T/sub"; do printf '.build/\n' >> "$r/.git/info/exclude"; done
+  p1="$(live_pid)"; registry_entry "$p1" sA interactive cli daedalus-01
+  start sA startup >/dev/null
+  S="$DAEDALUS_HOME/worktrees/01/scratch"; W="$DAEDALUS_HOME/worktrees/01/thing"
+  mkdir -p "$S/copy" "$W/.build"
+  head -c 2000000 /dev/zero > "$S/copy/big"; head -c 1000000 /dev/zero > "$W/.build/o"
+  DAEDALUS_SESSION_ID=sA bash "$DAEDALUS_HOME/core/lease.sh" release 01 >/dev/null
+  # the window's session ends: its end cleans and parks the window, and prints nothing anyone reads
+  run bash -c "printf '{\"session_id\":\"sA\",\"reason\":\"prompt_input_exit\"}' | python3 '$DAEDALUS_HOME/core/leaselib.py' session-end"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$S" ] || { echo "the session end did not clean window 01"; ls -R "$DAEDALUS_HOME/worktrees"; return 1; }
+  kill "$p1"; wait "$p1" 2>/dev/null || true
+  p2="$(live_pid)"; registry_entry "$p2" sB interactive cli daedalus-01
+  run start sB startup; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Cleaned up since last time: window 01, scratch (2.0 MB) and build output (1.0 MB)."*) : ;; *) echo "$output"; return 1 ;; esac
+  # once: not at this session's next start, nor at another's
+  run start sB resume
+  case "$output" in *"Cleaned up since last time"*) echo "said again: $output"; return 1 ;; esac
+  p3="$(live_pid)"; registry_entry "$p3" sC interactive cli daedalus-02
+  run start sC startup
+  case "$output" in *"Cleaned up since last time"*) echo "said again: $output"; return 1 ;; esac
+  # a cleanup this start made itself (its reclaim of a released window whose session ended) is said by that line,
+  # and not again as "since last time", at this start or the next
+  mkdir -p "$DAEDALUS_HOME/worktrees/02/scratch/copy"; head -c 3000000 /dev/zero > "$DAEDALUS_HOME/worktrees/02/scratch/copy/big"
+  DAEDALUS_SESSION_ID=sC bash "$DAEDALUS_HOME/core/lease.sh" release 02 >/dev/null
+  kill "$p3"; wait "$p3" 2>/dev/null || true
+  p4="$(live_pid)"; registry_entry "$p4" sD interactive cli daedalus-02
+  run start sD startup; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Swept window 02"*"Window 02: removed its scratch (3.0 MB)."*) : ;; *) echo "no reclaim cleanup line: $output"; return 1 ;; esac
+  case "$output" in *"Cleaned up since last time"*) echo "said twice at the start that made it: $output"; return 1 ;; esac
+  p5="$(live_pid)"; registry_entry "$p5" sE interactive cli daedalus-03
+  run start sE startup
+  case "$output" in *"Cleaned up since last time"*) echo "said again at the next start: $output"; return 1 ;; esac
+}
+
+# cleaned_record — one unseen cleanup of window 07 in state/cleanups.json
+cleaned_record() {
+  printf '[{"at": "2026-12-15T09:00:00", "window": "07", "kind": "scratch", "bytes": 3000000, "seen": false}]' \
+    > "$DAEDALUS_HOME/state/cleanups.json"
+}
+seen_flags() { python3 -c 'import json,sys; print(" ".join(str(e.get("seen")) for e in json.load(open(sys.argv[1]))))' "$DAEDALUS_HOME/state/cleanups.json"; }
+
+@test "fix round 1 (Important 2): a start that fails before its context is emitted leaves the cleanups unseen, and the next start shows them, once" {
+  cleaned_record
+  # the emit fails (as a start killed before it would): nothing reached the operator, so nothing is marked seen
+  run bash -c "printf '{\"hook_event_name\":\"SessionStart\",\"session_id\":\"sH\",\"source\":\"startup\"}' | python3 -c '
+import runpy, sys
+sys.path.insert(0, sys.argv[1])
+import verifylib as v
+def boom(obj):
+    raise OSError(\"test: the emit failed\")
+v.emit = boom
+sys.argv = [sys.argv[1] + \"/session-start.py\"]
+runpy.run_path(sys.argv[0], run_name=\"__main__\")
+' '$DAEDALUS_HOME/core'"
+  case "$output" in *"test: the emit failed"*) : ;; *) echo "the seam did not run: $output"; return 1 ;; esac
+  [ "$(seen_flags)" = "False" ] || { echo "marked seen without being shown: $(seen_flags)"; return 1; }
+  run start sH resume; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Cleaned up since last time: window 07, scratch (3.0 MB)."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ "$(seen_flags)" = "True" ] || { echo "not marked after it was shown: $(seen_flags)"; return 1; }
+  run start sH resume
+  case "$output" in *"Cleaned up since last time"*) echo "said again: $output"; return 1 ;; esac
+}
+
+@test "fix round 1 (Important 3): a start with no budget left skips the cleanup report and marks nothing" {
+  cleaned_record
+  run env LEASE_TEST_HOOK_BUDGET=10 bash -c "$(declare -f start); start sH startup"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Cleaned up since last time"*) echo "reported with no budget: $output"; return 1 ;; esac
+  [ "$(seen_flags)" = "False" ] || { echo "marked with no budget: $(seen_flags)"; return 1; }
+}
+
+@test "session start says how much scratch is on disk when it is over leases.scratch_report_mb, and nothing when under" {
+  p1="$(live_pid)"; registry_entry "$p1" sA interactive cli daedalus-01
+  start sA startup >/dev/null
+  head -c 3000000 /dev/zero > "$DAEDALUS_HOME/worktrees/01/scratch/big"
+  mkdir -p "$DAEDALUS_HOME/.claude/scratch"; head -c 1000000 /dev/zero > "$DAEDALUS_HOME/.claude/scratch/x"
+  # 4 MB is under the default 500 MB: nothing
+  run start sA resume; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Scratch on disk"*) echo "said under the default: $output"; return 1 ;; esac
+  printf 'leases:\n  scratch_report_mb: 2\n' >> "$DAEDALUS_HOME/config.yaml"
+  run start sA resume; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Scratch on disk: 4.0 MB (window 01: 3.0 MB; .claude/scratch: 1.0 MB). core/lease.sh clean empties this window's."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ "$(printf '%s' "$output" | grep -o 'Scratch on disk' | wc -l | tr -d ' ')" = "1" ] || { echo "$output"; return 1; }
+  sed -i '' 's/scratch_report_mb: 2/scratch_report_mb: 10/' "$DAEDALUS_HOME/config.yaml"
+  run start sA resume; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Scratch on disk"*) echo "said under the threshold: $output"; return 1 ;; esac
+  # a value that is not a whole number is the default
+  sed -i '' 's/scratch_report_mb: 10/scratch_report_mb: lots/' "$DAEDALUS_HOME/config.yaml"
+  run start sA resume; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Scratch on disk"*) echo "an unreadable threshold was not the default: $output"; return 1 ;; esac
+}
+
+@test "a home with no windows and no scratch prints nothing new at session start" {
+  printf 'leases:\n  scratch_report_mb: 0\n' >> "$DAEDALUS_HOME/config.yaml"
+  run start sH startup; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Cleaned up since last time"*|*"Scratch on disk"*) echo "$output"; return 1 ;; esac
+  [ ! -e "$DAEDALUS_HOME/state/cleanups.json" ] || { echo "a record was written with nothing cleaned"; return 1; }
+  # a corrupt record is no error and says nothing
+  printf '{oops' > "$DAEDALUS_HOME/state/cleanups.json"
+  run start sH resume; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Cleaned up since last time"*|*"Scratch on disk"*|*Traceback*) echo "$output"; return 1 ;; esac
+  first_line >/dev/null || { echo "no context: $output"; return 1; }
+}
+
 @test "a second interactive window numbers 02 and does not take the pen; a derived registry name gets the one-time /rename courtesy" {
   p1="$(live_pid)"; registry_entry "$p1" sA interactive cli daedalus-01; start sA startup >/dev/null
   p2="$(live_pid)"; registry_entry "$p2" sB interactive cli daedalus-x7
@@ -188,6 +318,28 @@ PY
   run env DAEDALUS_LEASE=02 bash -c "$(declare -f start); start sJ startup"
   case "$output" in *"DAEDALUS_LEASE=02\` ignored: window 02 is held by a live session (peer name daedalus-02)"*) : ;; *) echo "$output"; return 1 ;; esac
   [ "$(lease_json 02 session_id)" = "sH" ]; [ "$(lease_json 03 session_id)" = "sJ" ]
+}
+
+@test "a bind refused under daedalus start --window 02 names the scratch folder its TMPDIR is in, window 02's, numbered elsewhere or not" {
+  bash "$DAEDALUS_HOME/core/lease.sh" create >/dev/null; bash "$DAEDALUS_HOME/core/lease.sh" create >/dev/null
+  pid="$(live_pid)"; registry_entry "$pid" sH interactive cli daedalus-02
+  run env DAEDALUS_LEASE=02 bash -c "$(declare -f start); start sH startup"; [ "$(lease_json 02 session_id)" = "sH" ]
+  python3 "$DAEDALUS_HOME/core/leaselib.py" _test-write 02 "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["pid"]='"$pid"'; d["proc_started"]=json.load(open(sys.argv[2]))["startedAt"]; d["peer_name"]="daedalus-02"; print(json.dumps(d))' "$DAEDALUS_HOME/state/leases/02.json" "$BATS_TEST_TMPDIR/sessions/$pid.json")"
+  S2="$DAEDALUS_HOME/worktrees/02/scratch"
+  # headless: refused, no window at all
+  run env DAEDALUS_LEASE=02 TMPDIR="$S2/tmp" bash -c "$(declare -f start); start sQ startup"
+  case "$output" in *"ignored: window 02 is held by a live session"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"Scratch for this window: $S2 ("*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"Scratch for this window: $DAEDALUS_HOME/.claude/scratch"*) echo "$output"; return 1 ;; esac
+  # interactive: refused, numbered 03 — its temporary files still land in 02's scratch, and that is the one named
+  p2="$(live_pid)"; registry_entry "$p2" sJ interactive cli daedalus-03
+  run env DAEDALUS_LEASE=02 TMPDIR="$S2/tmp" bash -c "$(declare -f start); start sJ startup"
+  [ "$(lease_json 03 session_id)" = "sJ" ]
+  case "$output" in *"Scratch for this window: $S2 ("*) : ;; *) echo "$output"; return 1 ;; esac
+  # without that TMPDIR (not started by daedalus start --window 02) it is told its own window's
+  p3="$(live_pid)"; registry_entry "$p3" sK interactive cli daedalus-04
+  run env DAEDALUS_LEASE=02 bash -c "$(declare -f start); start sK startup"
+  case "$output" in *"Scratch for this window: $DAEDALUS_HOME/worktrees/04/scratch ("*) : ;; *) echo "$output"; return 1 ;; esac
 }
 
 @test "a headless session (entrypoint sdk-cli, and separately kind bg) never auto-numbers or first-ups: state/leases stays empty and the unleased nag is injected; with DAEDALUS_LEASE=02 it binds 02 and nothing else" {

@@ -632,8 +632,10 @@ $up_out
 EOF
   fi
 fi
+# v0.13.3 (PROP-049): the tracked settings allow core/lease.sh clean too, and classifyAllShell suspends that rule
+# as well; the note named only release's. No check changed.
 case "$cm_state" in
-  *classifyAllShell*) log "NOTE     auto mode: classifyAllShell is set in $user_settings, so the allow rule for core/lease.sh release is suspended and the classifier judges the delete (README, \"Windows (leases)\")" ;;
+  *classifyAllShell*) log "NOTE     auto mode: classifyAllShell is set in $user_settings, so the allow rules for core/lease.sh release and core/lease.sh clean are suspended and the classifier judges the delete and the cleanup (README, \"Windows (leases)\")" ;;
 esac
 
 # Promote (spec §15): the confirm mode, each target repo's trunk, the pre-push hook

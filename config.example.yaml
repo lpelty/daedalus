@@ -309,6 +309,19 @@ leases:
   # "quiet" (a live terminal the operator left open). Never swept without
   # --force. An integer with an m, h or d suffix; default 4h.
   stale_after: 4h
+  # Optional (v0.13.3). The folder names core/lease.sh clean, and the clean-up
+  # when a window is released or swept, take as build output in a window's
+  # worktree: a folder with one of these names goes only when git tracks
+  # nothing in it. Each is one folder's own name (no slash, never .git or
+  # scratch), comma separated on one line, not a YAML list. Default
+  # .build, __pycache__, .pytest_cache.
+  # build_output: .build, __pycache__, .pytest_cache
+  # Optional (v0.13.3). Session start says how much scratch is on disk, and
+  # where, when all the windows' scratch folders and .claude/scratch together
+  # hold more than this many MB. A whole number; default 500. Nothing is said
+  # when the count cannot finish within one second, when the start has no
+  # second to spare, or when all scratch is under 1 MB, whatever this says.
+  # scratch_report_mb: 500
 
 # Optional. daedalus start: how long the banner and the service lines stay on
 # screen before Claude Code takes the terminal. Seconds; default 1.5; 0 skips

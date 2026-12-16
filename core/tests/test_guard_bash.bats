@@ -79,6 +79,181 @@ allowed() { [ -z "$output" ]; }
   run guard 'git reset --keep HEAD~1' "$T"; allowed
 }
 
+@test "PROP-049: the refusal of git clean -f names core/lease.sh clean" {
+  # PROP-049 (field report, 2026-12-15): a session refused on `git clean` for its own .build folder had no way to
+  # learn that a cleaner exists; the operator deleted the folder by hand. The refusal names it; no rule changed.
+  run guard 'git clean -fdx' "$T"; denied
+  case "$output" in *'`git clean -f` destroys work; ask the operator. To remove this window'"'"'s scratch and build output, `core/lease.sh clean` is allowed.'*) : ;; *) echo "refusal does not name core/lease.sh clean: $output"; return 1 ;; esac
+  run guard 'git clean -f' "$T"; denied
+  case "$output" in *'core/lease.sh clean'*) : ;; *) echo "$output"; return 1 ;; esac
+  # the other destructive forms keep their own words
+  run guard 'git stash drop' "$T"; denied
+  case "$output" in *'lease.sh clean'*) echo "stash drop names the cleaner: $output"; return 1 ;; *) : ;; esac
+  run guard 'core/lease.sh clean'; allowed
+  run guard 'core/lease.sh clean --dry-run worktrees/01/scratch/x'; allowed
+  # v0.13.3 (the rulings on task 2's review): the unprompted verbs run in one shape only; behind bash is refused
+  run guard 'bash core/lease.sh clean worktrees/01/thing/.build'; denied
+}
+
+@test "PROP-049: the two unprompted lease commands are accepted by a grammar on the text as typed, and refused in every other form" {
+  # v0.13.3, the rulings on task 2's review, round 2: the tracked settings allow core/lease.sh clean and release
+  # without a prompt. Three readings of the shell were passed on review (a cd through a link, a cd that fails,
+  # process substitution, a heredoc, $( ) in a quoted value, a line continuation). The guard no longer reads the
+  # shell for these two verbs: the line must begin with them, typed plain, from the home.
+  # (the sentence's ellipsis reaches the output JSON-escaped, so the part before it is matched)
+  GRAM="This command runs without a prompt, so it must be typed plain, as the first thing on the line, from the Daedalus home: \`core/lease.sh clean\` or \`core/lease.sh release <NN> "
+  H="$DAEDALUS_HOME"; W="$H/worktrees/01/thing"; mkdir -p "$W/core"; cp "$H/core/lease.sh" "$W/core/"; ln -s "$H" "$W/L3"
+  refused() {   # refused <command> [cwd]
+    run guard "$1" "${2:-$H}"; denied || { echo "allowed: $1"; return 1; }
+    case "$output" in *"$GRAM"*) : ;; *) echo "$1: $output"; return 1 ;; esac
+  }
+  # allowed
+  for c in 'core/lease.sh clean' 'core/lease.sh clean --dry-run' 'core/lease.sh clean worktrees/01/scratch/x' \
+           'core/lease.sh release 03' "core/lease.sh release 03 --force --operator-said 'yes it'" \
+           'core/lease.sh clean 2>&1 | tail -3' 'core/lease.sh clean >/dev/null 2>&1' \
+           '  core/lease.sh clean' 'core/lease.sh release 03 --operator-said "yes $HOME" 2>/dev/null'; do
+    run guard "$c"; allowed || { echo "denied: $c: $output"; return 1; }
+  done
+  # refused: every pass review found, and the forms refused before
+  refused 'cd L3/.. && core/lease.sh clean' "$W"; refused 'cd ../../../nope/..; core/lease.sh clean' "$W"
+  refused "cd $H && core/lease.sh clean"; refused 'core/lease.sh clean' "$W"; refused 'core/lease.sh clean' "$H/core"
+  refused './core/lease.sh clean'; refused "$H/core/lease.sh clean"; refused "$W/L3/../core/lease.sh clean" "$W"
+  refused 'core/lease.sh clean <(touch F)'; refused 'core/lease.sh clean >(sh)'
+  refused "$(printf 'core/lease.sh clean <<EOF\nx\nEOF')"
+  refused 'core/lease.sh release 03 --operator-said "$(touch F)"'; refused 'core/lease.sh release 03 --operator-said "`touch F`"'
+  refused 'core/lease.sh release 03 --operator-said {yes,--remove,--force}'; refused 'core/lease.sh release 03 >--operator-said "x"'
+  refused "$(printf 'core/lease.sh \\\nclean')"; refused "$(printf 'core/lease.sh\t\\\nrelease 03')"
+  refused 'core/lease.sh clean "$X"'; refused 'core/lease.sh clean ~'; refused 'core/lease.sh clean *'
+  refused 'DAEDALUS_HOME=/x core/lease.sh clean'; refused 'PATH+=:/x core/lease.sh clean'; refused 'ls; core/lease.sh clean'
+  refused "bash -c 'core/lease.sh clean'"; refused 'env core/lease.sh clean'
+  refused "$(printf '# a comment\ncore/lease.sh clean')"
+  refused 'core/lease.sh clean; cd /elsewhere; core/lease.sh clean'; refused 'core/lease.sh clean; core/lease.sh release 03'
+  refused 'core/lease.sh clean && core/lease.sh clean'
+  refused 'core/lease.sh clean >&out'; refused 'core/lease.sh clean &>out'; refused 'core/lease.sh clean 2>&3'
+  refused 'core/lease.sh clean 2>&1 2>&1'; refused "core/lease.sh clean --operator-said 'x'"
+  refused "core/lease.sh release 03 --operator-said 'a' --operator-said 'b'"
+  refused 'core/lease.sh release 03 --operator-said "a" x"y"'
+  # round 3: in the operator's double-quoted words only a plain $NAME expands, and nothing follows the value
+  while IFS= read -r c; do refused "$c"; done <<'LINES'
+core/lease.sh release 03 --operator-said "${Z:=a[${D:-$}(touch F)]}$[Z]"
+core/lease.sh release 03 --operator-said "${(e):-${:-$}(touch F)}"
+core/lease.sh release 02 --force --operator-said "${X:=--remove}"
+core/lease.sh release 03 --operator-said "${X:-";'$(touch F)';"}"
+core/lease.sh release 03 --operator-said "a $1"
+core/lease.sh release 03 --operator-said "cost: $5"
+core/lease.sh release 03 --operator-said "$HOME[1]"
+core/lease.sh release 03 --operator-said "${HOME}"
+core/lease.sh release 03 --operator-said "x$"
+core/lease.sh release 03 --operator-said "$ x"
+core/lease.sh release 03 --operator-said "a$?"
+core/lease.sh release 03 --operator-said "$HOME(x)"
+core/lease.sh release 03 --operator-said 'a' --force
+core/lease.sh release 03 --operator-said "a" --force
+LINES
+  # with --remove after the value the delete gate answers first (no session); refused either way
+  run guard "core/lease.sh release 03 --operator-said 'a' --remove --force"; denied
+  while IFS= read -r c; do run guard "$c"; allowed || { echo "denied: $c: $output"; return 1; }; done <<'LINES'
+core/lease.sh release 03 --operator-said "yes $HOME"
+core/lease.sh release 03 --operator-said "yes, delete $USER's window"
+core/lease.sh release 03 --operator-said 'yes $(anything) at all'
+core/lease.sh release 03 --operator-said "plain words; with | odd & characters"
+core/lease.sh release 03 --force --operator-said "yes $HOME_DIR_2" 2>&1
+LINES
+  # still allowed: mentions run nothing; other verbs are untouched
+  for c in 'echo core/lease.sh clean' "grep 'lease.sh clean' file" 'git log --grep "core/lease.sh clean"' 'FOO=1 core/lease.sh list'; do
+    run guard "$c"; allowed || { echo "denied: $c: $output"; return 1; }
+  done
+  # the delete gate still judges an accepted line: release --remove with nothing to show for it is denied by the gate
+  run guard 'core/lease.sh release 02 --remove'; denied
+  case "$output" in *"$GRAM"*) echo "the grammar answered, not the gate: $output"; return 1 ;; esac
+  # a link in the home: core/lease.sh, or core itself
+  mv "$H/core/lease.sh" "$H/core/lease.real"; ln -s lease.real "$H/core/lease.sh"
+  refused 'core/lease.sh clean'
+  rm "$H/core/lease.sh"; mv "$H/core/lease.real" "$H/core/lease.sh"
+  run guard 'core/lease.sh clean'; allowed || { echo "$output"; return 1; }
+  mv "$H/core" "$H/core.real"; ln -s core.real "$H/core"
+  run guard 'core/lease.sh clean'; denied || { echo "allowed with core a link"; return 1; }
+  rm "$H/core"; mv "$H/core.real" "$H/core"
+}
+
+@test "PROP-049 round 4: a line that starts with a lease command is judged on its text alone — the run, one pipe to tail or head, nothing else — and only plain ASCII words may follow a $NAME" {
+  # v0.13.3, the rulings on task 2's review, round 4 (2026-12-15): two ways through were left. zsh read `$xé` as one
+  # name and `[PATH=0]` as arithmetic, which assigned PATH before lease.sh started; and `$'\''` made the guard's
+  # tokenizer return no segments, so the rule saw no run and `; touch F` ran, from any directory. A line that
+  # starts with the command is now decided by its raw text, whole; the parser is not asked.
+  GRAM="This command runs without a prompt, so it must be typed plain, as the first thing on the line, from the Daedalus home: \`core/lease.sh clean\` or \`core/lease.sh release <NN> "
+  H="$DAEDALUS_HOME"; W="$H/worktrees/01/thing"; mkdir -p "$W/core"; cp "$H/core/lease.sh" "$W/core/"
+  refused() {   # refused <command> [cwd]
+    run guard "$1" "${2:-$H}"; denied || { echo "allowed: $1"; return 1; }
+    case "$output" in *"$GRAM"*) : ;; *) echo "$1: $output"; return 1 ;; esac
+  }
+  # refused: each of these was allowed before this round
+  while IFS= read -r c; do refused "$c"; done <<'LINES'
+core/lease.sh release 03 --operator-said "ok$xé[PATH=0]"
+core/lease.sh release 03 --operator-said "$xé[2]"
+core/lease.sh release 03 --operator-said "$x中[R=7]"
+core/lease.sh release 03 --operator-said "$HOME:h"
+core/lease.sh release 03 --operator-said "$HOME/x"
+core/lease.sh release 03 --operator-said "café costs $PRICE"
+core/lease.sh release 03 --operator-said "$x$y"
+core/lease.sh release 03 --operator-said "$x="
+core/lease.sh clean $'\''; touch F
+core/lease.sh release 03 --operator-said $'\''; touch F
+core/lease.sh clean $'\''; core/lease.sh release 03 --remove --force; touch F
+core/lease.sh clean"" $'\''; touch F
+core/lease.sh clean; ls
+core/lease.sh clean && ls
+core/lease.sh clean &
+core/lease.sh clean | tail -3 | cat
+core/lease.sh clean | tail -3; ls
+core/lease.sh clean | sh
+core/lease.sh clean | tail -f
+core/lease.sh clean | tail -12345
+core/lease.sh clean | tail -٣
+core/lease.sh clean | tail -n3
+core/lease.sh clean|tail -3
+core/lease.sh clean =ls
+echo $'\''; core/lease.sh clean
+echo "${X:-";'core/lease.sh clean';"}"
+echo ${X}; grep 'lease.sh clean' f
+LINES
+  refused "$(printf 'core/lease.sh clean\nls')"
+  refused "$(printf 'core/lease.sh release 03 --operator-said "a\001 $x"')"       # a control character beside a $NAME
+  # a line continuation right after the verb hid the verb from the parser (the shell joins the lines and deletes 03)
+  refused "$(printf 'core/lease.sh release\\\n 03 --force')"; refused "$(printf 'true; core/lease.sh release\\\n 03 --force')"
+  # the tokenizer's blind spot worked from any directory: from a worktree, the worktree's own core/lease.sh ran
+  refused "core/lease.sh clean \$'\\''; touch F" "$W"
+  # allowed
+  while IFS= read -r c; do run guard "$c"; allowed || { echo "denied: $c: $output"; return 1; }; done <<'LINES'
+core/lease.sh clean
+core/lease.sh clean --dry-run
+core/lease.sh clean worktrees/01/scratch/x
+core/lease.sh release 03
+core/lease.sh clean 2>&1 | tail -3
+core/lease.sh clean | head -n 20
+core/lease.sh clean >/dev/null 2>&1
+core/lease.sh clean >/dev/null 2>&1 | tail -n 5  
+core/lease.sh release 03 --operator-said "yes $HOME"
+core/lease.sh release 03 --operator-said "yes, delete $USER's window"
+core/lease.sh release 03 --operator-said "($x) $y; $z- $w! $v? $u. $t, $s"
+core/lease.sh release 03 --operator-said "oui, supprime la fenêtre"
+core/lease.sh release 03 --operator-said 'ok $xé[PATH=0]'
+core/lease.sh release 03 --operator-said 'then run lease.sh clean ${X}' | tail -3
+echo core/lease.sh clean
+grep 'lease.sh clean' file
+git log --grep "core/lease.sh clean"
+FOO=1 core/lease.sh list
+echo "${X}"; core/lease.sh list
+LINES
+  # the delete gate still judges an accepted line (no session here, so it denies, in its own words)
+  run guard 'core/lease.sh release 02 --remove --force --operator-said "yes $HOME" 2>&1 | tail -3'; denied
+  case "$output" in *"$GRAM"*) echo "the grammar answered, not the gate: $output"; return 1 ;; esac
+}
+
+@test "v0.13.3 changed no other guard decision: gawk -i inplace writing x+=/../core/lib.sh is refused as before" {
+  run guard "gawk -i inplace 1 'x+=/../core/lib.sh'"; denied
+}
+
 @test "writes to protected paths denied, including bash -c; target's same-named file allowed; reads allowed" {
   run guard 'sed -i "" s/a/b/ core/lib.sh'; denied
   run guard 'echo x > CLAUDE.md'; denied

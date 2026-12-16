@@ -26,7 +26,14 @@ setup() {
   deploy origin "$R"
   export N N1 R H B
 }
-teardown() { teardown_live; }
+teardown() {
+  # task 5: only the pids a test recorded itself (a hanging git shim, an update it started); never anything else
+  local f
+  for f in "$B/gc.pid" "$B/upd.pid"; do
+    [ -s "$f" ] && kill -9 "$(cat "$f")" 2>/dev/null
+  done
+  teardown_live
+}
 
 # seed_release <bare> <branch> — the bare remote with release N (every file of the tree under test git would
 # track, committed or not yet: an executor runs this before committing) and release N+1 on <branch>, each tagged.
@@ -102,6 +109,7 @@ EOF
   cat > "$B/stub-doctor" <<'EOF'
 #!/bin/bash
 echo "daedalus: OK       version: $(sed -n 1p VERSION)"
+if [ -n "${STUB_LOCK_BACKUPS:-}" ]; then chmod 500 state/update-backups; fi   # task 5: a rename there fails
 if [ -n "${STUB_DOCTOR_MISSING:-}" ]; then echo "daedalus: MISSING  $STUB_DOCTOR_MISSING"; echo "daedalus: 1 problem(s) found" >&2; exit 1; fi
 echo "daedalus: deployment is wired correctly"
 EOF
@@ -147,6 +155,17 @@ trunk_sha() { git -C "$1" rev-parse "refs/heads/${2:-main}"; }
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
   [ "$output" = "Daedalus is up to date ($N1)." ] || { echo "$output"; return 1; }
   [ "$(wc -l < "$B/log/upgrade.args" | tr -d ' ')" = 1 ]
+}
+
+@test "update: a file in .claude/scratch (a session's scratch when it holds no window, v0.13.3) is ignored by the home's git, is no local change, and survives the update" {
+  mkdir -p "$H/.claude/scratch/copy"; printf 'trial\n' > "$H/.claude/scratch/copy/out.txt"
+  [ -z "$(git -C "$H" status --porcelain)" ] || { git -C "$H" status --porcelain; return 1; }
+  run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
+  [ "$output" = "Daedalus updated $N -> $N1; doctor OK." ] || { echo "$output"; return 1; }
+  [ "$(cat "$H/.claude/scratch/copy/out.txt")" = "trial" ]
+  [ -z "$(git -C "$H" status --porcelain)" ]
 }
 
 @test "update: doctor naming something ends the line with it, one sentence each, exit 2" {
@@ -1236,4 +1255,336 @@ SH
   run upd update
   [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
   [ "$output" = "Daedalus is up to date ($N2)." ] || { echo "$output"; return 1; }
+}
+
+# --- v0.13.3 Task 5 (PROP-049): update backups do not pile up -----------------------------------------------------
+# fake_backup <stamp> <marker: file|none|link|dir> — a backup folder under state/update-backups/ with one copy in it,
+# its branch local/before-update-<stamp> at HEAD, and its .updated marker as a regular file, absent, a symlink to a
+# regular file outside, or a directory
+fake_backup() {
+  local d="$H/state/update-backups/$1"
+  mkdir -p "$d"; printf 'old brief %s\n' "$1" > "$d/CLAUDE.md"
+  git -C "$H" branch -q "local/before-update-$1" HEAD
+  case "$2" in
+    file) : > "$d/.updated" ;;
+    link) : > "$B/outside-marker"; ln -s "$B/outside-marker" "$d/.updated" ;;
+    dir) mkdir "$d/.updated" ;;
+  esac
+}
+has_branch() { git -C "$H" rev-parse -q --verify "refs/heads/local/before-update-$1" >/dev/null; }
+local_edit() { printf '\nA line this home keeps.\n' >> "$H/CLAUDE.md"; git -C "$H" commit -q -am "a local brief line"; }
+
+@test "daedalus update keeps the newest two update backups and removes older ones with their branches" {
+  # A ok, B restored (no marker), C ok, then this update D ok: A goes, B, C and D stay
+  fake_backup 20250101T000000Z file      # A
+  fake_backup 20250102T000000Z none      # B: an update that was restored
+  fake_backup 20250103T000000Z file      # C
+  fake_backup 20240101T000000Z none      # made before this release: never removed, never counted
+  fake_backup 20240601T000000Z link      # its marker a symlink: not a marker
+  fake_backup 20240701T000000Z dir       # its marker a directory: not a marker
+  mkdir -p "$H/state/update-backups/notes"; : > "$H/state/update-backups/notes/.updated"   # not a stamp: left alone
+  mkdir -p "$B/elsewhere/20240801T000000Z"; : > "$B/elsewhere/20240801T000000Z/.updated"
+  ln -s "$B/elsewhere/20240801T000000Z" "$H/state/update-backups/20240801T000000Z"           # a symlink: never followed
+  git -C "$H" branch -q "local/before-update-20250101T000000Z-x" HEAD                         # not exactly the name
+  local_edit
+  run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
+  [ "${lines[0]}" = "Daedalus updated $N -> $N1; doctor OK." ] || { echo "$output"; return 1; }
+  [ "$(printf '%s\n' "$output" | grep -c 'update backup')" = 1 ] || { echo "$output"; return 1; }
+  [ "${lines[${#lines[@]}-1]}" = "Removed 1 older update backup (the newest 2 are kept)." ] || { echo "$output"; return 1; }
+  D="$(ls "$H/state/update-backups" | grep -E '^[0-9]{8}T[0-9]{6}Z' | sort | tail -1)"
+  [ -f "$H/state/update-backups/$D/.updated" ] || { ls -A "$H/state/update-backups/$D"; return 1; }
+  [ ! -L "$H/state/update-backups/$D/.updated" ] || { echo "the marker is a symlink"; return 1; }
+  [ ! -e "$H/state/update-backups/20250101T000000Z" ] || { echo "A was kept"; return 1; }
+  if has_branch 20250101T000000Z; then echo "A's branch was kept"; return 1; fi
+  for s in 20250102T000000Z 20250103T000000Z "$D" 20240101T000000Z 20240601T000000Z 20240701T000000Z; do
+    [ -d "$H/state/update-backups/$s" ] || { echo "$s was removed"; return 1; }
+    has_branch "$s" || { echo "$s's branch was removed"; return 1; }
+  done
+  [ -d "$H/state/update-backups/notes" ] || { echo "notes was removed"; return 1; }
+  [ -L "$H/state/update-backups/20240801T000000Z" ] || { echo "the symlink was removed"; return 1; }
+  [ -f "$B/elsewhere/20240801T000000Z/.updated" ] || { echo "what the symlink points at was touched"; return 1; }
+  [ -f "$B/outside-marker" ] || { echo "the marker link's target was touched"; return 1; }
+  has_branch 20250101T000000Z-x || { echo "a branch not named exactly was removed"; return 1; }
+  # recorded in the format leaselib reads, and said once at the next session start
+  python3 - "$H" <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+d = json.load(open(sys.argv[1] + "/state/cleanups.json"))
+assert [(e["window"], e["kind"], e["seen"]) for e in d] == [("home", "update backups", False)], d
+assert isinstance(d[0]["bytes"], int) and d[0]["bytes"] > 0 and len(d[0]["at"]) == 19, d
+lines = L.unseen_cleanups(Path(sys.argv[1]))
+assert lines == ["Cleaned up since last time: update backups (under 0.1 MB)."], lines
+assert L.unseen_cleanups(Path(sys.argv[1])) == []
+PY
+}
+
+@test "with two or fewer update backups nothing is removed and nothing is printed" {
+  fake_backup 20250101T000000Z file
+  fake_backup 20240101T000000Z none
+  local_edit
+  run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
+  case "$output" in *"update backup"*|*"safety cop"*) echo "$output"; return 1 ;; esac
+  [ "${#lines[@]}" = 2 ] || { echo "$output"; return 1; }
+  [ "$(ls "$H/state/update-backups" | grep -c .)" = 3 ] || { ls "$H/state/update-backups"; return 1; }
+  [ ! -e "$H/state/cleanups.json" ] || { cat "$H/state/cleanups.json"; return 1; }
+}
+
+@test "a restored update's backup, and one whose update failed after the move, carry no .updated and are never removed" {
+  local_edit
+  DAEDALUS_UPDATE_TEST_RAISE=reset run upd update
+  [ "$status" -eq 1 ] || { echo "status $status: $output"; return 1; }
+  [ "$(ls "$H/state/update-backups" | grep -c .)" = 1 ] || { ls "$H/state/update-backups"; return 1; }
+  if ls -A "$H"/state/update-backups/*/ | grep -qx .updated; then echo "a restored update marked its backup"; return 1; fi
+  DAEDALUS_UPDATE_TEST_RAISE=finish run upd update
+  [ "$status" -eq 1 ] || { echo "status $status: $output"; return 1; }
+  [ "$(ls "$H/state/update-backups" | grep -c .)" = 2 ] || { ls "$H/state/update-backups"; return 1; }
+  if ls -A "$H"/state/update-backups/*/ | grep -qx .updated; then echo "an update that failed after the move marked its backup"; return 1; fi
+  # later successful updates never count or remove either
+  for s in 20990101T000000Z 20990102T000000Z 20990103T000000Z; do fake_backup "$s" file; done
+  run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  [ "$(ls "$H/state/update-backups" | grep -c .)" = 4 ] || { ls "$H/state/update-backups"; return 1; }
+  case "$output" in *"Removed 1 older update backup (the newest 2 are kept)."*) : ;; *) echo "$output"; return 1 ;; esac
+}
+
+# old_copy <stamp> [missing] — a safety copy, stamped <stamp>, in $H/state/upgrade-snapshot/ of a real repository
+# at $B/proj: its main commit and its untracked a.txt, both still there; with "missing" it also holds a commit the
+# repository no longer has
+old_copy() {
+  local s="$1" P="$B/proj" extra=""
+  if [ ! -d "$P/.git" ]; then
+    git init -q -b main "$P"; printf 'A\n' > "$P/c.txt"; git -C "$P" add -A; git -C "$P" commit -q -m c
+    printf 'A\n' > "$P/a.txt"
+  fi
+  [ "${2:-}" = missing ] && extra=', {"kind": "branch", "name": "refs/heads/gone", "sha": "1111111111111111111111111111111111111111", "type": "commit"}'
+  mkdir -p "$H/state/upgrade-snapshot/$s"
+  printf '{"format": 1, "stamp": "%s", "version": "0.0.1", "taken_at": "2020-01-01T00:00:00", "repos": [{"n": 1, "label": "target/proj", "path": "%s", "git_dir": "%s/.git", "bundle": null, "refs": [{"kind": "branch", "name": "refs/heads/main", "sha": "%s", "type": "commit"}%s], "files": [{"w": 0, "path": "a.txt", "size": 2, "sha256": "%s", "kind": "untracked", "link": false}], "worktrees": [{"i": 0, "path": "%s"}]}]}\n' \
+    "$s" "$P" "$P" "$(git -C "$P" rev-parse HEAD)" "$extra" "$(shasum -a 256 < "$P/a.txt" | cut -d' ' -f1)" "$P" \
+    > "$H/state/upgrade-snapshot/$s/manifest.json"
+  head -c 300000 /dev/urandom > "$H/state/upgrade-snapshot/$s/1-proj.tar"
+}
+
+@test "daedalus update removes the safety copies no longer needed at its end, says it once and records it once" {
+  S="$H/state/upgrade-snapshot"
+  old_copy 20200101-000000
+  # the stub upgrade writes state/upgraded-to as the real one does: the copies are judged with no upgrade pending
+  run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  quiet_start
+  [ "$(cat "$H/state/upgraded-to")" = "$N1" ] || { echo "the upgrade is still pending"; return 1; }
+  [ "${lines[0]}" = "Daedalus updated $N -> $N1; doctor OK." ] || { echo "$output"; return 1; }
+  [ "$(printf '%s\n' "$output" | grep -c 'safety copies')" = 1 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "Removed the upgrade's safety copies (1, 0.3 MB): the target still has everything they held." || { echo "$output"; return 1; }
+  [ -z "$(ls -A "$S")" ] || { ls -A "$S"; return 1; }
+  [ "$(python3 -c 'import json,sys; print(sum(1 for e in json.load(open(sys.argv[1])) if e["kind"] == "safety copies"))' "$H/state/cleanups.json")" = 1 ]
+  # a copy holding a commit the repository no longer has stays, and the line says why
+  old_copy 20200101-000000 missing
+  printf '%s\n' "$N1" > "$H/state/upgraded-to"
+  run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  case "$output" in *"The upgrade's safety copies (1, 0.3 MB) are older than 14 days and were kept"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$S/20200101-000000/manifest.json" ] || { echo "the copy went"; return 1; }
+}
+
+@test "an update whose upgrade stopped leaves no marker and removes no older backup and no safety copy; doctor findings alone still count as a finished update" {
+  # three marked older backups: a prune that ran anyway would remove the oldest (fix round 2, finding 1)
+  fake_backup 20250101T000000Z file
+  fake_backup 20250102T000000Z file
+  fake_backup 20250103T000000Z file
+  old_copy 20200101-000000
+  local_edit
+  : > "$B/stop"
+  STUB_STOP="$B/stop" run upd update
+  [ "$status" -eq 2 ] || { echo "status $status: $output"; return 1; }
+  case "$output" in *"The upgrade stopped:"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"update backup"*|*"safety copies"*) echo "$output"; return 1 ;; esac
+  [ "$(ls "$H/state/update-backups" | grep -c .)" = 4 ] || { ls "$H/state/update-backups"; return 1; }
+  for s in 20250101T000000Z 20250102T000000Z 20250103T000000Z; do
+    has_branch "$s" || { echo "$s's branch went"; return 1; }
+  done
+  D="$(ls "$H/state/update-backups" | sort | tail -1)"
+  [ "$D" != 20250103T000000Z ] || { echo "no new backup"; return 1; }
+  [ ! -e "$H/state/update-backups/$D/.updated" ] || { echo "a stopped upgrade marked its backup"; return 1; }
+  [ -f "$H/state/upgrade-snapshot/20200101-000000/manifest.json" ] || { echo "a safety copy went"; return 1; }
+  # doctor findings alone: the update finished, so it marks and prunes
+  git -C "$H" reset -q --hard "v$N"; printf '%s\n' "$N" > "$H/state/upgraded-to"; local_edit
+  STUB_DOCTOR_MISSING="a thing doctor wants" run upd update
+  [ "$status" -eq 2 ] || { echo "status $status: $output"; return 1; }
+  case "$output" in *"Doctor: a thing doctor wants."*"Removed 2 older update backups (the newest 2 are kept)."*) : ;; *) echo "$output"; return 1 ;; esac
+  E="$(ls "$H/state/update-backups" | sort | tail -1)"
+  [ -f "$H/state/update-backups/$E/.updated" ] || { echo "doctor findings alone kept the marker off"; return 1; }
+  [ ! -e "$H/state/update-backups/20250101T000000Z" ] || { echo "the oldest marked backup stayed"; return 1; }
+  [ ! -e "$H/state/update-backups/20250102T000000Z" ] || { echo "the second marked backup stayed"; return 1; }
+  [ -d "$H/state/update-backups/20250103T000000Z" ] || { echo "the newest marked backup went"; return 1; }
+}
+
+@test "the backup this update made is never removed, even when two marked backups are dated after it" {
+  fake_backup 20990101T000000Z file
+  fake_backup 20990102T000000Z file
+  local_edit
+  run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  D="$(ls "$H/state/update-backups" | grep -v '^2099' | grep -E '^[0-9]{8}T')"
+  [ -n "$D" ] || { ls "$H/state/update-backups"; return 1; }
+  [ -f "$H/state/update-backups/$D/.updated" ] || { echo "this update's backup is gone or unmarked"; return 1; }
+  has_branch "$D" || { echo "this update's branch is gone"; return 1; }
+  [ -d "$H/state/update-backups/20990102T000000Z" ] || { echo "the newest other backup went"; return 1; }
+  [ ! -e "$H/state/update-backups/20990101T000000Z" ] || { echo "three marked backups stay"; return 1; }
+  case "$output" in *"Removed 1 older update backup (the newest 2 are kept)."*) : ;; *) echo "$output"; return 1 ;; esac
+}
+
+@test "a backup and its branch go together or stay together: a rename that fails, or a branch checked out elsewhere, leaves both" {
+  fake_backup 20250101T000000Z file
+  fake_backup 20250102T000000Z file
+  local_edit
+  STUB_LOCK_BACKUPS=1 run upd update
+  chmod 755 "$H/state/update-backups"
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  # the folder could not be moved aside: said once, naming it (fix round 2, finding 6)
+  [ "$(printf '%s\n' "$output" | grep -c 'update backup')" = 1 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "The update backup in state/update-backups/20250101T000000Z/ was left: it could not be moved aside to be removed (Permission denied)." || { echo "$output"; return 1; }
+  [ -d "$H/state/update-backups/20250101T000000Z" ] || { echo "the folder went"; return 1; }
+  has_branch 20250101T000000Z || { echo "the branch went without its folder"; return 1; }
+  [ ! -e "$H/state/cleanups.json" ] || { cat "$H/state/cleanups.json"; return 1; }
+  # the branch checked out in a worktree: git refuses to delete it, so the folder is put back
+  git -C "$H" worktree add -q "$B/wt-a" local/before-update-20250101T000000Z
+  git -C "$H" reset -q --hard "v$N"; printf '%s\n' "$N" > "$H/state/upgraded-to"; local_edit
+  run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  [ -d "$H/state/update-backups/20250101T000000Z" ] || { ls -A "$H/state/update-backups"; return 1; }
+  [ -f "$H/state/update-backups/20250101T000000Z/.updated" ] || { echo "the marker went"; return 1; }
+  has_branch 20250101T000000Z || { echo "the branch went"; return 1; }
+  if ls -A "$H/state/update-backups" | grep -q '^\.removing-'; then ls -A "$H/state/update-backups"; return 1; fi
+  # the other old one went (the newest 2 kept are this update's and the one before it)
+  [ ! -e "$H/state/update-backups/20250102T000000Z" ] || { ls "$H/state/update-backups"; return 1; }
+  if has_branch 20250102T000000Z; then echo "its branch stayed"; return 1; fi
+}
+
+@test "the safety-copy check run by daedalus update has a time limit: past it the child and its own children are stopped, the copies are safe and the line says so" {
+  old_copy 20200101-000000
+  mkdir -p "$B/bin"
+  real="$(command -v git)"
+  # a git that hangs only when the check reads the copy's repository, its pid written first
+  printf '#!/bin/bash\ncase " $* " in *" %s "*) echo $$ > "%s/gc.pid"; exec sleep 60 ;; esac\nexec "%s" "$@"\n' "$B/proj" "$B" "$real" > "$B/bin/git"
+  chmod +x "$B/bin/git"
+  DAEDALUS_UPDATE_FORGET_SECS=3 PATH="$B/bin:$PATH" run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "The removal of the upgrade's safety copies did not finish within 3 seconds; nothing they held is lost, and a later update removes what is no longer needed." || { echo "$output"; return 1; }
+  [ -f "$H/state/upgrade-snapshot/20200101-000000/manifest.json" ] || { echo "the copy went"; return 1; }
+  [ -s "$B/gc.pid" ] || { echo "the check never reached git"; return 1; }
+  gc="$(cat "$B/gc.pid")"
+  i=0; while kill -0 "$gc" 2>/dev/null && [ "$i" -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
+  if kill -0 "$gc" 2>/dev/null; then kill "$gc"; echo "the check's git was left running"; return 1; fi
+}
+
+@test "the time limit takes only a finite positive number of seconds; inf or 1e400 is the default and never fails the update" {
+  for v in inf 1e400 -5 nan; do
+    old_copy 20200101-000000
+    printf '%s\n' "$N" > "$H/state/upgraded-to"; git -C "$H" reset -q --hard "v$N"
+    DAEDALUS_UPDATE_FORGET_SECS="$v" run upd update
+    [ "$status" -eq 0 ] || { echo "$v: status $status: $output"; return 1; }
+    case "$output" in *Traceback*|*"Not updated"*) echo "$v: $output"; return 1 ;; esac
+    printf '%s\n' "$output" | grep -qxF "Removed the upgrade's safety copies (1, 0.3 MB): the target still has everything they held." || { echo "$v: $output"; return 1; }
+  done
+}
+
+@test "a backup's branch counts as absent only when git says there is no such ref: a check that fails leaves the folder and the branch" {
+  fake_backup 20250101T000000Z file
+  fake_backup 20250102T000000Z file
+  fake_backup 20250103T000000Z file
+  local_edit
+  mkdir -p "$B/bin"
+  real="$(command -v git)"
+  printf '#!/bin/bash\ncase " $* " in *" show-ref "*"before-update-"*|*" rev-parse "*"before-update-"*) exit 128 ;; esac\nexec "%s" "$@"\n' "$real" > "$B/bin/git"
+  chmod +x "$B/bin/git"
+  PATH="$B/bin:$PATH" run upd update
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  case "$output" in *"Removed"*"update backup"*) echo "$output"; return 1 ;; esac
+  for s in 20250101T000000Z 20250102T000000Z 20250103T000000Z; do
+    [ -f "$H/state/update-backups/$s/.updated" ] || { ls -A "$H/state/update-backups"; return 1; }
+    has_branch "$s" || { echo "$s's branch went"; return 1; }
+  done
+  if ls -A "$H/state/update-backups" | grep -q '^\.removing-'; then ls -A "$H/state/update-backups"; return 1; fi
+}
+
+@test "an update stopped while it waits for the safety-copy check stops that check and the git it runs too" {
+  old_copy 20200101-000000
+  mkdir -p "$B/bin"
+  real="$(command -v git)"
+  printf '#!/bin/bash\ncase " $* " in *" %s "*) echo $$ > "%s/gc.pid"; exec sleep 60 ;; esac\nexec "%s" "$@"\n' "$B/proj" "$B" "$real" > "$B/bin/git"
+  chmod +x "$B/bin/git"
+  PATH="$B/bin:$PATH" python3 "$H/core/update.py" update --home "$H" </dev/null > "$B/upd.out" 2>&1 &
+  echo $! > "$B/upd.pid"
+  i=0; while [ ! -s "$B/gc.pid" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done
+  [ -s "$B/gc.pid" ] || { cat "$B/upd.out"; echo "the check never reached git"; return 1; }
+  gc="$(cat "$B/gc.pid")"
+  kill -TERM "$(cat "$B/upd.pid")"
+  wait "$(cat "$B/upd.pid")" || true
+  i=0; while kill -0 "$gc" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+  if kill -0 "$gc" 2>/dev/null; then cat "$B/upd.out"; echo "the check's git runs on after the update was stopped"; return 1; fi
+  [ -f "$H/state/upgrade-snapshot/20200101-000000/manifest.json" ] || { echo "the copy went"; return 1; }
+  case "$(cat "$B/upd.out")" in *Traceback*) cat "$B/upd.out"; return 1 ;; esac
+}
+
+@test "final review (minor 7): a cut-off removal's leftover goes only when it carries the .updated mark; one without it stays with its branch, and the line says so once" {
+  fake_backup 20250101T000000Z file; mv "$H/state/update-backups/20250101T000000Z" "$H/state/update-backups/.removing-20250101T000000Z"
+  git -C "$H" branch -q -D local/before-update-20250101T000000Z
+  fake_backup 20250102T000000Z none; mv "$H/state/update-backups/20250102T000000Z" "$H/state/update-backups/.removing-20250102T000000Z"
+  git -C "$H" branch -q -D local/before-update-20250102T000000Z
+  run python3 - "$REPO/core" "$H" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import update as u
+print(u.prune_backups(Path(sys.argv[2])))
+print(u.prune_backups(Path(sys.argv[2])))
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$H/state/update-backups/.removing-20250101T000000Z" ] || { echo "the marked leftover stayed"; return 1; }
+  [ -f "$H/state/update-backups/.removing-20250102T000000Z/CLAUDE.md" ] || { echo "a leftover with no mark went"; return 1; }
+  [ "${lines[0]}" = "The update backup in state/update-backups/.removing-20250102T000000Z/ was left: it carries no .updated mark, so nothing shows its update finished; remove it by hand if it is not needed." ] || { echo "$output"; return 1; }
+}
+
+@test "wave 2 (item 6): a backup folder is deleted with its .updated mark last, so a delete cut off part-way leaves a leftover the next update can finish" {
+  fake_backup 20250101T000000Z file
+  d="$H/state/update-backups/20250101T000000Z"
+  mkdir -p "$d/a/b"; printf 'x\n' > "$d/a/b/c"; printf 'y\n' > "$d/zz.txt"; printf 'w\n' > "$d/AA.txt"
+  run python3 - "$REPO/core" "$d" <<'PY'
+import os, shutil, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import update as u
+order = []
+real_unlink, real_rmdir = os.unlink, os.rmdir
+def unlink(p, *a, **k):
+    order.append(os.path.basename(str(p))); return real_unlink(p, *a, **k)
+os.unlink = unlink
+freed, gone = u._purge(Path(sys.argv[2]))
+print(gone, order[-1] if order else None)
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = "True .updated" ] || { echo "the mark was not the last file deleted: $output"; return 1; }
+}
+
+@test "wave 3 (item 3): when part of a backup folder cannot be deleted, its .updated mark stays, so the leftover can be finished later" {
+  fake_backup 20250101T000000Z file
+  d="$H/state/update-backups/20250101T000000Z"
+  mkdir -p "$d/locked"; printf 'x\n' > "$d/locked/f"; chmod 555 "$d/locked"
+  run python3 - "$REPO/core" "$d" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import update as u
+print(u._purge(Path(sys.argv[2]))[1])
+PY
+  chmod 755 "$d/locked"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = False ] || { echo "$output"; return 1; }
+  [ -f "$d/.updated" ] || { echo "the mark went while part of the folder stayed"; return 1; }
 }

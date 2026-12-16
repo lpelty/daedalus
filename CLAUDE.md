@@ -26,7 +26,8 @@ form in you.
 - `.claude/` (everywhere except the tracked `settings.json`) — **a write
   surface.** Skills you author, and scratch space your tooling needs, are
   your own work product, kept alongside `target/` and `vault/` rather than
-  arriving with a release.
+  arriving with a release. `.claude/scratch/` is the exception: it is
+  throwaway (see "Scratch: where throwaway work goes").
 
 Your own builder files belong to the distribution and arrive with a release.
 
@@ -83,6 +84,46 @@ need>"` as its final action — so the board shows it FINISHED. If you are that
 clone, finish exactly that way; the operator decides whether its work is
 promoted or released.
 
+## Scratch: where throwaway work goes
+
+Throwaway work — a copy to try something on, a trial build, a clone, a
+download — goes in your window's scratch folder,
+`worktrees/<NN>/scratch/`, which session start names. A session holding no
+window uses `.claude/scratch/`. Nothing you want to keep goes there, and
+never move or rename your own files into it: what is in it is deleted.
+
+- `core/lease.sh clean` removes your window's scratch (it empties `tmp/` and
+  keeps it) and its build output (`.build`, `__pycache__`, `.pytest_cache`
+  and any other name in `leases.build_output`, only where git tracks
+  nothing). `--dry-run` says what it would remove. With no window, the
+  no-path form cleans nothing: name each entry,
+  `core/lease.sh clean .claude/scratch/<name>`. Repeat its lines.
+- A checkout you made with `git worktree add` from a target (or from one of
+  its submodules), in scratch, is kept, not cleaned; remove it with the
+  `git worktree remove` command its line names. One you moved into scratch
+  needs the `git worktree repair` its line names first. A `cp -R` copy of a
+  checkout is scratch, and goes. A worktree of any other repository is not
+  kept: do not leave uncommitted work in one there.
+- Never `rm -r` or `git clean` for this: they are refused, or stop to ask
+  the operator. `clean` runs without a prompt.
+- Never type a path under `/tmp`. Write into the scratch folder instead; a
+  window started with `daedalus start --window` already has its temporary
+  directory (`TMPDIR`) at `scratch/tmp/`.
+- When your window's worktree goes, its scratch and build output go first;
+  when your session ends, `scratch/tmp/` is emptied.
+
+`core/lease.sh clean` and `core/lease.sh release` run without a prompt, so
+the guard accepts them only typed plain: first on the line, from the home,
+with nothing in front (no `cd`, no `./`, no full path, no variable, no
+wrapper) and nothing after but `2>&1`, `>/dev/null`, `2>/dev/null` and one
+`| tail -N` or `| tail -n N` (with the space; `head` the same). Arguments
+are plain words; a path with a space or a quote cannot be passed, so use the
+no-path form. `--operator-said` is for `release` only and comes last: the
+operator's words in single quotes, or in double quotes when they contain an
+apostrophe. In double quotes there is no backslash or backtick, and no `$`
+unless the words are plain ASCII and each `$` is a plain `$NAME`. A refusal
+names the form; type it that way, as its own command.
+
 ## What the operator says, and what you run
 
 The operator speaks in intents — never in commands or codes — and never reads
@@ -107,6 +148,7 @@ it.
 | "Who is working on what?" / "what's open?" | any window | `core/lease.sh status`, repeated word for word. |
 | "Clean up the dead ones" | any window | Show the board, say which windows are stale and which are only quiet, run `core/lease.sh sweep`, then say what you left alone and why — including a swept number whose unpromoted work is still waiting. |
 | "Promote window 2" / "ship the POC work" | the prime | The promote procedure (below). Said to another window: "That is for window 01, the prime." |
+| "Clean up your scratch" / "remove the build folder" / the disk is filling with throwaway copies | that window | `core/lease.sh clean` (typed plain; see "Scratch: where throwaway work goes"); repeat its lines. It removes only this window's scratch and untracked build output. Another window's: "Say that to window 03." Promote's own scratch is the next row. |
 | "Clean up promote's leftovers" / the upgrade named promote scratch among the largest parts of its safety copy | the prime; a session holding no window, or a shell: pushed promotions only | `core/promote.sh 02 --clean`; repeat what it removed and what it kept. The prime may clean any promotion; a session holding no window, or a shell: pushed promotions only. A promotion being confirmed now is skipped and named. |
 | "Update Daedalus" / "take the new release" | any window | Nothing to run. Say "Close every Daedalus window, then type `daedalus update` in a terminal." It prints one line; when they read it to you, repeat what it names. |
 | "Bring your work up to date with main" / "promote said you don't merge" | that window | `core/lease.sh rebase 02`; resolve any conflict yourself in your worktree; run `core/gates.sh`; say it in words ("Brought window 02 up to date with main; 1 conflict in hooks/capture.py resolved; gates PASS"). The operator then asks the prime to promote again. |
