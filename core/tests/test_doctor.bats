@@ -1470,13 +1470,13 @@ verify:
   case "$output" in *"$note"*) : ;; *) echo "$output"; return 1 ;; esac
 }
 
-@test "doctor: auto mode — a NOTE when the user settings set autoMode.classifyAllShell (the allow rule for core/lease.sh release is suspended, the classifier judges the delete); absent otherwise, and absent when it is set only in the project files the classifier never reads" {
+@test "doctor: auto mode — a NOTE when the user settings set autoMode.classifyAllShell (the allow rules for core/lease.sh release and clean are suspended, the classifier judges the delete and the cleanup); absent otherwise, and absent when it is set only in the project files the classifier never reads" {
   doctor_upgrade_fixture
   run bash "$DAEDALUS_HOME/core/doctor.sh"; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   case "$output" in *"classifyAllShell"*) echo "a NOTE with nothing set: $output"; return 1 ;; *) : ;; esac
   printf '{"autoMode":{"classifyAllShell":true}}\n' > "$CLAUDE_CONFIG_DIR/settings.json"
   run bash "$DAEDALUS_HOME/core/doctor.sh"; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  case "$output" in *"NOTE     auto mode: classifyAllShell is set in $CLAUDE_CONFIG_DIR/settings.json, so the allow rule for core/lease.sh release is suspended and the classifier judges the delete (README, \"Windows (leases)\")"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"NOTE     auto mode: classifyAllShell is set in $CLAUDE_CONFIG_DIR/settings.json, so the allow rules for core/lease.sh release and core/lease.sh clean are suspended and the classifier judges the delete and the cleanup (README, \"Windows (leases)\")"*) : ;; *) echo "$output"; return 1 ;; esac
   printf '{"autoMode":{"classifyAllShell":false}}\n' > "$CLAUDE_CONFIG_DIR/settings.json"
   run bash "$DAEDALUS_HOME/core/doctor.sh"; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   case "$output" in *"classifyAllShell"*) echo "a NOTE for false: $output"; return 1 ;; *) : ;; esac

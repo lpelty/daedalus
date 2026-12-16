@@ -479,12 +479,29 @@ lines, stop = u.run(u.v.ROOT); print("\n".join(lines)); print(stop); sys.exit(1)
   [ "$status" -eq 0 ]; [ "$output" = "Already upgraded to $CUR; nothing to do." ] || { echo "$output"; return 1; }
 }
 
+# v0.13.3 adds no upgrade step: a window's scratch folder is made when it is next needed (a worktree cut, a session
+# start, `daedalus start --window`), state/cleanups.json and the update backups' .updated marker are written by the
+# next cleanup and the next update, and a home with no safety copies older than 14 days has nothing removed. The
+# removal of old safety copies runs after the steps, from the command line and `daedalus update`, never as a step.
+@test "0.13.2 to 0.13.3 is a no-op beyond the stamp: a home stamped 0.13.2 says only the completion line and nothing else changes" {
+  REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd -P)"
+  [ "$(sed -n 1p "$REPO/VERSION")" = 0.13.3 ]
+  printf '0.13.2\n' > "$DAEDALUS_HOME/VERSION"
+  run python3 "$UP"; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(cat "$DAEDALUS_HOME/state/upgraded-to")" = 0.13.2 ]
+  printf '0.13.3\n' > "$DAEDALUS_HOME/VERSION"
+  before="$(snapshot | grep -v 'state/upgraded-to')"
+  run python3 "$UP"; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = "Upgrade to 0.13.3: complete. What changed is in CHANGELOG.md under v0.13.3; what the target's agent may ask of you is in docs/handoff-reverse-caller.md." ] || { echo "$output"; return 1; }
+  [ "$(cat "$DAEDALUS_HOME/state/upgraded-to")" = 0.13.3 ]
+  [ "$(snapshot | grep -v 'state/upgraded-to')" = "$before" ] || { echo "the 0.13.3 upgrade changed something"; return 1; }
+}
+
 # v0.13.2 adds no upgrade step: the review gate's changes are read at run time, the new run.json fields
 # (gates_config_sha, no_verdict) and ledger fields (text, clean) are written by the next run, and records from before
 # it are read as they were.
 @test "0.13.1 to 0.13.2 is a no-op beyond the stamp: a home stamped 0.13.1 says only the completion line and nothing else changes" {
   REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd -P)"
-  [ "$(sed -n 1p "$REPO/VERSION")" = 0.13.2 ]
   printf '0.13.1\n' > "$DAEDALUS_HOME/VERSION"
   run python3 "$UP"; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   [ "$(cat "$DAEDALUS_HOME/state/upgraded-to")" = 0.13.1 ]
