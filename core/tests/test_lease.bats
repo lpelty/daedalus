@@ -4691,6 +4691,29 @@ PY
   [ "$output" = ok ] || { echo "$output / $stderr"; return 1; }
 }
 
+@test "task 5: a deeply nested corrupt state/cleanups.json (900 KB of [) is replaced, and safety copies and update backups read as one full sentence" {
+  run --separate-stderr PYL <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1]); f = root / "state" / "cleanups.json"
+f.write_text("[" * 900000)
+assert L.unseen_cleanups(root) == []
+L.note_cleanup(root, "home", "safety copies", 437 * 10 ** 6)
+d = json.loads(f.read_text())
+assert [(e["window"], e["kind"], e["bytes"]) for e in d] == [("home", "safety copies", 437 * 10 ** 6)], d
+L.note_cleanup(root, "home", "update backups", 2 * 10 ** 6)
+# note_cleanup leaves what this process wrote unsaid here; another process (the next session start) says it
+L._NOTED_HERE[:] = []
+lines = L.unseen_cleanups(root)
+assert lines == ["Cleaned up since last time: safety copies (437 MB) and update backups (2.0 MB)."], lines
+print("ok")
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = ok ] || { echo "$output / $stderr"; return 1; }
+}
+
 @test "unseen_cleanups: one sentence per window with its kinds joined, a home cleanup without the word window, another writer's entry read, each said once" {
   run --separate-stderr PYL <<'PY'
 import json, sys

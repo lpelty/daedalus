@@ -1330,3 +1330,218 @@ SH
   first="$(printf '%s\n' "$stderr" | grep -nE '^safety copy: ' | sed -n 1p)"
   case "$first" in "1:safety copy: reading target/ to see what changed since the last copy"|*":safety copy: reading target/ to see what changed since the last copy") : ;; *) echo "stderr: $stderr"; return 1 ;; esac
 }
+
+# --- v0.13.3 Task 5 (PROP-049): safety copies no longer needed are removed by themselves ------------------------
+# age_copies <days> — every kept copy's stamp (its folder's name and its manifest's "stamp" and "taken_at") moved
+# <days> days back, the order kept; the folders' file times are left as they are (the age is the stamp's).
+age_copies() {
+  python3 - "$DAEDALUS_HOME/state/upgrade-snapshot" "$1" <<'PY'
+import json, os, sys, time
+base, days = sys.argv[1], int(sys.argv[2])
+for n in sorted(x for x in os.listdir(base) if not x.startswith(".")):
+    parts = n.split("-")
+    t = time.mktime(time.strptime(parts[0] + "-" + parts[1], "%Y%m%d-%H%M%S")) - days * 86400
+    new = time.strftime("%Y%m%d-%H%M%S", time.localtime(t)) + ("-" + parts[2] if len(parts) > 2 else "")
+    mf = os.path.join(base, n, "manifest.json")
+    m = json.load(open(mf))
+    m["stamp"] = new
+    m["taken_at"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t))
+    open(mf, "w").write(json.dumps(m, indent=1) + "\n")
+    os.rename(os.path.join(base, n), os.path.join(base, new))
+PY
+}
+# two_copies — the upgrade to 0.7.0 run to the end (a copy holding notes.md), then a new untracked file and the
+# upgrade to 0.7.1 (a later copy, holding only that file, building on the earlier ones); NC: how many copies there are
+two_copies() {
+  git -C "$T" checkout -q -b feat/x; printf 'x\n' > "$T/x.txt"; git -C "$T" add -A; cmt "$T" -m "shipped"
+  git -C "$T" push -q origin feat/x:main
+  printf 'notes.md\n' >> "$T/.git/info/exclude"; printf 'MY NOTES\n' > "$T/notes.md"
+  up_done
+  [ "$status" -eq 0 ] || { echo "first upgrade: $output"; return 1; }
+  printf 'MORE\n' > "$T/more.txt"; printf '0.7.1\n' > "$DAEDALUS_HOME/VERSION"
+  up_done
+  [ "$status" -eq 0 ] || { echo "second upgrade: $output"; return 1; }
+  NC="$(snaps | grep -c .)"
+  [ "$NC" -ge 2 ] || { echo "copies: $(snaps)"; return 1; }
+}
+cleanups_of() {     # state/cleanups.json's entries, one "<window> <kind> <bytes>" a line
+  python3 -c 'import json,sys
+for e in json.load(open(sys.argv[1])): print(e["window"], e["kind"], e["bytes"])' "$DAEDALUS_HOME/state/cleanups.json" 2>/dev/null || true
+}
+
+@test "safety copies older than 14 days that hold nothing the target lacks are removed together after an upgrade finishes, with one line" {
+  two_copies || return 1
+  age_copies 30
+  touch "$DAEDALUS_HOME"/state/upgrade-snapshot/*/*        # new file times: the age is the stamp's, not theirs
+  printf '0.7.2\n' > "$DAEDALUS_HOME/VERSION"
+  run python3 "$UP"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Upgrade to 0.7.2: complete."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ "$(printf '%s\n' "$output" | grep -c "safety copies")" = 1 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qE "^Removed the upgrade's safety copies \($NC, ([0-9.]+ MB|under 0\.1 MB)\): the target still has everything they held\.$" || { echo "$output"; return 1; }
+  [ -z "$(ls -A "$DAEDALUS_HOME/state/upgrade-snapshot")" ] || { ls -A "$DAEDALUS_HOME/state/upgrade-snapshot"; return 1; }
+  [ ! -e "$DAEDALUS_HOME/state/upgrade-snapshot.json" ] || { echo "the record of the copies is still there"; return 1; }
+  cleanups_of | grep -qE '^home safety copies [1-9][0-9]*$' || { cleanups_of; return 1; }
+  # said once more at the next session start, as a full sentence
+  run python3 -c 'import sys, pathlib; sys.path.insert(0, sys.argv[1]); import leaselib as ll; print("\n".join(ll.unseen_cleanups(pathlib.Path(sys.argv[2]))))' "$DAEDALUS_HOME/core" "$DAEDALUS_HOME"
+  printf '%s\n' "$output" | grep -qE '^Cleaned up since last time: safety copies \(([0-9.]+ MB|under 0\.1 MB)\)\.$' || { echo "$output"; return 1; }
+  # the next run takes a fresh copy (nothing is held now) and has nothing to remove or keep to say
+  printf '0.7.3\n' > "$DAEDALUS_HOME/VERSION"
+  run python3 "$UP"
+  case "$output" in *"safety copies ("*|*"Finished removing"*) echo "$output"; return 1 ;; esac
+}
+
+@test "a newest copy younger than 14 days keeps every copy" {
+  two_copies || return 1
+  age_copies 13
+  printf '0.7.2\n' > "$DAEDALUS_HOME/VERSION"
+  run python3 "$UP"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"safety copies"*) echo "$output"; return 1 ;; esac
+  [ "$(snaps | grep -c .)" = "$NC" ] || { echo "copies: $(snaps)"; return 1; }
+  # the oldest 30 days old beside the newest at 13: still kept, the newest decides
+  python3 - "$DAEDALUS_HOME/state/upgrade-snapshot" <<'PY'
+import json, os, sys, time
+base = sys.argv[1]
+n = sorted(x for x in os.listdir(base) if not x.startswith("."))[0]
+new = time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time() - 30 * 86400))
+m = json.load(open(os.path.join(base, n, "manifest.json"))); m["stamp"] = new
+open(os.path.join(base, n, "manifest.json"), "w").write(json.dumps(m))
+os.rename(os.path.join(base, n), os.path.join(base, new))
+PY
+  run python3 "$UP" --auto-forget
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  [ -z "$output" ] || { echo "$output"; return 1; }
+  [ "$(snaps | grep -c .)" = "$NC" ] || { echo "copies: $(snaps)"; return 1; }
+  # a fresh upgrade's own copy is seconds old: right after it nothing goes
+  age_copies 30
+  printf 'NEWER\n' > "$T/newer.txt"; printf '0.7.3\n' > "$DAEDALUS_HOME/VERSION"
+  run python3 "$UP"
+  case "$output" in *"is in state/upgrade-snapshot/"*) : ;; *) echo "no fresh copy: $output"; return 1 ;; esac
+  case "$output" in *"Removed the upgrade's safety copies"*) echo "$output"; return 1 ;; esac
+  [ "$(snaps | grep -c .)" = "$((NC + 1))" ] || { echo "copies: $(snaps)"; return 1; }
+}
+
+@test "one copy holding something the target no longer has keeps every copy, and the line names --restore-help" {
+  two_copies || return 1
+  age_copies 30
+  mv "$T/notes.md" "$B/notes.aside"
+  printf '0.7.2\n' > "$DAEDALUS_HOME/VERSION"
+  run python3 "$UP"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qE "^The upgrade's safety copies \($NC, [^)]*\) are older than 14 days and were kept: at least one holds something target/ no longer has; python3 core/upgrade\.py --restore-help lists it\.$" || { echo "$output"; return 1; }
+  [ "$(snaps | grep -c .)" = "$NC" ] || { echo "copies: $(snaps)"; return 1; }
+  [ -z "$(cleanups_of)" ] || { cleanups_of; return 1; }
+  # a check that cannot read a copy keeps every copy too, and says so
+  mv "$B/notes.aside" "$T/notes.md"
+  printf '{not json' > "$DAEDALUS_HOME/state/upgrade-snapshot/$(snaps | head -1)/manifest.json"
+  run python3 "$UP" --auto-forget
+  case "$output" in "The upgrade's safety copies ($NC, "*") are older than 14 days and were kept: they could not all be checked against target/ ("*").") : ;; *) echo "$output"; return 1 ;; esac
+  [ "$(snaps | grep -c .)" = "$NC" ] || { echo "copies: $(snaps)"; return 1; }
+}
+
+@test "nothing is removed while an upgrade is pending" {
+  two_copies || return 1
+  age_copies 30
+  printf '0.7.9\n' > "$DAEDALUS_HOME/VERSION"          # pulled, not yet run
+  run python3 "$UP" --auto-forget
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  [ -z "$output" ] || { echo "$output"; return 1; }
+  [ "$(snaps | grep -c .)" = "$NC" ] || { echo "copies: $(snaps)"; return 1; }
+  # a run in the background holds the upgrade: nothing either
+  printf '0.7.1\n' > "$DAEDALUS_HOME/VERSION"
+  python3 - "$DAEDALUS_HOME/core" "$DAEDALUS_HOME" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import upgrade as up
+from pathlib import Path
+up._bg_running = lambda root: True            # as a detached run's record would make it
+assert up.auto_forget(Path(sys.argv[2])) is None
+PY
+  [ "$(snaps | grep -c .)" = "$NC" ] || { echo "copies: $(snaps)"; return 1; }
+}
+
+@test "a session start that finishes the upgrade removes no safety copy, even when every condition holds; the command line does" {
+  two_copies || return 1
+  age_copies 30
+  printf '0.7.2\n' > "$DAEDALUS_HOME/VERSION"
+  P="$(live_pid)"; registry_entry "$P" s1 interactive cli daedalus-xx
+  run bash -c 'printf "{\"hook_event_name\":\"SessionStart\",\"session_id\":\"s1\",\"source\":\"startup\",\"transcript_path\":\"%s/s1.jsonl\"}" "$B" | python3 "$DAEDALUS_HOME/core/session-start.py"'
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Upgrade to 0.7.2: complete."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"safety copies"*) echo "$output"; return 1 ;; esac
+  [ "$(snaps | grep -c .)" = "$NC" ] || { echo "copies: $(snaps)"; return 1; }
+  [ "$(cat "$DAEDALUS_HOME/state/upgraded-to")" = 0.7.2 ]
+  run python3 "$UP" --auto-forget
+  case "$output" in "Removed the upgrade's safety copies ($NC, "*"): the target still has everything they held.") : ;; *) echo "$output"; return 1 ;; esac
+  [ -z "$(snaps)" ] || { echo "copies: $(snaps)"; return 1; }
+}
+
+@test "removing safety copies: a copy folder that is a symlink keeps every copy and nothing it points at is touched; a removal cut off after the rename is finished by the next run, never read as a copy" {
+  two_copies || return 1
+  age_copies 30
+  S="$DAEDALUS_HOME/state/upgrade-snapshot"
+  first="$(snaps | head -1)"
+  [ -n "$first" ] || return 1
+  mv "$S/$first" "$B/outside-copy"; ln -s "$B/outside-copy" "$S/$first"
+  run python3 "$UP" --auto-forget
+  [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+  [ -z "$output" ] || { echo "$output"; return 1; }
+  [ -f "$B/outside-copy/manifest.json" ] || { echo "the copy the link points at was touched"; return 1; }
+  [ -L "$S/$first" ] || { echo "the link was removed"; return 1; }
+  [ "$(snaps | grep -c .)" = "$NC" ] || { echo "copies: $(snaps)"; return 1; }
+  unlink "$S/$first"; mv "$B/outside-copy" "$S/$first"
+  # a removal cut off after the rename, before the delete
+  L="$S/.removing-20200101-000000-1/20200101-000000"
+  mkdir -p "$L"
+  printf '{"stamp": "20200101-000000"}\n' > "$L/manifest.json"
+  head -c 200000 /dev/urandom > "$L/1-thing.bundle"
+  run python3 "$UP" --restore-help
+  case "$output" in *"20200101-000000"*) echo "a leftover read as a copy: $output"; return 1 ;; esac
+  run python3 "$UP" --auto-forget
+  case "$output" in "Finished removing safety copies an earlier run had begun to remove (0.2 MB).
+Removed the upgrade's safety copies ($NC, "*"): the target still has everything they held.") : ;; *) echo "$output"; return 1 ;; esac
+  [ -z "$(ls -A "$S")" ] || { ls -A "$S"; return 1; }
+}
+
+@test "the safety copy skips a window's scratch folder: an independent clone there is not copied; a linked worktree of the target there still is" {
+  SC="$DAEDALUS_HOME/worktrees/01/scratch"
+  mkdir -p "$SC" "$DAEDALUS_HOME/.claude/scratch"
+  git clone -q "$B/sub-origin.git" "$SC/clone"
+  printf 'C\n' > "$SC/clone/c.txt"; git -C "$SC/clone" add -A; cmt "$SC/clone" -m "CLONE IN SCRATCH"
+  c="$(git -C "$SC/clone" rev-parse HEAD)"
+  git clone -q "$B/sub-origin.git" "$DAEDALUS_HOME/.claude/scratch/prime-clone"
+  git -C "$T" worktree add -q -b scratchwork "$SC/wt" main
+  printf 'W\n' > "$SC/wt/w.txt"; git -C "$SC/wt" add -A; cmt "$SC/wt" -m "LINKED IN SCRATCH"
+  w="$(git -C "$SC/wt" rev-parse HEAD)"
+  printf 'UNTRACKED\n' > "$SC/wt/u.txt"
+  run python3 "$UP"
+  S="$(newest)"
+  [ -f "$S/manifest.json" ] || { echo "no copy: $output"; return 1; }
+  python3 - "$S/manifest.json" "$DAEDALUS_HOME" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+labels = [r["label"] for r in m["repos"]]
+assert not [l for l in labels if "scratch" in l], ("a repository in a scratch folder was copied", labels)
+thing = next(r for r in m["repos"] if r["label"] == "target/thing")
+wts = [w["path"] for w in thing["worktrees"]]
+assert sys.argv[2] + "/worktrees/01/scratch/wt" in wts, wts
+assert any(f["path"] == "u.txt" for f in thing["files"]), [f["path"] for f in thing["files"]]
+PY
+  copied "$w" || { cat "$S/manifest.json"; return 1; }
+  if copied "$c"; then echo "the clone in scratch was copied"; return 1; fi
+}
+
+@test "under --caller update a finished run removes no safety copy (daedalus update asks once, at its end, with --auto-forget), so the line and the record come once" {
+  two_copies || return 1
+  age_copies 30
+  printf '0.7.2\n' > "$DAEDALUS_HOME/VERSION"
+  run python3 "$UP" --caller update
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Upgrade to 0.7.2: complete."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"safety copies"*) echo "$output"; return 1 ;; esac
+  [ "$(snaps | grep -c .)" = "$NC" ] || { echo "copies: $(snaps)"; return 1; }
+  run python3 "$UP" --auto-forget
+  [ "$(printf '%s\n' "$output" | grep -c "^Removed the upgrade's safety copies ($NC, ")" = 1 ] || { echo "$output"; return 1; }
+  [ "$(cleanups_of | grep -c 'safety copies')" = 1 ] || { cleanups_of; return 1; }
+}

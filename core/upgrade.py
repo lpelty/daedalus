@@ -2008,6 +2008,21 @@ def _snap_repos(root: Path) -> List[dict]:
     if not tgt.is_dir():
         return []
     walked: Set[str] = set()
+    # v0.13.3 (PROP-049, field report 2026-12-15): the walk of worktrees/ went into every window's scratch folder and
+    # took each repository a build had cloned there into the safety copy whole — throwaway, often large, and never
+    # touched by the upgrade. A window's scratch (worktrees/<NN>/scratch) and the prime scratch (.claude/scratch) are
+    # never walked now. A linked worktree of a target repository that sits in one is still copied: it is reached
+    # through its repository's own worktree list, whose walk starts inside it.
+    scratch_real = os.path.realpath(str(root / ".claude" / "scratch"))
+    trees_real = os.path.realpath(str(root / "worktrees"))
+
+    def is_scratch(d: str) -> bool:
+        real = os.path.realpath(d)
+        if real == scratch_real:
+            return True
+        parent = os.path.dirname(real)
+        return (os.path.basename(real) == "scratch" and os.path.dirname(parent) == trees_real
+                and re.fullmatch(r"[0-9]{2}", os.path.basename(parent)) is not None)
 
     def walk(top: str) -> List[str]:
         found = []
@@ -2020,7 +2035,7 @@ def _snap_repos(root: Path) -> List[dict]:
             # .GIT is .git where git ignores case (macOS's default)
             if any(n.casefold() == ".git" for n in dirnames + filenames):
                 found.append(dirpath)
-            dirnames[:] = [d for d in dirnames if d.casefold() != ".git"]
+            dirnames[:] = [d for d in dirnames if d.casefold() != ".git" and not is_scratch(os.path.join(dirpath, d))]
         return found
 
     repos: Dict[str, dict] = {}
@@ -3790,6 +3805,177 @@ def forget_snapshot(root: Path) -> int:
     return 0
 
 
+# --- Safety copies no longer needed go by themselves (v0.13.3 Task 5, PROP-049) ------------------------------------
+# PROP-049 (field report, 2026-12-15): every upgrade's safety copies stayed under state/upgrade-snapshot/ until the
+# operator ran --forget-snapshot, which nobody did, and they piled up beside the scratch that filled the disk. They
+# are now removed by themselves. The copies lean on each other (_kept: a later copy holds only what the earlier ones
+# lack), so they go all together or not at all, and only on positive evidence. All of these must hold:
+#   - no upgrade is pending or running in the background, and this run has the upgrade lock;
+#   - every copy's folder name is a stamp _snap_write writes and matches its manifest's "stamp", and the newest is
+#     older than SNAP_KEEP_DAYS. Age comes from that stamp, never from file times, which a rename or a backup tool
+#     can change. A fresh upgrade's own copy is seconds old, so nothing goes right after one;
+#   - --forget-snapshot's own check (_snap_report) says of every copy that target/ still has everything it holds.
+# A check that errors, or a copy it cannot read, keeps every copy, and the line says so. A folder that is a symlink,
+# or whose real path is not state/upgrade-snapshot/<stamp> in this home, is never followed or removed.
+# Where it runs: at the end of a command-line upgrade that finished (main) and at the end of `daedalus update`
+# (core/update.py runs `upgrade.py --auto-forget`; main skips it under --caller update, so one update says it once).
+# It is never called from run(), so a session start's budget is never spent on it.
+# How it removes: each copy is renamed into state/upgrade-snapshot/.removing-<now>/ first, newest first, and only then
+# deleted. A run cut off between two renames leaves the oldest copies, which need nothing from the newer ones. A
+# leftover .removing-* folder is never read as a copy (_snapshots skips dot names); the next auto_forget finishes
+# deleting it and records it.
+SNAP_KEEP_DAYS = 14
+SNAP_STAMP_RE = re.compile(r"([0-9]{8}-[0-9]{6})(?:-([0-9]+))?")
+SNAP_REMOVING = ".removing-"
+SNAP_GONE = "Removed the upgrade's safety copies (%d, %s): the target still has everything they held."
+SNAP_GONE_LEFT = "Finished removing safety copies an earlier run had begun to remove (%s)."
+SNAP_KEPT_HELD = ("The upgrade's safety copies (%d, %s) are older than %d days and were kept: at least one holds "
+                  "something target/ no longer has; python3 core/upgrade.py --restore-help lists it.")
+SNAP_KEPT_UNCHECKED = ("The upgrade's safety copies (%d, %s) are older than %d days and were kept: they could not all "
+                       "be checked against target/ (%s).")
+SNAP_KEPT_MOVE = ("The upgrade's safety copies (%d, %s) are older than %d days and were kept: they could not be moved "
+                  "aside to be removed (%s).")
+
+
+def _snap_key(name: str) -> Optional[Tuple[float, int]]:
+    """(the stamp's time, its -N) for a name _snap_write gives a copy; None for any other name."""
+    m = SNAP_STAMP_RE.fullmatch(name)
+    if not m:
+        return None
+    try:
+        return time.mktime(time.strptime(m.group(1), "%Y%m%d-%H%M%S")), int(m.group(2) or 1)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _snap_dir_ok(root: Path, name: str) -> bool:
+    """state/upgrade-snapshot/<name> is a real folder of this home's: neither it nor state/upgrade-snapshot is a
+    symlink, and its real path is <the home's real state/>/upgrade-snapshot/<name>."""
+    base = root / SNAPS
+    p = base / name
+    try:
+        if os.path.islink(str(base)) or not stat.S_ISDIR(os.lstat(str(p)).st_mode):
+            return False
+    except OSError:
+        return False
+    return os.path.realpath(str(p)) == os.path.join(os.path.realpath(str(root / "state")), SNAPS.name, name)
+
+
+def _tree_bytes(p: Path) -> int:
+    """Bytes under <p>, every entry lstat'ed, no link followed."""
+    n = 0
+    for dp, dns, fns in os.walk(str(p)):
+        for f in fns + [d for d in dns if os.path.islink(os.path.join(dp, d))]:
+            try:
+                n += os.lstat(os.path.join(dp, f)).st_size
+            except OSError:
+                pass
+    return n
+
+
+def _finish_removing(root: Path) -> int:
+    """Delete every state/upgrade-snapshot/.removing-* folder an earlier run left; the bytes that went."""
+    try:
+        names = [n for n in os.listdir(str(root / SNAPS)) if n.startswith(SNAP_REMOVING)]
+    except OSError:
+        return 0
+    freed = 0
+    for n in sorted(names):
+        if not _snap_dir_ok(root, n):
+            continue
+        size = _tree_bytes(root / SNAPS / n)
+        shutil.rmtree(str(root / SNAPS / n), ignore_errors=True)
+        if not os.path.lexists(str(root / SNAPS / n)):
+            freed += size
+    return freed
+
+
+def auto_forget(root: Path) -> Optional[str]:
+    """Remove every safety copy when none is needed any more (the conditions: the comment above); the line to print,
+    or None when nothing was removed and nothing needs saying. Never raises."""
+    try:
+        return _auto_forget(root)
+    except Exception:
+        return None
+
+
+def _auto_forget(root: Path) -> Optional[str]:
+    import leaselib as ll
+    base = root / SNAPS
+    if pending(root) or _bg_running(root) or os.path.islink(str(base)) or not base.is_dir():
+        return None
+    fd = _lock(root, time.time() + 1.0)
+    if fd is None:
+        return None             # another upgrade is at work: the next run decides
+    try:
+        if pending(root) or _bg_running(root):
+            return None
+        said: List[str] = []
+        left = _finish_removing(root)
+        if left:
+            ll.note_cleanup(root, ll.CLEANUP_HOME, "safety copies", left)
+            said.append(SNAP_GONE_LEFT % ll.size_words(left))
+        line = _forget_old(root, base, ll)
+        if line:
+            said.append(line)
+        return "\n".join(said) or None
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _forget_old(root: Path, base: Path, ll) -> Optional[str]:
+    snaps = _snapshots(root)
+    if not snaps:
+        return None
+    keys = {s: _snap_key(s) for s in snaps}
+    if any(k is None for k in keys.values()) or not all(_snap_dir_ok(root, s) for s in snaps):
+        return None             # a copy this cannot judge by its name or reach safely: all stay, unsaid
+    order = sorted(snaps, key=lambda s: keys[s])
+    if time.time() - keys[order[-1]][0] < SNAP_KEEP_DAYS * 86400:
+        return None
+    size = sum(_tree_bytes(base / s) for s in snaps)
+    words = (len(snaps), ll.size_words(size), SNAP_KEEP_DAYS)
+    try:
+        for s in order:
+            m = _read_json(base / s / "manifest.json")
+            if not m or m.get("stamp") != s:
+                raise Stop("state/upgrade-snapshot/%s has no readable manifest that names it" % s)
+            _, n = _snap_report(root, s)
+            if n:
+                return SNAP_KEPT_HELD % words
+    except Exception as e:      # positive evidence only: a check that did not finish keeps every copy
+        return SNAP_KEPT_UNCHECKED % (words + (" ".join(str(e).split())[:200] or type(e).__name__,))
+    aside = base / ("%s%s-%d" % (SNAP_REMOVING, time.strftime("%Y%m%d-%H%M%S"), os.getpid()))
+    moved: List[str] = []
+    try:
+        os.mkdir(str(aside))
+        for s in reversed(order):           # newest first: what a cut leaves is the oldest, whole on their own
+            os.rename(str(base / s), str(aside / s))
+            moved.append(s)
+    except OSError as e:
+        for s in reversed(moved):
+            try:
+                os.rename(str(aside / s), str(base / s))
+            except OSError:
+                pass
+        try:
+            os.rmdir(str(aside))
+        except OSError:
+            pass
+        return SNAP_KEPT_MOVE % (words + (e.strerror or str(e),))
+    for p in (SNAP_RECORD, BACKGROUND):
+        try:
+            (root / p).unlink()
+        except OSError:
+            pass
+    shutil.rmtree(str(aside), ignore_errors=True)
+    # what a failed delete left stays in the .removing-* folder, which the next run finishes and records itself
+    freed = size - (_tree_bytes(aside) if os.path.lexists(str(aside)) else 0)
+    ll.note_cleanup(root, ll.CLEANUP_HOME, "safety copies", freed)
+    return SNAP_GONE % (len(snaps), ll.size_words(size))
+
+
 def _snap_doctor(root: Path) -> None:
     for s in _snapshots(root):
         try:
@@ -5092,6 +5278,12 @@ def main(argv: List[str]) -> int:
         return restore_help(root)
     if args == ["--forget-snapshot"]:
         return forget_snapshot(root)
+    if args == ["--auto-forget"]:       # the end of `daedalus update` (v0.13.3 Task 5): the copies no longer needed
+        _names_out()
+        said = auto_forget(root)
+        if said:
+            print(said)
+        return 0
     if args == ["--background"]:
         return background_main(root)
     if "--rollback" in args:
@@ -5108,7 +5300,7 @@ def main(argv: List[str]) -> int:
         _CALLER["update"] = True
     if [a for a in args if a not in ("--dry-run", "--setup", "--progress")]:
         sys.stderr.write("usage: python3 core/upgrade.py [--dry-run] [--setup] [--progress] [--caller update] | --doctor | "
-                         "--doctor-mods | --restore-help | --forget-snapshot | --rollback [--dry-run] [--force]\n")
+                         "--doctor-mods | --restore-help | --forget-snapshot | --auto-forget | --rollback [--dry-run] [--force]\n")
         return 2
     dry, upto = "--dry-run" in args, (3 if "--setup" in args else FULL)
     _PROGRESS["on"] = 1 if "--progress" in args else 0
@@ -5124,6 +5316,12 @@ def main(argv: List[str]) -> int:
               "board says when it is done." % ver)
         return 0
     lines, stop = run(root, dry=dry, upto=upto)
+    if not stop and not dry and upto == FULL and not _CALLER["update"]:
+        # v0.13.3 Task 5: a finished command-line run removes the safety copies no longer needed (never run(), which a
+        # session start calls inside its budget; under --caller update, `daedalus update` asks at its own end)
+        said = auto_forget(root)
+        if said:
+            lines += said.split("\n")
     for ln in lines:
         print(ln)
     if stop:

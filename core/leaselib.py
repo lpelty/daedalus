@@ -6146,7 +6146,10 @@ def _read_cleanups(root: Path) -> list:
         if len(raw) > CLEANUPS_MAX_BYTES:
             return []
         d = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
+    except Exception:
+        # v0.13.3 Task 5 (carried from the task 4 review): a deeply nested file (900 KB of "[") raised RecursionError,
+        # which was not caught here, so note_cleanup never replaced it and every later entry was lost. Any failure
+        # to read or parse is a corrupt file now.
         return []
     return d if isinstance(d, list) else []
 
