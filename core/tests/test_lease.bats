@@ -3966,7 +3966,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1] + "/core")
 import leaselib as L
-L.note_cleanup = lambda root, nn, kind, n: print("noted", nn, kind, n > 0)
+L.note_cleanup = lambda root, nn, kind, n, deadline=None: print("noted", nn, kind, n > 0)
 print(L.session_end_sweep(Path(sys.argv[1]), "sA"))
 PY
   [ "$status" -eq 0 ] && [ "$output" = $'noted 01 temporary files True\nNone' ] || { echo "$output / $stderr"; return 1; }
@@ -4029,7 +4029,7 @@ import os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1] + "/core")
 import leaselib as L
-def noted(root, nn, kind, n):
+def noted(root, nn, kind, n, deadline=None):
     with open(sys.argv[2], "a") as f:
         f.write("%s %s\n" % (nn, kind))
 L.note_cleanup = noted
@@ -4049,7 +4049,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1] + "/core")
 import leaselib as L
-def noted(root, nn, kind, n):
+def noted(root, nn, kind, n, deadline=None):
     with open(sys.argv[2], "a") as f:
         f.write("%s %s\n" % (nn, kind))
 L.note_cleanup = noted
@@ -4794,4 +4794,146 @@ PY
   if printf '%s\n' "$output" | grep -q "stays"; then echo "the line says the temporary folder stays: $output"; return 1; fi
   printf '%s\n' "$output" | grep -qxF "reads of 01: 1" || { echo "$output"; return 1; }
   [ ! -e "$DAEDALUS_HOME/worktrees/01" ] || { ls -R "$DAEDALUS_HOME/worktrees"; return 1; }
+}
+
+@test "fix round 1 (Important 1): the scratch census stops on time inside one wide folder, not only between folders" {
+  # one folder, wide: the scratch folder itself holds 700 files and no folder, so the walk has no second folder to
+  # check the time at
+  mkdir -p "$DAEDALUS_HOME/worktrees/01/scratch"
+  ( cd "$DAEDALUS_HOME/worktrees/01/scratch" && for i in $(seq 1 700); do : > "f$i"; done )
+  run --separate-stderr PYL <<'PY'
+import sys, time, types
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+t0 = time.time(); asked = [0]
+def clock():
+    asked[0] += 1
+    return t0 if asked[0] <= 2 else t0 + 10       # the time is up once the walk is inside the folder
+L.time = types.SimpleNamespace(time=clock, sleep=time.sleep)
+try:
+    L.scratch_census(Path(sys.argv[1]), deadline=t0 + 1)
+    print("not cut")
+except L.CensusCut:
+    print("cut")
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = cut ] || { echo "$output"; return 1; }
+}
+
+@test "fix round 1 (ruled in): the scratch census does not walk onto another volume (LEASE_TEST_CLEAN_FOREIGN stands in for a mount)" {
+  mkdir -p "$DAEDALUS_HOME/worktrees/01/scratch/mnt" "$DAEDALUS_HOME/worktrees/01/scratch/own"
+  head -c 2000000 /dev/zero > "$DAEDALUS_HOME/worktrees/01/scratch/mnt/big"
+  head -c 1000000 /dev/zero > "$DAEDALUS_HOME/worktrees/01/scratch/own/f"
+  run --separate-stderr env LEASE_TEST_CLEAN_FOREIGN=mnt python3 - "$DAEDALUS_HOME" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+n = dict(L.scratch_census(Path(sys.argv[1])))["window 01"]
+print("ok" if 1000000 <= n < 1500000 else n)
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = ok ] || { echo "$output"; return 1; }
+}
+
+@test "fix round 1 (Important 2): reading the unseen cleanups marks nothing; marking takes exactly the entries named, not one recorded in between" {
+  run --separate-stderr PYL <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1]); f = root / "state" / "cleanups.json"
+f.write_text(json.dumps([{"at": "2026-12-15T09:00:00", "window": "03", "kind": "scratch", "bytes": 5000000, "seen": False},
+                         {"at": "2026-12-15T09:00:00", "window": "03", "kind": "scratch", "bytes": 5000000, "seen": False}]))
+lines, keys = L.pending_cleanups(root)
+assert lines == ["Cleaned up since last time: window 03, scratch (10.0 MB)."], lines
+assert len(keys) == 2, keys
+assert L.pending_cleanups(root)[0] == lines                   # still unseen: reading marks nothing
+d = json.loads(f.read_text()); d.append(dict(d[0])); f.write_text(json.dumps(d))   # the same again, recorded in between
+assert L.mark_cleanups_seen(root, keys) is True
+d = json.loads(f.read_text())
+assert [e["seen"] for e in d] == [True, True, False], d
+assert L.pending_cleanups(root)[0] == ["Cleaned up since last time: window 03, scratch (5.0 MB)."]
+print("ok")
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = ok ] || { echo "$output"; return 1; }
+}
+
+@test "fix round 1 (Important 3): the wait for state/cleanups.lock keeps to its deadline — a note with no time left writes anyway at once, a mark with no time left marks nothing; the automatic cleanup passes its deadline" {
+  printf '[]' > "$DAEDALUS_HOME/state/cleanups.json"
+  python3 -c 'import fcntl,os,sys,time
+fd=os.open(sys.argv[1], os.O_RDWR|os.O_CREAT, 0o644); fcntl.flock(fd, fcntl.LOCK_EX); open(sys.argv[2],"w").close(); time.sleep(8)' \
+    "$DAEDALUS_HOME/state/cleanups.lock" "$BATS_TEST_TMPDIR/held" 3>&- </dev/null >/dev/null 2>&1 &
+  holder=$!
+  for i in $(seq 1 100); do [ -e "$BATS_TEST_TMPDIR/held" ] && break; sleep 0.05; done
+  run --separate-stderr PYL <<'PY'
+import json, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1]); f = root / "state" / "cleanups.json"
+t = time.time(); L.note_cleanup(root, "01", "scratch", 7000000, deadline=time.time()); took = time.time() - t
+assert took < 0.3, took
+d = json.loads(f.read_text()); assert len(d) == 1 and d[0]["bytes"] == 7000000, d
+t = time.time(); ok = L.mark_cleanups_seen(root, L.pending_cleanups(root)[1], deadline=time.time()); took = time.time() - t
+assert ok is False and took < 0.3, (ok, took)
+assert json.loads(f.read_text())[0]["seen"] is False
+print("ok")
+PY
+  kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null || true
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = ok ] || { echo "$output"; return 1; }
+  ignore_build
+  LS create >/dev/null; fill_window 01; released_ended 01
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+got = []
+def noted(root, nn, kind, n, deadline=None):
+    got.append(deadline)
+L.note_cleanup = noted
+L.sweep(Path(sys.argv[1]))
+print("ok" if got and all(isinstance(d, float) for d in got) else got)
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = ok ] || { echo "$output"; return 1; }
+}
+
+@test "fix round 1 (ruled in): a cleanups record over 1 MB is read as a corrupt one — nothing said, replaced at the next write" {
+  run --separate-stderr PYL <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1]); f = root / "state" / "cleanups.json"
+e = {"at": "2026-12-15T09:00:00", "window": "03", "kind": "scratch", "bytes": 5000000, "seen": False, "pad": "x" * 30000}
+f.write_text(json.dumps([e] * 40))
+assert f.stat().st_size > 1000000
+assert L.unseen_cleanups(root) == []
+L.note_cleanup(root, "01", "scratch", 1)
+d = json.loads(f.read_text()); assert len(d) == 1 and d[0]["window"] == "01", len(d)
+print("ok")
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = ok ] || { echo "$output"; return 1; }
+}
+
+@test "fix round 1 (ruled in): scratch_line does not read the config when the scratch on disk is under 1 MB" {
+  mkdir -p "$DAEDALUS_HOME/.claude/scratch"; head -c 500000 /dev/zero > "$DAEDALUS_HOME/.claude/scratch/x"
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+def no(*a, **k):
+    raise AssertionError("the config was read")
+L.scratch_report_mb = no
+print(L.scratch_line(Path(sys.argv[1])))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = None ] || { echo "$output"; return 1; }
 }

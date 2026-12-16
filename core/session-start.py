@@ -433,14 +433,17 @@ def main() -> int:
     # and how much scratch is on disk when that is over leases.scratch_report_mb — counted within one second, and
     # only while the start's budget has a second to spare. A visitor writes nothing (marking seen is a write) and is
     # told neither. Nothing here can break or slow the start: any failure, a corrupt file, a count out of time, says
-    # nothing.
-    if ll is not None and not visitor and sid:
+    # nothing. Fix round 1 (task 4 review): the cleanups are read here and marked seen only after the emit below —
+    # a start killed or an emit that failed in between leaves them for the next start (Important 2); with the
+    # worktree budget spent there is no report at all, and nothing is marked (Important 3).
+    cleanup_keys = []
+    if ll is not None and not visitor and sid and time.time() < started_at + ADD_BUDGET_SECS:
         try:
-            cleaned = ll.unseen_cleanups(root)
+            cleaned, cleanup_keys = ll.pending_cleanups(root)
             if cleaned:
                 bind_notes.append("\n".join(cleaned))
         except Exception:
-            pass
+            cleanup_keys = []
         try:
             if time.time() + ll.CENSUS_SECS <= started_at + ADD_BUDGET_SECS:
                 line = ll.scratch_line(root, time.time() + ll.CENSUS_SECS)
@@ -622,6 +625,15 @@ def main() -> int:
     v.emit({"hookSpecificOutput": {"hookEventName": "SessionStart",
                                    "additionalContext": "\n\n".join([head] + hot_top + bind_notes + notes + hot_tail
                                                                       + ([board] if board else []))}})
+    # v0.13.3 Task 4 fix round 1 (Important 2, 3): emitted, so exactly the entries read above are marked seen —
+    # their lock waited for at most a second and never past the hook's budget; not had, they are said again
+    if cleanup_keys:
+        try:
+            left = started_at + HOOK_BUDGET_SECS - 1 - time.time()
+            if left > 0:
+                ll.mark_cleanups_seen(root, cleanup_keys, time.time() + min(ll.CLEANUPS_LOCK_SECS, left))
+        except Exception:
+            pass
     return 0
 
 

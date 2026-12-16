@@ -6088,49 +6088,64 @@ SCRATCH_STAYS = "its scratch and build output stay with it"
 #     a cleanup that belongs to no window (safety copies, update backups), "kind": "scratch" | "build output" |
 #     "temporary files" | "safety copies" | "update backups", "bytes": whole number freed, "seen": false};
 #   - a writer holds an exclusive flock on state/cleanups.lock while it reads, changes and writes the file (waiting
-#     at most CLEANUPS_LOCK_SECS, and writing anyway when it stays busy), and replaces the file atomically: a
-#     temporary file in state/, then os.replace. A file that is not a JSON list is replaced, never an error;
+#     at most CLEANUPS_LOCK_SECS and never past its caller's deadline; a writer of a new entry writes anyway when the
+#     lock stays busy, one that only marks entries seen does not), and replaces the file atomically: a temporary file
+#     in state/, then os.replace. A file that is not a JSON list, or is over CLEANUPS_MAX_BYTES, is replaced, never
+#     an error;
 #   - a reader tolerates fields it does not know (kept as they are), a missing "seen" (unseen), and entries that are
 #     not objects or whose bytes are not a whole number (never said, kept until they age out).
+# Fix round 1 (task 4 review, Important 2): an entry is marked seen only after the output that says it was emitted —
+# a start killed, or an emit that failed, between the two leaves it for the next start (said twice beats never).
 CLEANUPS_FILE = "state/cleanups.json"
 CLEANUPS_LOCK = "state/cleanups.lock"
 CLEANUPS_KEEP = 50
 CLEANUPS_LOCK_SECS = 1.0
+CLEANUPS_MAX_BYTES = 1000000      # fix round 1 (ruled in): read like a corrupt file above this, never parsed
 CLEANUP_HOME = "home"
-# what this process recorded: a session start whose own reclaim cleaned a window printed that cleanup's line already,
-# so its "since last time" leaves those entries out (and marks them seen) — said once
-_NOTED_HERE: List[Tuple[str, str, str, int]] = []
+# what this process recorded: a session start whose own reclaim cleaned a window prints that cleanup's line in the
+# same output as its "since last time", so it leaves those entries out of the sentence; it marks them seen with the
+# rest, after that output was emitted (fix round 1, Important 2: tied to the emit, never ahead of it)
+_NOTED_HERE: List[str] = []
 
 
 @contextlib.contextmanager
-def _cleanups_locked(root: Path) -> Iterator[None]:
-    """state/cleanups.lock held exclusively for at most CLEANUPS_LOCK_SECS of waiting; the body runs anyway when it
-    stays busy or cannot be opened (a lost entry costs a line; a hook that waits costs the start)."""
+def _cleanups_locked(root: Path, deadline: Optional[float] = None) -> Iterator[bool]:
+    """state/cleanups.lock held exclusively; yields whether it was had. The wait stops at CLEANUPS_LOCK_SECS from now
+    or <deadline>, whichever is first (fix round 1, Important 3: a hook's budget is never spent here); with no time
+    left one non-blocking try. The caller decides what to do without it. Never raises opening it."""
     fd = None
+    got = False
     try:
         fd = os.open(str(root / CLEANUPS_LOCK), os.O_RDWR | os.O_CREAT, 0o644)
         until = time.time() + CLEANUPS_LOCK_SECS
+        if deadline is not None:
+            until = min(until, deadline)
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = True
                 break
             except OSError:
                 if time.time() >= until:
                     break
-                time.sleep(0.02)
+                time.sleep(min(0.02, max(0.0, until - time.time())))
     except OSError:
-        fd = None
+        pass
     try:
-        yield
+        yield got
     finally:
         if fd is not None:
             os.close(fd)
 
 
 def _read_cleanups(root: Path) -> list:
-    """The entries of state/cleanups.json; [] when it is missing or is not a JSON list."""
+    """The entries of state/cleanups.json; [] when it is missing, is over CLEANUPS_MAX_BYTES, or is not a JSON list."""
     try:
-        d = json.loads((root / CLEANUPS_FILE).read_text())
+        with open(str(root / CLEANUPS_FILE), "rb") as fh:
+            raw = fh.read(CLEANUPS_MAX_BYTES + 1)
+        if len(raw) > CLEANUPS_MAX_BYTES:
+            return []
+        d = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
         return []
     return d if isinstance(d, list) else []
@@ -6150,55 +6165,90 @@ def _write_cleanups(root: Path, entries: list) -> None:
             pass
 
 
-def note_cleanup(root: Path, nn: str, kind: str, nbytes: int) -> None:
+def _cleanup_key(e: dict) -> str:
+    """An entry's identity: its at, window, kind and bytes, whatever their types."""
+    return json.dumps([e.get("at"), e.get("window"), e.get("kind"), e.get("bytes")], sort_keys=True, default=str)
+
+
+def note_cleanup(root: Path, nn: str, kind: str, nbytes: int, deadline: Optional[float] = None) -> None:
     """Record one automatic cleanup — window <nn> (or CLEANUP_HOME), <kind>, <nbytes> freed — in
-    state/cleanups.json (its format: the comment above), for the next session start to say. Never raises."""
+    state/cleanups.json (its format: the comment above), for the next session start to say. <deadline>: the
+    caller's own (an absolute time.time()); the wait for the lock never goes past it, and the entry is written
+    anyway without the lock. Never raises."""
     try:
         entry = {"at": now_stamp(), "window": str(nn), "kind": str(kind), "bytes": int(nbytes), "seen": False}
         (root / "state").mkdir(parents=True, exist_ok=True)
-        with _cleanups_locked(root):
+        with _cleanups_locked(root, deadline):
             _write_cleanups(root, _read_cleanups(root) + [entry])
-        _NOTED_HERE.append((entry["at"], entry["window"], entry["kind"], entry["bytes"]))
+        _NOTED_HERE.append(_cleanup_key(entry))
     except Exception:
         pass
 
 
-def _cleanup_said_here(e: dict) -> bool:
-    return (e.get("at"), e.get("window"), e.get("kind"), e.get("bytes")) in _NOTED_HERE
+def pending_cleanups(root: Path) -> Tuple[List[str], List[str]]:
+    """The cleanups recorded and not yet said, read and NOT marked: (one sentence per window — `Cleaned up since
+    last time: window 03, scratch (1.2 GB) and build output (430 MB).`, a home cleanup without the word window —
+    windows in number order, home last, each kind once with its bytes summed; the identities of every unseen entry,
+    for mark_cleanups_seen once the sentences were emitted). An entry this process recorded is not in the sentences
+    (its own line said it) but its identity is. Reads without the lock: the file is only ever replaced whole.
+    ([], []) when there is nothing, or the file cannot be read. Never raises."""
+    try:
+        fresh = [e for e in _read_cleanups(root) if isinstance(e, dict) and e.get("seen") is not True]
+        keys = [_cleanup_key(e) for e in fresh]
+        by: Dict[str, Dict[str, int]] = {}
+        for e, key in zip(fresh, keys):
+            w, k, n = e.get("window"), e.get("kind"), e.get("bytes")
+            if not (isinstance(w, str) and w and isinstance(k, str) and k) or isinstance(n, bool) \
+                    or not isinstance(n, int) or n <= 0 or key in _NOTED_HERE:
+                continue
+            kinds = by.setdefault(w, {})
+            kinds[k] = kinds.get(k, 0) + n
+        lines = []
+        for w in sorted(by, key=lambda w: (w == CLEANUP_HOME, w)):
+            parts = ["%s (%s)" % (k, size_words(n)) for k, n in by[w].items()]
+            said = parts[0] if len(parts) == 1 else "%s and %s" % (", ".join(parts[:-1]), parts[-1])
+            lines.append("Cleaned up since last time: %s%s." % ("" if w == CLEANUP_HOME else "window %s, " % w, said))
+        return lines, keys
+    except Exception:
+        return [], []
+
+
+def mark_cleanups_seen(root: Path, keys: List[str], deadline: Optional[float] = None) -> bool:
+    """Mark seen exactly the entries <keys> names (pending_cleanups' identities: as many of each as it names, the
+    oldest unseen first), never one recorded since. Only under the lock, had by <deadline> (CLEANUPS_LOCK_SECS from
+    now at most): without it nothing is marked and the next start says them again. True when it wrote. Never
+    raises."""
+    if not keys:
+        return False
+    try:
+        with _cleanups_locked(root, deadline) as got:
+            if not got:
+                return False
+            entries = _read_cleanups(root)
+            want: Dict[str, int] = {}
+            for k in keys:
+                want[k] = want.get(k, 0) + 1
+            changed = False
+            for e in entries:
+                if not isinstance(e, dict) or e.get("seen") is True:
+                    continue
+                k = _cleanup_key(e)
+                if want.get(k, 0) > 0:
+                    want[k] -= 1
+                    e["seen"] = True
+                    changed = True
+            if changed:
+                _write_cleanups(root, entries)
+            return changed
+    except Exception:
+        return False
 
 
 def unseen_cleanups(root: Path) -> List[str]:
-    """The cleanups recorded since they were last said, one sentence per window — `Cleaned up since last time:
-    window 03, scratch (1.2 GB) and build output (430 MB).`, a home cleanup without the word window — windows in
-    number order, home last, each kind once with its bytes summed. Every entry is marked seen. An entry this
-    process recorded is marked seen and not said: its own line said it. [] when there is nothing, or the file
-    cannot be read. Never raises."""
-    try:
-        if not (root / CLEANUPS_FILE).exists():
-            return []
-        with _cleanups_locked(root):
-            entries = _read_cleanups(root)
-            fresh = [e for e in entries if isinstance(e, dict) and e.get("seen") is not True]
-            if not fresh:
-                return []
-            for e in fresh:
-                e["seen"] = True
-            _write_cleanups(root, entries)
-    except Exception:
-        return []
-    by: Dict[str, Dict[str, int]] = {}
-    for e in fresh:
-        w, k, n = e.get("window"), e.get("kind"), e.get("bytes")
-        if not (isinstance(w, str) and w and isinstance(k, str) and k) or isinstance(n, bool) \
-                or not isinstance(n, int) or n <= 0 or _cleanup_said_here(e):
-            continue
-        kinds = by.setdefault(w, {})
-        kinds[k] = kinds.get(k, 0) + n
-    lines = []
-    for w in sorted(by, key=lambda w: (w == CLEANUP_HOME, w)):
-        parts = ["%s (%s)" % (k, size_words(n)) for k, n in by[w].items()]
-        said = parts[0] if len(parts) == 1 else "%s and %s" % (", ".join(parts[:-1]), parts[-1])
-        lines.append("Cleaned up since last time: %s%s." % ("" if w == CLEANUP_HOME else "window %s, " % w, said))
+    """pending_cleanups' sentences, their entries marked seen at once — for a caller that prints them itself right
+    away (session start reads and marks apart, around its emit). Never raises."""
+    lines, keys = pending_cleanups(root)
+    mark_cleanups_seen(root, keys)
     return lines
 
 
@@ -6209,14 +6259,22 @@ def unseen_cleanups(root: Path) -> List[str]:
 SCRATCH_REPORT_KEY = "leases.scratch_report_mb"
 SCRATCH_REPORT_DEFAULT_MB = 500
 CENSUS_SECS = 1.0
+SCRATCH_LINE_MIN_BYTES = 10 ** 6
 
 
 class CensusCut(Exception):
     """scratch_census ran out of time."""
 
 
+CENSUS_CHECK_EVERY = 256       # entries between two looks at the clock inside one folder
+
+
 def _bytes_by(path: Path, deadline: float) -> int:
-    """tree_bytes, within <deadline> (raises CensusCut past it). No link is followed; a link counts as itself."""
+    """tree_bytes, within <deadline> (raises CensusCut past it). No link is followed; a link counts as itself.
+    Fix round 1 (task 4 review, Important 1): the clock was read once per folder, and one folder of hundreds of
+    thousands of files (the field report's copy left behind was 8.8 GB) held the start past its second; it is read
+    every CENSUS_CHECK_EVERY entries too. A folder on another disk or volume than <path> is neither counted nor
+    walked (ruled in; LEASE_TEST_CLEAN_FOREIGN, relative to <path>, stands in for a mount in tests)."""
     def used(st: os.stat_result) -> int:
         blocks = getattr(st, "st_blocks", None)
         return blocks * 512 if blocks is not None else st.st_size
@@ -6226,7 +6284,10 @@ def _bytes_by(path: Path, deadline: float) -> int:
     total = used(st)
     if not stat.S_ISDIR(st.st_mode):
         return total
+    dev = st.st_dev
+    seam = _foreign_seam()
     stack = [str(path)]
+    n = 0
     while stack:
         if time.time() > deadline:
             raise CensusCut()
@@ -6236,10 +6297,16 @@ def _bytes_by(path: Path, deadline: float) -> int:
             continue
         with it:
             for e in it:
+                n += 1
+                if n % CENSUS_CHECK_EVERY == 0 and time.time() > deadline:
+                    raise CensusCut()
                 try:
                     s = e.stat(follow_symlinks=False)
                 except OSError:
                     continue
+                if stat.S_ISDIR(s.st_mode) and (s.st_dev != dev or (
+                        seam is not None and os.path.normpath(os.path.relpath(e.path, str(path))) == seam)):
+                    continue                # another disk or volume: not counted, not walked
                 total += used(s)
                 if stat.S_ISDIR(s.st_mode):
                     stack.append(e.path)
@@ -6294,8 +6361,8 @@ def scratch_line(root: Path, deadline: Optional[float] = None) -> Optional[str]:
     except CensusCut:
         return None
     total = sum(n for _, n in places)
-    if total <= 0:
-        return None
+    if total < SCRATCH_LINE_MIN_BYTES:
+        return None                 # fix round 1 (ruled in): too little to say, so the config is not read for it
     left = by - time.time()
     if left < 0.05:
         return None
@@ -6579,7 +6646,7 @@ def _cleanup_window_locked(root: Path, nn: str, deadline: float, whole: bool = T
     for kind, n in c.freed.items():
         if n > 0:
             try:
-                note_cleanup(root, nn, kind, n)
+                note_cleanup(root, nn, kind, n, deadline=deadline)    # fix round 1 (Important 3): its wait too
             except Exception:
                 pass
     return c

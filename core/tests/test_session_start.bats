@@ -215,6 +215,43 @@ PY
   case "$output" in *"Cleaned up since last time"*) echo "said again at the next start: $output"; return 1 ;; esac
 }
 
+# cleaned_record — one unseen cleanup of window 07 in state/cleanups.json
+cleaned_record() {
+  printf '[{"at": "2026-12-15T09:00:00", "window": "07", "kind": "scratch", "bytes": 3000000, "seen": false}]' \
+    > "$DAEDALUS_HOME/state/cleanups.json"
+}
+seen_flags() { python3 -c 'import json,sys; print(" ".join(str(e.get("seen")) for e in json.load(open(sys.argv[1]))))' "$DAEDALUS_HOME/state/cleanups.json"; }
+
+@test "fix round 1 (Important 2): a start that fails before its context is emitted leaves the cleanups unseen, and the next start shows them, once" {
+  cleaned_record
+  # the emit fails (as a start killed before it would): nothing reached the operator, so nothing is marked seen
+  run bash -c "printf '{\"hook_event_name\":\"SessionStart\",\"session_id\":\"sH\",\"source\":\"startup\"}' | python3 -c '
+import runpy, sys
+sys.path.insert(0, sys.argv[1])
+import verifylib as v
+def boom(obj):
+    raise OSError(\"test: the emit failed\")
+v.emit = boom
+sys.argv = [sys.argv[1] + \"/session-start.py\"]
+runpy.run_path(sys.argv[0], run_name=\"__main__\")
+' '$DAEDALUS_HOME/core'"
+  case "$output" in *"test: the emit failed"*) : ;; *) echo "the seam did not run: $output"; return 1 ;; esac
+  [ "$(seen_flags)" = "False" ] || { echo "marked seen without being shown: $(seen_flags)"; return 1; }
+  run start sH resume; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Cleaned up since last time: window 07, scratch (3.0 MB)."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ "$(seen_flags)" = "True" ] || { echo "not marked after it was shown: $(seen_flags)"; return 1; }
+  run start sH resume
+  case "$output" in *"Cleaned up since last time"*) echo "said again: $output"; return 1 ;; esac
+}
+
+@test "fix round 1 (Important 3): a start with no budget left skips the cleanup report and marks nothing" {
+  cleaned_record
+  run env LEASE_TEST_HOOK_BUDGET=10 bash -c "$(declare -f start); start sH startup"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Cleaned up since last time"*) echo "reported with no budget: $output"; return 1 ;; esac
+  [ "$(seen_flags)" = "False" ] || { echo "marked with no budget: $(seen_flags)"; return 1; }
+}
+
 @test "session start says how much scratch is on disk when it is over leases.scratch_report_mb, and nothing when under" {
   p1="$(live_pid)"; registry_entry "$p1" sA interactive cli daedalus-01
   start sA startup >/dev/null
