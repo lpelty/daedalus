@@ -3414,3 +3414,336 @@ PY
   case "$output" in *"Part of it may remain"*) echo "$output"; return 1 ;; *) : ;; esac
   [ -d "$S/locked/inner/x" ]
 }
+
+# --- v0.13.3 task review, round 4 --------------------------------------------------------------------------------
+# Three rounds each closed the case they were given and left the one beside it, because the cleaner decided "safe to
+# delete" by ruling cases out. From here a rule deletes only on positive evidence, and anything unexpected is kept.
+# within <seconds> <command ...>: as `run`, with the output in a file; a command still running at the limit is
+# killed (with every process whose command line names this test's leaselib.py) and the status is 124, so a cleaner
+# that blocks fails its test instead of hanging the file.
+within() {
+  local secs="$1" n=0 pid; shift
+  ( "$@" > "$BATS_TEST_TMPDIR/within.out" 2>&1 ) 3>&- </dev/null &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    n=$((n + 1))
+    if [ "$n" -gt $((secs * 10)) ]; then
+      pkill -9 -f "$DAEDALUS_HOME/core/leaselib.py" 2>/dev/null || true; kill -9 "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      status=124; output="still running after $secs s: $(cat "$BATS_TEST_TMPDIR/within.out")"; return 0
+    fi
+    sleep 0.1
+  done
+  if wait "$pid"; then status=0; else status=$?; fi
+  output="$(cat "$BATS_TEST_TMPDIR/within.out")"
+}
+# committed_build <dir>: a repository of its own, one branch, with .build/t committed
+committed_build() {
+  git init -q -b main "$1"; mkdir -p "$1/.build"; printf 't\n' > "$1/.build/t"; git -C "$1" add -f .build/t
+  git -C "$1" -c user.email=t@x -c user.name=t commit -q -m "commit a build file"
+}
+
+@test "round 4: a branch ref that is empty or garbage is not a checkout with no commits — a committed .build is kept on both routes" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  for kind in empty garbage; do
+    R="$W/$kind"; committed_build "$R"
+    [ -f "$R/.git/refs/heads/main" ] || { echo "the fixture has no loose ref file"; return 1; }
+    if [ "$kind" = empty ]; then : > "$R/.git/refs/heads/main"; else printf 'zzzz\n' > "$R/.git/refs/heads/main"; fi
+    rm "$R/.git/index"
+    run CA --dry-run "$R/.build"
+    [ "$status" -eq 1 ] || { echo "$kind: $output"; return 1; }
+    case "$output" in *"refused: $R/.build: git could not say whether it tracks anything here. Nothing was deleted for it."*) : ;; *) echo "$kind: $output"; return 1 ;; esac
+  done
+  run CA
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  for kind in empty garbage; do
+    case "$output" in *"refused: $W/$kind/.build: git could not say whether it tracks anything here."*) : ;; *) echo "$kind: $output"; return 1 ;; esac
+    [ -f "$W/$kind/.build/t" ] || { echo "$kind: the committed file went"; return 1; }
+  done
+}
+
+@test "round 4: HEAD on a branch that is a dangling symbolic ref, or detached at a commit git cannot read with no ref left, is not a checkout with no commits" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  R="$W/dangle"; committed_build "$R"
+  git -C "$R" branch other; git -C "$R" symbolic-ref refs/heads/main refs/heads/nowhere; rm "$R/.git/index"
+  # for-each-ref alone says nothing for this one (no ref, no warning): HEAD must name a branch too
+  D="$W/det"; committed_build "$D"; c="$(git -C "$D" rev-parse HEAD)"
+  git -C "$D" checkout -q --detach; git -C "$D" update-ref -d refs/heads/main; rm -f "$D/.git/packed-refs"
+  rm "$D/.git/objects/${c:0:2}/${c:2}" "$D/.git/index"
+  for r in "$R" "$D"; do
+    run CA --dry-run "$r/.build"
+    [ "$status" -eq 1 ] || { echo "$r: $output"; return 1; }
+    case "$output" in *"refused: $r/.build: git could not say whether it tracks anything here."*) : ;; *) echo "$r: $output"; return 1 ;; esac
+  done
+  run CA
+  for r in "$R" "$D"; do
+    case "$output" in *"refused: $r/.build: git could not say whether it tracks anything here."*) : ;; *) echo "$r: $output"; return 1 ;; esac
+    [ -f "$r/.build/t" ] || { echo "$r: the committed file went"; return 1; }
+  done
+}
+
+@test "round 4: a brand-new git init with files staged still has its untracked .build cleaned, on the evidence of one for-each-ref and within four git calls; a staged file in it keeps it" {
+  clean_home
+  W="$H/worktrees/01/thing"; F="$W/fresh"
+  git init -q -b main "$F"; printf 'a\n' > "$F/a.txt"; git -C "$F" add a.txt
+  mkdir -p "$F/.build"; printf 'o\n' > "$F/.build/o"
+  G="$BATS_TEST_TMPDIR/cgit"; mkdir -p "$G"; real="$(command -v git)"
+  printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "%s/log"\nexec "%s" "$@"\n' "$G" "$real" > "$G/git"; chmod +x "$G/git"
+  PATH="$G:$PATH" run CA --dry-run "$F/.build"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"would delete: $F/.build ("*) : ;; *) echo "$output"; return 1 ;; esac
+  # two checkouts enclose it: fresh (no commits: rev-parse, symbolic-ref, for-each-ref, ls-files) and thing (three)
+  [ "$(grep -c -- "-C $F for-each-ref --count=1" "$G/log")" -eq 1 ] || { cat "$G/log"; return 1; }
+  [ "$(grep -c -- "-C $F " "$G/log")" -le 4 ] || { cat "$G/log"; return 1; }
+  [ "$(wc -l < "$G/log" | tr -d ' ')" -le 8 ] || { cat "$G/log"; return 1; }
+  run CA "$F/.build"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$F/.build" ]; [ -f "$F/a.txt" ]
+  mkdir -p "$F/.build"; printf 'o\n' > "$F/.build/o"; git -C "$F" add -f .build/o
+  run CA "$F/.build"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $F/.build: git tracks files in it; that is work, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
+  run CA
+  case "$output" in *"refused: $F/.build: git tracks files in it"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$F/.build/o" ]
+}
+
+@test "round 4: a FIFO, a socket or a link named .git below the top of a build-output folder is refused without being opened, promptly, on both routes; in scratch it goes with the rest" {
+  clean_home
+  W="$H/worktrees/01/thing"; S="$H/worktrees/01/scratch"
+  mkdir -p "$W/.build/dep" "$W/sub/__pycache__/dep" "$W/sub/.pytest_cache/dep" "$S/junk/dep"
+  mkfifo "$W/.build/dep/.git" "$S/junk/dep/.git"
+  # a socket's path is limited to about 100 bytes: bound by its name from inside its folder
+  ( cd "$W/sub/__pycache__/dep" && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(".git")' )
+  [ -S "$W/sub/__pycache__/dep/.git" ] || { echo "the fixture made no socket"; return 1; }
+  ln -s "$H/vault/.git" "$W/sub/.pytest_cache/dep/.git"
+  for d in "$W/.build" "$W/sub/__pycache__" "$W/sub/.pytest_cache"; do
+    for flag in --dry-run --; do
+      within 20 CA "$flag" "$d"
+      [ "$status" -eq 1 ] || { echo "$flag $d: $status $output"; return 1; }
+      case "$output" in *"refused: $d: it holds a .git that is not a file or a folder (dep/.git). Nothing was deleted for it."*) : ;; *) echo "$flag $d: $output"; return 1 ;; esac
+    done
+  done
+  for flag in --dry-run --; do
+    within 20 CA "$flag"
+    [ "$status" -eq 1 ] || { echo "$flag: $status $output"; return 1; }
+    for d in "$W/.build" "$W/sub/__pycache__" "$W/sub/.pytest_cache"; do
+      case "$output" in *"refused: $d: it holds a .git that is not a file or a folder (dep/.git)."*) : ;; *) echo "$flag $d: $output"; return 1 ;; esac
+    done
+  done
+  [ -p "$W/.build/dep/.git" ]; [ -S "$W/sub/__pycache__/dep/.git" ]; [ -L "$W/sub/.pytest_cache/dep/.git" ]; [ -d "$H/vault/.git" ]
+  [ -f "$W/.build/x/o" ]
+  [ ! -e "$S/junk" ] || { echo "the scratch entry holding a FIFO stayed: $output"; return 1; }
+  # a .git file is one short line: one larger than 4 KB is not read as one, whatever its first line says
+  mkdir -p "$W/big/.build/dep/real"; { printf 'gitdir: real\n'; head -c 5000 /dev/zero | tr '\0' '\n'; } > "$W/big/.build/dep/.git"
+  run CA --dry-run "$W/big/.build"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $W/big/.build: it holds a git worktree whose repository is elsewhere (dep)."*) : ;; *) echo "$output"; return 1 ;; esac
+}
+
+@test "round 4: one rule finds a git marker — a worktree whose .git is spelled .GIT keeps its build-output folder, a .GIT folder below the top is counted, one at the top is a repository of its own" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  git -C "$W" worktree add -q -b round4-wt "$W/sub/__pycache__/wt"
+  printf 'work\n' > "$W/sub/__pycache__/wt/uncommitted.txt"
+  mv "$W/sub/__pycache__/wt/.git" "$W/sub/__pycache__/wt/.gittmp"; mv "$W/sub/__pycache__/wt/.gittmp" "$W/sub/__pycache__/wt/.GIT"
+  run CA --dry-run "$W/sub/__pycache__"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $W/sub/__pycache__: it holds a git worktree whose repository is elsewhere (wt). Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
+  rm -rf "$W/.build"; git init -q "$W/.build/checkouts/dep"
+  mv "$W/.build/checkouts/dep/.git" "$W/.build/checkouts/dep/.gittmp"; mv "$W/.build/checkouts/dep/.gittmp" "$W/.build/checkouts/dep/.GIT"
+  git init -q "$W/.pytest_cache"; mv "$W/.pytest_cache/.git" "$W/.pytest_cache/.gittmp"; mv "$W/.pytest_cache/.gittmp" "$W/.pytest_cache/.GIT"
+  run CA --dry-run "$W/.build" "$W/.pytest_cache"
+  case "$output" in *"would delete: $W/.build ("*", including 1 dependency checkout)"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"refused: $W/.pytest_cache: it is a git repository of its own, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
+  run CA
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $W/sub/__pycache__: it holds a git worktree whose repository is elsewhere (wt)."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"refused: $W/.pytest_cache: it is a git repository of its own, not build output."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$W/sub/__pycache__/wt/uncommitted.txt" ]; [ -d "$W/.pytest_cache/.GIT" ]
+  run python3 - "$H" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+yes = [".git", ".GIT", ".Git", ".g‌it", "﻿.git"]
+no = [".gitignore", "git", ".git2", ".github", ""]
+print([n for n in yes if not L._is_git_marker(n)], [n for n in no if L._is_git_marker(n)])
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = "[] []" ] || { echo "$output"; return 1; }
+}
+
+@test "round 4: whatever the window route finds and cannot clean reaches the caller through CleanFailed with its reason — a folder too deep to search, a link, a tracked folder, a folder that cannot be read" {
+  clean_home
+  W="$H/worktrees/01/thing"; S="$H/worktrees/01/scratch"
+  mkdir -p "$W/a"; ( cd "$W/a" && for i in $(seq 1 205); do mkdir a && cd a; done && mkdir __pycache__ && printf 'c\n' > __pycache__/c.pyc )
+  mkdir -p "$BATS_TEST_TMPDIR/outside"; ln -s "$BATS_TEST_TMPDIR/outside" "$W/.pytest_cache"
+  mkdir -p "$W/__pycache__"; printf 't\n' > "$W/__pycache__/kept.txt"; git -C "$W" add -f __pycache__/kept.txt
+  locked=""
+  if [ "$(id -u)" -ne 0 ]; then locked="$W/locked"; mkdir -p "$locked/in/.build"; chmod 000 "$locked"; fi
+  run python3 - "$H" <<'PY'
+import signal, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+signal.alarm(60)
+root = Path(sys.argv[1])
+try:
+    print("returned", L.clean_window(root, "01"))
+except L.CleanFailed as e:
+    print("CleanFailed:", e)
+    print("bytes", e.scratch_bytes > 1900000, e.build_bytes > 900000)
+    for p in e.failed:
+        print("failed", p)
+PY
+  [ -z "$locked" ] || chmod 755 "$locked"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in "CleanFailed: could not remove "*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"$W/a/a/a/"*" (it is nested too deeply to check (more than 200 levels))"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"$W/.pytest_cache (it is a symlink; remove links by hand)"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"$W/__pycache__ (git tracks files in it; that is work, not build output)"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"bytes True True"*"failed $W/.pytest_cache"*"failed $W/__pycache__"*) : ;; *) echo "$output"; return 1 ;; esac
+  if [ -n "$locked" ]; then
+    case "$output" in *"$locked (it could not be read ("*"failed $locked"*) : ;; *) echo "$output"; return 1 ;; esac
+  fi
+  # everything else went
+  [ ! -e "$S/copy" ]; [ ! -e "$W/.build" ]; [ ! -e "$W/sub/__pycache__" ]; [ -f "$W/__pycache__/kept.txt" ]; [ -L "$W/.pytest_cache" ]
+}
+
+@test "round 4: a scratch folder that cannot be listed is named, the line says nothing was moved, and the build output still goes" {
+  if [ "$(id -u)" -eq 0 ]; then skip "root reads a folder whatever its mode"; fi
+  clean_home
+  W="$H/worktrees/01/thing"; S="$H/worktrees/01/scratch"
+  chmod 000 "$S"
+  run CA
+  chmod 755 "$S"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"Traceback"*|*"Part of it may remain"*) echo "$output"; return 1 ;; *) : ;; esac
+  case "$output" in *"failed: $S: it could not be read ("*"). Nothing was moved."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$S/copy/big" ]; [ ! -e "$W/.build" ]
+}
+
+@test "round 4: a .git file whose gitdir line holds a NUL, or names a folder that is not there, keeps the folder — never a traceback" {
+  clean_home
+  W="$H/worktrees/01/thing"
+  mkdir -p "$W/.build/dep"
+  printf 'gitdir: a\0b\n' > "$W/.build/dep/.git"
+  run CA --dry-run "$W/.build"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"Traceback"*) echo "$output"; return 1 ;; *) : ;; esac
+  case "$output" in *"refused: $W/.build: it holds a git worktree whose repository is elsewhere (dep)."*) : ;; *) echo "$output"; return 1 ;; esac
+  printf 'gitdir: ./gone\n' > "$W/.build/dep/.git"
+  run CA --dry-run "$W/.build"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"refused: $W/.build: it holds a git worktree whose repository is elsewhere (dep)."*) : ;; *) echo "$output"; return 1 ;; esac
+  # the control: the same line naming a folder that is there, inside the candidate
+  mkdir "$W/.build/dep/gone"
+  run CA --dry-run "$W/.build"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -f "$W/.build/x/o" ]
+}
+
+@test "round 4: a path that cannot be examined is a refusal and the run goes on — a name too long, a folder that cannot be entered, lease files that cannot be read" {
+  if [ "$(id -u)" -eq 0 ]; then skip "root enters a folder whatever its mode"; fi
+  clean_home
+  S="$H/worktrees/01/scratch"
+  long="$(printf 'a%.0s' $(seq 1 300))"; mkdir -p "$S/locked/in"; chmod 000 "$S/locked"
+  run CA "$S/$long" "$S/locked/in" "$S/copy"
+  chmod 755 "$S/locked"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"Traceback"*) echo "$output"; return 1 ;; *) : ;; esac
+  case "$output" in *"refused: $S/$long: "*"Nothing was deleted for it."*"refused: $S/locked/in: "*"Nothing was deleted for it."*"deleted: $S/copy ("*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -d "$S/locked/in" ]; [ ! -e "$S/copy" ]
+  chmod 000 "$H/state/leases"
+  run CA "$H/worktrees/02/scratch/copy" "$H/worktrees/03/scratch/copy"
+  chmod 755 "$H/state/leases"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  case "$output" in *"Traceback"*) echo "$output"; return 1 ;; *) : ;; esac
+  case "$output" in *"the lease files could not be read ("*"nothing was cleaned"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$H/worktrees/02/scratch/copy/big" ]; [ -f "$H/worktrees/03/scratch/copy/big" ]
+  # a lease file that cannot be examined counts as held: only "there is no such file" means no lease
+  run python3 - "$H" <<'PY'
+import errno, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+real = L.os.lstat
+def lstat(p, *a, **k):
+    if str(p).endswith("/05.json"):
+        raise OSError(errno.EIO, "Input/output error")
+    return real(p, *a, **k)
+L.os.lstat = lstat
+print(L._window_held(root, "05"), L._window_held(root, "03"), L._window_held(root, "02"))
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = "True False True" ] || { echo "$output"; return 1; }
+}
+
+@test "round 4: quarantine and purge_quarantine raise nothing but a refusal, and a build-output name that is not a folder is refused by the check before the move" {
+  if [ "$(id -u)" -eq 0 ]; then skip "root writes and reads a folder whatever its mode"; fi
+  clean_home
+  mkdir -p "$H/state/.cleaning-999999-0badc0de/001/locked/x" "$H/state/.cleaning-999999-0badc0de/002"
+  chmod 000 "$H/state/.cleaning-999999-0badc0de/001/locked"
+  printf 'f\n' > "$H/worktrees/01/thing/.pytest_cache"
+  run python3 - "$H" <<'PY'
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+q = root / "state/.cleaning-999999-0badc0de"
+try:
+    print("purged", L.purge_quarantine(root, q))
+except L.Refused as e:
+    print("purge refused:", e)
+print((q / "001/locked").is_dir(), (q / "002").exists())
+os.chmod(str(q / "001/locked"), 0o755)
+os.chmod(str(root / "state"), 0o555)
+try:
+    print("moved", L.quarantine(root, root / "worktrees/01/scratch/copy"))
+except L.Refused as e:
+    print("quarantine refused:", e)
+finally:
+    os.chmod(str(root / "state"), 0o755)
+base = root.resolve()
+pfd = L._open_dirs(base, ("worktrees", "01", "thing"))
+print(L._survey(pfd, ".pytest_cache", base / "worktrees/01/thing/.pytest_cache", True))
+print(L._survey(pfd, ".pytest_cache", base / "worktrees/01/thing/.pytest_cache", False))
+os.close(pfd)
+PY
+  chmod -R u+rwx "$H/state"       # whatever the run left, bats can remove its folder
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"purge refused: "*"001"*"could not be removed ("*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"True False"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"quarantine refused: "*"could not be moved aside ("*"nothing was moved"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"('it is not a folder', 0)"*"(None, 0)"*) : ;; *) echo "$output"; return 1 ;; esac
+  [ -f "$H/worktrees/01/scratch/copy/big" ]
+}
+
+@test "round 4: a config that cannot be read is a refusal, never the default folder names" {
+  clean_home
+  printf 'leases:\n  build_output: out\n' >> "$H/config.yaml"
+  mkdir -p "$H/worktrees/03/thing/.build"; printf 'b\n' > "$H/worktrees/03/thing/.build/o"
+  printf '\nexit 3\n' >> "$H/core/lib.sh"
+  run python3 - "$H" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+for f in (lambda: L.build_output_names(root), lambda: L.clean_window(root, "03")):
+    try:
+        print("returned", f())
+    except L.CleanFailed as e:
+        print("CleanFailed:", e)
+    except L.Refused as e:
+        print("refused:", e)
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"returned"*|*"CleanFailed"*) echo "$output"; return 1 ;; *) : ;; esac
+  [ "$(printf '%s\n' "$output" | grep -c 'refused: config leases.build_output could not be read')" -eq 2 ] || { echo "$output"; return 1; }
+  [ -f "$H/worktrees/03/thing/.build/o" ]; [ -f "$H/worktrees/03/scratch/copy/big" ]
+}
