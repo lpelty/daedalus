@@ -421,7 +421,7 @@ def main() -> int:
             own = asked
             # v0.13.3 Task 3 fix round 1 (Important 1): recorded as borrowing window NN's tmp/, so NN's session end
             # does not empty it and a sweep of NN leaves it, until this session ends
-            ll.note_tmp_borrower(root, asked, sid)
+            ll.note_tmp_borrower(root, asked, sid, deadline=started_at + ADD_BUDGET_SECS)
         try:
             if ll.ensure_scratch(root, own) is not None:
                 bind_notes.append(SCRATCH_LINE % ll.scratch_dir(root, own))

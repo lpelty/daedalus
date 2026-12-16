@@ -4502,3 +4502,153 @@ PY
   [ "$(cat "$S/late.txt")" = "written meanwhile" ] || { echo "the late file was not put back"; ls -R "$S"; return 1; }
   no_quarantine
 }
+
+# --- v0.13.3 Task 3, fix round 2 ------------------------------------------------------------------------------------
+# borrowed_01 — window 01 (filled) held by live sA, its tmp/ borrowed by live sX (started with --window 01, refused)
+borrowed_01() {
+  ignore_build
+  LS create >/dev/null; fill_window 01
+  held_live 01 sA
+  BX="$(live_pid)"; registry_entry "$BX" sX interactive sdk-cli
+  run env DAEDALUS_LEASE=01 TMPDIR="$S/tmp" bash -c "$(declare -f SS); SS sX"
+  [ -n "$(ls "$DAEDALUS_HOME/state/tmp-borrowers" 2>/dev/null)" ] || { echo "no borrower recorded: $output"; return 1; }
+  printf 'b\n' > "$S/tmp/borrowed.txt"
+}
+still_borrowed() {
+  [ -d "$S/tmp" ] || { echo "the borrowed tmp/ went"; ls -R "$DAEDALUS_HOME/worktrees" "$DAEDALUS_HOME/state/swept-trees" 2>&1 | head -30; return 1; }
+  [ -f "$S/tmp/borrowed.txt" ] || { echo "the borrower's file went"; return 1; }
+}
+
+@test "fix round 2 (Important 1): a sweep past its ceiling leaves a live borrower's tmp/ where it is" {
+  borrowed_01 || return 1
+  CLAUDE_CODE_SESSION_ID=sA LS release 01 >/dev/null; stale_lease 01
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+L.SWEEP_CLEAN_CEILING_SECS = 0
+print("\n".join(L.sweep(Path(sys.argv[1]))))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  still_borrowed || return 1
+  [ ! -e "$W" ] || { echo "the repositories were not parked"; return 1; }
+  case "$output" in *"Window 01: no time was left for its cleanup in this sweep; its build output went with the worktree to state/swept-trees/01-"*"its scratch folder stays where it is; its temporary folder worktrees/01/scratch/tmp stays: another session is using it."*) : ;; *) echo "$output"; return 1 ;; esac
+}
+
+@test "fix round 2 (Important 1): a session end with no time left leaves a live borrower's tmp/ where it is" {
+  borrowed_01 || return 1
+  CLAUDE_CODE_SESSION_ID=sA LS release 01 >/dev/null
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+L.SESSION_END_PRUNE_BY = 0
+print(L.session_end_sweep(Path(sys.argv[1]), "sA"))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = 01 ] || { echo "$output"; return 1; }
+  still_borrowed || return 1
+  [ ! -e "$W" ] || { echo "the repositories were not parked"; return 1; }
+}
+
+@test "fix round 2 (Important 1): a terminal start's reclaim with no time left for the cleanup leaves a live borrower's tmp/ where it is" {
+  borrowed_01 || return 1
+  CLAUDE_CODE_SESSION_ID=sA LS release 01 >/dev/null; stale_lease 01
+  run --separate-stderr PYL <<'PY'
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+L._clean_by = lambda deadline: time.time() - 1          # the start's clean-by time is already past
+with L.lock(root):
+    for nn, line in L.reclaim_idle_locked(root, L.read_all(root), L.trunks_of(root, root / "target")):
+        print(line)
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  case "$output" in *"Swept window 01: it was released and its session has ended"*) : ;; *) echo "$output"; return 1 ;; esac
+  still_borrowed || return 1
+  [ ! -e "$W" ] || { echo "the repositories were not parked"; return 1; }
+}
+
+@test "fix round 2 (minor 1): a damaged borrower record keeps tmp/ for a day only; then the sweep removes it and says so" {
+  mkdir -p "$DAEDALUS_HOME/state/tmp-borrowers"
+  R="$DAEDALUS_HOME/state/tmp-borrowers/01-0123456789abcdef.json"; printf 'not json\n' > "$R"
+  run PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+print(len(L.tmp_borrowers(Path(sys.argv[1]), "01")))
+PY
+  [ "$output" = 1 ] || { echo "a fresh damaged record did not count: $output"; return 1; }
+  touch -t 202001010000 "$R"
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = "Removed a damaged record of a session borrowing a window's temporary folder (state/tmp-borrowers/01-0123456789abcdef.json): it could not be read and is more than 1 day old." ] || { echo "$output"; return 1; }
+  [ ! -e "$R" ] || { echo "the damaged record stayed"; return 1; }
+}
+
+@test "fix round 2 (minor 2): a borrower open in two terminals keeps its record until the last of them ends" {
+  borrowed_01 || return 1
+  p2="$(live_pid)"; registry_entry "$p2" sX interactive sdk-cli
+  run SEND sX; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -n "$(ls "$DAEDALUS_HOME/state/tmp-borrowers")" ] || { echo "the first terminal's end dropped the record"; return 1; }
+  kill "$p2"; wait "$p2" 2>/dev/null || true
+  run SEND sX; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -z "$(ls "$DAEDALUS_HOME/state/tmp-borrowers")" ] || { echo "the last terminal's end kept the record"; return 1; }
+}
+
+@test "fix round 2 (minor 3): a borrower record is written under the lease lock, within its bounded wait, and anyway when the lock stays busy" {
+  mkdir -p "$DAEDALUS_HOME/state/leases"
+  python3 -c 'import fcntl,os,sys,time
+fd=os.open(sys.argv[1], os.O_RDWR|os.O_CREAT, 0o644); fcntl.flock(fd, fcntl.LOCK_EX); time.sleep(6)' "$DAEDALUS_HOME/state/leases/.lock" 3>&- </dev/null >/dev/null 2>&1 &
+  holder=$!; printf '%s\n' "$holder" >> "$BATS_TEST_TMPDIR/live-pids"
+  sleep 0.5
+  run PYL <<'PY'
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+t = time.time()
+L.note_tmp_borrower(root, "01", "sX", deadline=time.time() + 0.5)
+print(round(time.time() - t, 1) < 1.5, len(list((root / L.TMP_BORROWERS).glob("01-*.json"))))
+PY
+  kill "$holder" 2>/dev/null || true
+  [ "$output" = "True 1" ] || { echo "$output"; return 1; }
+}
+
+@test "fix round 2 (minor 4): a window no lease names whose cleanup found no time is said to be left for the next sweep" {
+  mkdir -p "$DAEDALUS_HOME/worktrees/05/scratch/copy"; printf 'x\n' > "$DAEDALUS_HOME/worktrees/05/scratch/copy/f"
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+L.SWEEP_CLEAN_CEILING_SECS = 0
+print("\n".join(L.sweep(Path(sys.argv[1]))))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = "Window 05: no time was left for its cleanup in this sweep; the next sweep removes it." ] || { echo "$output"; return 1; }
+  [ -f "$DAEDALUS_HOME/worktrees/05/scratch/copy/f" ] || { echo "it was removed with no time"; return 1; }
+}
+
+@test "fix round 2 (minor 5): with no time left the kept line makes no claim about scratch and build output it could not look for" {
+  ignore_build
+  LS create >/dev/null; W="$DAEDALUS_HOME/worktrees/01/thing"
+  mkdir -p "$W/.build/x"; printf 'o\n' > "$W/.build/x/o"
+  printf 'w\n' >> "$W/a.txt"; git -C "$W" -c user.email=t@x -c user.name=t commit -q -am "work"
+  stale_lease 01
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+L.SWEEP_CLEAN_CEILING_SECS = 0
+print("\n".join(L.sweep(Path(sys.argv[1]))))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = "removed the lease of window 01 (stale); kept its worktree and branch — kept lease/01: 1 commit not on main" ] || { echo "$output"; return 1; }
+}

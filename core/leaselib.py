@@ -2305,7 +2305,7 @@ def _delete_window_locked(root: Path, nn: str, lease: dict, sid: Optional[str], 
         cleaned = any(n > 0 for n in c.freed.values())
         out.extend(_safe_lines(root, c, going=True))
         if own is not None:
-            note_tmp_borrower(root, nn, own)
+            note_tmp_borrower(root, nn, own, locked=True)
 
     def stopped(why: str) -> Refused:
         """Fix round 1 (Important 4): the cleanup's lines are always shown, and the refusal says what did go."""
@@ -4360,25 +4360,27 @@ def clear_swept_trees_locked(root: Path, nn: str, lease: dict, timeout: int = 20
     if not (lease.get("trunks") or {}):
         return "none", []
     has_tree = (root / "worktrees" / nn).is_dir()
+    by = clean_by if clean_by is not None else time.time() + AUTO_CLEAN_SECS
     kept = swept_tree_checks(root, nn, lease, timeout=timeout)
     if kept:
         # fix round 1 (minor 2): said only when there is something to stay; looked for only when the sentences are
         # printed (<said> given) — the session's end prints nothing, and its 3 s have no second to spare for it
-        stays = said is not None and has_tree and _has_leftovers(root, nn)
+        stays = said is not None and has_tree and _has_leftovers(root, nn, by) is True
         return "kept", kept + ([SCRATCH_STAYS] if stays else [])
     c = None
+    # fix round 2 (Important 1): whether tmp/ is borrowed is read here, before and apart from the cleanup — with no
+    # time left, or an exception in the cleanup, a borrowed scratch/tmp still stays where it is, and so does scratch/
+    borrowed = has_tree and bool(tmp_borrowers(root, nn))
     if has_tree and trash_unsafe(root) is None:
-        c = _cleanup_window_locked(root, nn, clean_by if clean_by is not None else time.time() + AUTO_CLEAN_SECS)
-    # fix round 1 (Important 1): a scratch/tmp another live session borrows stays where it is, and so does scratch/
-    entry, failed = remove_swept_trees_locked(root, nn, lease, timeout=timeout,
-                                              keep_scratch=c is not None and c.tmp_stays == "borrowed")
+        c = _cleanup_window_locked(root, nn, by)
+    entry, failed = remove_swept_trees_locked(root, nn, lease, timeout=timeout, keep_scratch=borrowed)
     if c is not None and said is not None:
         said.extend(_safe_lines(root, c, parked=entry))
     if failed is None:
         return "removed", [entry]
     if entry:
         return "partial", [failed]
-    stays = said is not None and c is None and has_tree and _has_leftovers(root, nn)
+    stays = said is not None and c is None and has_tree and _has_leftovers(root, nn, by) is True
     return "kept", [failed] + ([SCRATCH_STAYS] if stays else [])
 
 
@@ -4427,6 +4429,7 @@ def sweep(root: Path, force_nn: Optional[str] = None) -> list:
         # v0.13.3 Task 3 (ruling D): what an earlier cleanup set aside and did not finish; fix round 1 (Important
         # 2): every cleanup of this sweep, together, stops at SWEEP_CLEAN_CEILING_SECS
         ceiling = time.time() + SWEEP_CLEAN_CEILING_SECS
+        lines.extend(prune_damaged_borrowers(root))    # fix round 2 (minor 1)
         lines.extend(finish_leftover_cleanups(root, min(time.time() + AUTO_CLEAN_SECS, ceiling)))
         for nn in sorted(k for k in leases if k != "prime"):
             lease = leases[nn]
@@ -6092,11 +6095,25 @@ def _borrow_file(root: Path, nn: str, sid: str) -> Path:
                                                     .hexdigest()[:16]))
 
 
-def note_tmp_borrower(root: Path, nn: str, sid: str) -> None:
+def note_tmp_borrower(root: Path, nn: str, sid: str, deadline: Optional[float] = None,
+                      locked: bool = False) -> None:
     """Record that session <sid> uses window <nn>'s scratch/tmp/ as its TMPDIR without holding <nn>: written whole
-    (a temporary file, then os.replace), no lock needed. Never raises."""
+    (a temporary file, then os.replace). Fix round 2 (minor 3): under the lease lock, which the sweep holds while it
+    reads the records and moves folders — waiting for it until <deadline> (the session start's own bound), and
+    written anyway, silently, when it stays busy; <locked>: the caller holds it already. Never raises."""
     if not (valid_id(nn) and sid):
         return
+    if not locked and leases_dir(root).is_dir():
+        try:
+            with lock(root, deadline=deadline if deadline is not None else time.time() + 1.0):
+                _write_borrower(root, nn, sid)
+                return
+        except Exception:
+            pass                  # busy past the deadline (or the lock could not be had): written without it
+    _write_borrower(root, nn, sid)
+
+
+def _write_borrower(root: Path, nn: str, sid: str) -> None:
     try:
         d = root / TMP_BORROWERS
         d.mkdir(parents=True, exist_ok=True)
@@ -6126,18 +6143,20 @@ def drop_tmp_borrower(root: Path, sid: Optional[str]) -> None:
 def tmp_borrowers(root: Path, nn: str, but: Optional[str] = None) -> List[str]:
     """The live sessions (other than <but>) recorded as using window <nn>'s scratch/tmp/. Live is the registry's
     own test (registry_live_entries); a record whose session it no longer shows is removed. With no session
-    registry on this build nothing can be told, so every record counts as live (the folder stays). A record that
-    cannot be read counts as a live borrower too: the safe side. Never raises."""
+    registry on this build nothing can be told, so every record counts as live (the folder stays). Fix round 2
+    (minor 1): a record that cannot be read or parsed counts as a live borrower only while it is younger than
+    BORROWER_DAMAGED_DAYS (its own modification time); an older one counts as none, and the sweep removes it and
+    says so (prune_damaged_borrowers). Never raises."""
     out: List[str] = []
     try:
         files = sorted((root / TMP_BORROWERS).glob("%s-*.json" % nn))
     except OSError:
         return out
     for p in files:
-        try:
-            sid = (json.loads(p.read_text()) or {}).get("session_id")
-        except (OSError, ValueError, AttributeError):
-            out.append("(unreadable record %s)" % p.name)
+        sid = _borrower_sid(p)
+        if sid is None:
+            if not _damaged_and_old(p):
+                out.append("(unreadable record %s)" % p.name)
             continue
         if not isinstance(sid, str) or sid == but:
             continue
@@ -6153,6 +6172,46 @@ def tmp_borrowers(root: Path, nn: str, but: Optional[str] = None) -> List[str]:
             except OSError:
                 pass
     return out
+
+
+BORROWER_DAMAGED_DAYS = 1
+
+
+def _borrower_sid(p: Path) -> Optional[str]:
+    """The session id a borrower record names, or None when it cannot be read or parsed."""
+    try:
+        sid = (json.loads(p.read_text()) or {}).get("session_id")
+    except (OSError, ValueError, AttributeError, UnicodeDecodeError):
+        return None
+    return sid if isinstance(sid, str) and sid else None
+
+
+def _damaged_and_old(p: Path) -> bool:
+    try:
+        return time.time() - os.lstat(str(p)).st_mtime > BORROWER_DAMAGED_DAYS * 86400
+    except OSError:
+        return True               # gone, or cannot be looked at: nothing to keep a folder for
+
+
+def prune_damaged_borrowers(root: Path) -> List[str]:
+    """Fix round 2 (minor 1): remove each borrower record that cannot be read or parsed and is older than
+    BORROWER_DAMAGED_DAYS — keyed by window number, it would keep every later window of that number from its
+    temporary folder for good — one line each. CALLER HOLDS THE LOCK (the sweep). Never raises."""
+    lines: List[str] = []
+    try:
+        files = sorted((root / TMP_BORROWERS).glob("*.json"))
+    except OSError:
+        return lines
+    for p in files:
+        if _borrower_sid(p) is None and _damaged_and_old(p):
+            try:
+                p.unlink()
+                lines.append("Removed a damaged record of a session borrowing a window's temporary folder "
+                             "(%s/%s): it could not be read and is more than %s old."
+                             % (TMP_BORROWERS, p.name, _plural(BORROWER_DAMAGED_DAYS, "day")))
+            except OSError:
+                pass
+    return lines
 
 
 class _Cleanup:
@@ -6265,17 +6324,18 @@ def _cleanup_window_locked(root: Path, nn: str, deadline: float, whole: bool = T
     SystemExit go through."""
     c = _Cleanup(nn)
     staged: list = []
+    # fix round 2 (Important 1): who borrows tmp/ is read first, whatever the time — reading the records never waits
+    borrowed = bool(tmp_borrowers(root, nn, but=caller))
+    if borrowed:
+        c.tmp_stays = "borrowed"
+        if not whole:
+            return c
+    elif caller is not None and whole:
+        c.tmp_stays = "caller"
     try:
         if deadline - time.time() < MIN_CALL_SECS:
             c.no_time = True
             return c
-        borrowed = bool(tmp_borrowers(root, nn, but=caller))
-        if borrowed:
-            c.tmp_stays = "borrowed"
-            if not whole:
-                return c
-        elif caller is not None and whole:
-            c.tmp_stays = "caller"
         _, _, _, notes = _clean_window(root, nn, False, AUTO_CLEAN_GIT_SECS, deadline=deadline, stage=staged,
                                        tmp_only=not whole, keep_tmp=borrowed, auto=True)
         for p, why in notes:
@@ -6350,7 +6410,8 @@ def _kept_line(root: Path, p: object, why: str, parked: Optional[str], going: bo
     return "kept: %s: %s." % (rel, why)
 
 
-def _cleanup_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going: bool = False) -> List[str]:
+def _cleanup_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going: bool = False,
+                   later: bool = False) -> List[str]:
     """The lines for one automatic cleanup (§4.4; the controller's ruling E): `Window 03: removed its scratch
     (1.2 GB) and build output (430 MB).`, naming only the kinds that freed something — nothing at all for a window
     with neither and nothing to say — then one short line for each folder kept by rule and each that could not be
@@ -6359,11 +6420,18 @@ def _cleanup_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going:
     label = "Window %s" % c.nn
     rel_tmp = "worktrees/%s/scratch/%s" % (c.nn, SCRATCH_TMP)
     if c.no_time:
-        if parked is not None:
+        if parked is not None and c.tmp_stays == "borrowed":
+            tail = ("its build output went with the worktree to %s, deleted after %d days; its scratch folder "
+                    "stays where it is" % (parked, SWEPT_TREES_KEEP_DAYS))
+        elif parked is not None:
             tail = "its scratch and build output went with the worktree to %s, deleted after %d days" % (
                 parked, SWEPT_TREES_KEEP_DAYS)
+        elif later:
+            tail = "the next sweep removes it"         # fix round 2 (minor 4): a window no lease names any more
         else:
             tail = "core/lease.sh clean removes them"
+        if c.tmp_stays == "borrowed":
+            tail += "; its temporary folder %s stays: another session is using it" % rel_tmp
         return ["%s: no time was left for its cleanup in this sweep; %s." % (label, tail)]
     done = [(k, n) for k, n in c.freed.items() if n > 0]
     head: Optional[str] = None
@@ -6419,19 +6487,22 @@ def _cleanup_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going:
     return [head] + ["  " + s for s in subs]
 
 
-def _safe_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going: bool = False) -> List[str]:
+def _safe_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going: bool = False,
+                later: bool = False) -> List[str]:
     """_cleanup_lines inside the cleanup's own protection (fix round 1, minor 3): an exception while wording the
     line is a line, never the end of the sweep before its lease files go."""
     try:
-        return _cleanup_lines(root, c, parked=parked, going=going)
+        return _cleanup_lines(root, c, parked=parked, going=going, later=later)
     except Exception as e:
         return ["Window %s: its cleanup ran, but its line could not be written (%s)." % (c.nn, _err_words(e))]
 
 
-def _has_leftovers(root: Path, nn: str) -> bool:
+def _has_leftovers(root: Path, nn: str, deadline: float) -> Optional[bool]:
     """A kept window has something for SCRATCH_STAYS to speak of (fix round 1, minor 2): anything in its scratch
-    folder beyond an empty tmp/, or a folder with a build-output name in its checkouts (searched for at most a
-    second; the config's names, else the defaults). Never raises: a folder that cannot be told counts."""
+    folder beyond an empty tmp/, or a folder with a build-output name in its checkouts (the config's names, else the
+    defaults). Fix round 2 (minor 5): within <deadline>, the automatic path's own — the config read gets min(5 s,
+    the time left) and the search stops there; None ("unknown") when the time ran out before it could tell, and
+    then the kept line makes no claim. Never raises: a folder that cannot be told counts."""
     win = root.resolve() / "worktrees" / nn
     try:
         sd = win / "scratch"
@@ -6439,15 +6510,22 @@ def _has_leftovers(root: Path, nn: str) -> bool:
             return True
     except OSError:
         return True
+    left = min(5.0, deadline - time.time())
+    if left < MIN_CALL_SECS:
+        return None
     try:
-        names = build_output_names(root, timeout=1)
+        names = build_output_names(root, timeout=left)
     except Exception:
         names = list(BUILD_OUTPUT_DEFAULT)
     try:
-        found, _ = _window_build_output(win, names, time.time() + 1)
-        return bool(found)
+        found, unsearched = _window_build_output(win, names, deadline)
     except Exception:
         return True
+    if found:
+        return True
+    if any(why is CLEAN_NOT_REACHED for _, why in unsearched):
+        return None
+    return False
 
 
 def sweep_orphan_scratch_locked(root: Path, leases: Dict[str, dict], deadline: float) -> List[str]:
@@ -6469,7 +6547,7 @@ def sweep_orphan_scratch_locked(root: Path, leases: Dict[str, dict], deadline: f
             if os.path.lexists(str(lease_path(root, nn))) or tmp_borrowers(root, nn):
                 continue
             c = _cleanup_window_locked(root, nn, deadline)
-            lines.extend(_safe_lines(root, c))
+            lines.extend(_safe_lines(root, c, later=True))
             try:
                 os.rmdir(str(d))
             except OSError:
@@ -6603,14 +6681,15 @@ def session_end_sweep(root: Path, sid: Optional[str]) -> Optional[str]:
         return None
     started = time.time()
     by = started + SESSION_END_PRUNE_BY
-    drop_tmp_borrower(root, sid)          # fix round 1 (Important 1): it borrows no window's tmp/ any more
     with lock(root, deadline=time.time() + SESSION_END_LOCK_WAIT, busy="the lease lock stayed busy at session end"):
-        nn, lease = lease_of_session(read_all(root), sid)
-        if nn is None:
-            return None
         if len(registry_live_entries(sid)) > 1:
             # the session is open in another terminal too (claude --resume): that one's hooks still read the lease;
-            # it goes when the last of them ends, or at a start once none is live (review 2026-10-19, finding 2)
+            # it goes when the last of them ends, or at a start once none is live (review 2026-10-19, finding 2).
+            # Fix round 2 (minor 2): so does its borrower record — that terminal's TMPDIR is the same folder
+            return None
+        drop_tmp_borrower(root, sid)      # fix round 1 (Important 1): it borrows no window's tmp/ any more
+        nn, lease = lease_of_session(read_all(root), sid)
+        if nn is None:
             return None
         if not (lease or {}).get("released"):
             _cleanup_window_locked(root, nn, by, whole=False)
