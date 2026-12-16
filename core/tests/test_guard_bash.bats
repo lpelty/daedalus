@@ -115,6 +115,24 @@ allowed() { [ -z "$output" ]; }
   done
 }
 
+@test "PROP-049: the two unprompted lease commands must be this home's own script, run from the home" {
+  HOMEP='This command runs without a prompt, so it must be run from the Daedalus home, as its own core/lease.sh.'
+  mkdir -p "$BATS_TEST_TMPDIR/other/core"; cp "$DAEDALUS_HOME/core/lease.sh" "$BATS_TEST_TMPDIR/other/core/"
+  for c in 'cd /tmp && core/lease.sh clean' 'cd "$D" && core/lease.sh clean' "$BATS_TEST_TMPDIR/other/core/lease.sh clean" \
+           "cd $BATS_TEST_TMPDIR/other && core/lease.sh release 03" "cd $BATS_TEST_TMPDIR/other && bash core/lease.sh clean" \
+           'lease.sh clean' "bash -c 'cd /tmp && core/lease.sh clean'"; do
+    run guard "$c"; denied || { echo "allowed: $c"; return 1; }
+    case "$output" in *"$HOMEP"*) : ;; *) echo "$c: $output"; return 1 ;; esac
+  done
+  run guard 'core/lease.sh clean' "$T"; denied
+  run guard '$X/core/lease.sh clean'; denied          # a word the shell fills in: refused by the earlier rule's sentence
+  for c in 'core/lease.sh clean' 'core/lease.sh release 03' "cd $DAEDALUS_HOME && core/lease.sh clean" \
+           "$DAEDALUS_HOME/core/lease.sh clean --dry-run" 'bash core/lease.sh clean' 'cd /tmp && core/lease.sh list' \
+           "cd $T && ../../core/lease.sh clean"; do
+    run guard "$c"; allowed || { echo "denied: $c: $output"; return 1; }
+  done
+}
+
 @test "writes to protected paths denied, including bash -c; target's same-named file allowed; reads allowed" {
   run guard 'sed -i "" s/a/b/ core/lib.sh'; denied
   run guard 'echo x > CLAUDE.md'; denied

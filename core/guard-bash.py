@@ -307,6 +307,10 @@ DELETE_NUMBER = "Name the window by its number (core/lease.sh release 02 --remov
 # -c string included. Plain, with any arguments, they stay allowed; every other verb is untouched.
 UNPROMPTED_LEASE_VERBS = ("clean", "release")
 LEASE_PLAIN = "This command runs without a prompt, so it must be run plain, with no variable set in front of it."
+# The same ruling, second half: `cd /elsewhere && core/lease.sh clean` matches the allow rule and runs another tree's
+# script. The core/lease.sh these two verbs name must resolve to this home's own, from the directory the guard
+# tracks through `cd`; a directory or a word the guard cannot know is refused, as it is for git.
+LEASE_HOME = "This command runs without a prompt, so it must be run from the Daedalus home, as its own core/lease.sh."
 # git options that take their value as the next word (git.c handle_options).
 GIT_VALUE_OPTS = {"-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
 # bash/sh options that take their value as the next word: `bash -o errexit -c '…'`.
@@ -2925,6 +2929,25 @@ def lease_env_set(raw: List[str], exported: bool) -> Optional[str]:
     return LEASE_PLAIN if exported or sets_variable(raw, seg, j) else None
 
 
+def lease_script_elsewhere(raw: List[str], here: Path, g: G, cmd: str) -> Optional[str]:
+    """LEASE_HOME when the segment runs `lease.sh clean` or `lease.sh release` (found as lease_env_set finds it)
+    and that word is not this home's core/lease.sh: resolved against <here>, the directory check_command tracks;
+    refused when <here> is unknown for a relative word, when the word is one the shell fills in, and when a bare
+    `lease.sh` would be looked up on PATH. None otherwise."""
+    seg = unwrap(raw)
+    if not seg:
+        return None
+    j = exec_index(seg, LEASE_HEADS)
+    word = seg[j]
+    if os.path.basename(word) != "lease.sh" or seg[j + 1:j + 2] not in ([v] for v in UNPROMPTED_LEASE_VERBS):
+        return None
+    w = expanded(word, cmd)
+    if unresolved(w) or (j == 0 and "/" not in w) or (not os.path.isabs(w) and here == UNKNOWN_CWD):
+        return LEASE_HOME
+    own = os.path.realpath(str(g.root / "core" / "lease.sh"))
+    return None if os.path.realpath(str(resolve(here, w))) == own else LEASE_HOME
+
+
 def sets_variable(raw: List[str], seg: List[str], j: int) -> bool:
     """Whether the words before seg[j] — the prefix unwrap took off <raw>, then seg's own up to j — set a variable
     for the command at seg[j]: a VAR=value word (prefix_env's, env's included) or env with an option."""
@@ -3055,7 +3078,7 @@ def check_segment(raw: List[str], piped: List[str], bodies: List[str], cmd: str,
     reason = check_lease_release(seg, g)                     # design 2026-10-15: the delete's early refusal
     if reason:
         return reason, [], here, branch_created
-    reason = lease_env_set(raw, exported)                   # v0.13.3: the unprompted lease verbs run plain
+    reason = lease_env_set(raw, exported) or lease_script_elsewhere(raw, here, g, cmd)   # v0.13.3: plain, this home's
     if reason:
         return reason, [], here, branch_created
     if seg[0] == "builtin" and len(seg) > 1 and seg[1] in ("cd", "pushd", "popd"):
