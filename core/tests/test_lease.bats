@@ -3950,7 +3950,10 @@ PYL() { python3 - "$DAEDALUS_HOME" "$@"; }
   stale_lease 01
   run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   [ "$output" = "removed the lease of window 01 (stale); kept its worktree and branch — kept lease/01: 1 commit not on main; its scratch and build output stay with it" ] || { echo "$output"; return 1; }
-  [ -f "$S/copy/big" ] && [ -f "$S/tmp/t/f" ] && [ -f "$W/.build/x/o" ] && [ -f "$W/sub/__pycache__/m.pyc" ]
+  [ -f "$S/copy/big" ] || { echo "the kept window lost its scratch or build output"; return 1; }
+  [ -f "$S/tmp/t/f" ] || { echo "the kept window lost its scratch or build output"; return 1; }
+  [ -f "$W/.build/x/o" ] || { echo "the kept window lost its scratch or build output"; return 1; }
+  [ -f "$W/sub/__pycache__/m.pyc" ] || { echo "the kept window lost its scratch or build output"; return 1; }
   no_quarantine
 }
 
@@ -3968,18 +3971,24 @@ print(L.session_end_sweep(Path(sys.argv[1]), "sA"))
 PY
   [ "$status" -eq 0 ] && [ "$output" = $'noted 01 temporary files True\nNone' ] || { echo "$output / $stderr"; return 1; }
   [ -d "$S/tmp" ] && [ -z "$(ls -A "$S/tmp")" ] || { ls -A "$S/tmp"; return 1; }
-  [ -f "$S/copy/big" ] && [ -f "$W/.build/x/o" ] && [ -f "$W/sub/__pycache__/m.pyc" ] && [ -f "$DAEDALUS_HOME/state/leases/01.json" ]
+  [ -f "$S/copy/big" ] || { echo "the session end touched more than tmp/"; return 1; }
+  [ -f "$W/.build/x/o" ] || { echo "the session end touched more than tmp/"; return 1; }
+  [ -f "$W/sub/__pycache__/m.pyc" ] || { echo "the session end touched more than tmp/"; return 1; }
+  [ -f "$DAEDALUS_HOME/state/leases/01.json" ] || { echo "the unreleased lease went"; return 1; }
   no_quarantine
   # the hook itself: silent, exit 0, the same result
   mkdir -p "$S/tmp/again"; printf 'x\n' > "$S/tmp/again/f"
   run --separate-stderr bash -c 'printf "%s" "$1" | python3 "$DAEDALUS_HOME/core/leaselib.py" session-end' _ '{"session_id":"sA","reason":"prompt_input_exit"}'
   [ "$status" -eq 0 ] && [ -z "$output" ] && [ -z "$stderr" ] || { echo "$status: $output / $stderr"; return 1; }
-  [ -z "$(ls -A "$S/tmp")" ] && [ -f "$S/copy/big" ]; no_quarantine
+  [ -z "$(ls -A "$S/tmp")" ] || { echo "the hook did not empty tmp/"; return 1; }
+  [ -f "$S/copy/big" ] || { echo "the hook touched the rest of the scratch"; return 1; }
+  no_quarantine
   # the session open in another terminal too: that one's TMPDIR is the same folder — nothing is emptied
   pb="$(live_pid)"; registry_entry "$pb" sA interactive cli daedalus-01
   mkdir -p "$S/tmp/busy"
   run --separate-stderr bash -c 'printf "%s" "$1" | python3 "$DAEDALUS_HOME/core/leaselib.py" session-end' _ '{"session_id":"sA","reason":"prompt_input_exit"}'
-  [ "$status" -eq 0 ] && [ -d "$S/tmp/busy" ]
+  [ "$status" -eq 0 ] || { echo "the hook failed"; return 1; }
+  [ -d "$S/tmp/busy" ] || { echo "tmp/ was emptied under the same session open in another terminal"; return 1; }
 }
 
 @test "a scratch folder renamed away at session end is deleted by the next sweep, not kept 7 days" {
@@ -4030,7 +4039,11 @@ L.remove_swept_trees_locked = killed
 L.sweep(Path(sys.argv[1]))
 PY
   [ "$status" -eq 3 ] || { echo "$status: $output / $stderr"; return 1; }
-  [ ! -e "$S" ] && [ ! -e "$W/.build" ] && [ ! -e "$W/sub/__pycache__" ] && [ -f "$W/a.txt" ] && [ -f "$DAEDALUS_HOME/state/leases/01.json" ]
+  [ ! -e "$S" ] || { echo "the cut-off sweep had not cleaned first"; return 1; }
+  [ ! -e "$W/.build" ] || { echo "the cut-off sweep had not cleaned first"; return 1; }
+  [ ! -e "$W/sub/__pycache__" ] || { echo "the cut-off sweep had not cleaned first"; return 1; }
+  [ -f "$W/a.txt" ] || { echo "the cut-off sweep went past the cleanup"; return 1; }
+  [ -f "$DAEDALUS_HOME/state/leases/01.json" ] || { echo "the cut-off sweep went past the cleanup"; return 1; }
   run --separate-stderr PYL "$BATS_TEST_TMPDIR/noted" <<'PY'
 import sys
 from pathlib import Path
@@ -4204,7 +4217,8 @@ worktrees/03/thing/.build (it is a git repository of its own, not build output) 
   case "$output" in *"refused: $W/.build: it holds a .git that is not a file or a folder (.git). Nothing was deleted for it."*"refused: $W/sub/__pycache__: it holds a .git that is not a file or a folder (.git). Nothing was deleted for it."*) : ;; *) echo "$output"; return 1 ;; esac
   within 20 CA
   case "$output" in *"kept: $W/.build: it holds a .git that is not a file or a folder (.git)."*"kept: $W/sub/__pycache__: it holds a .git that is not a file or a folder (.git)."*) : ;; *) echo "$output"; return 1 ;; esac
-  [ -p "$W/.build/.git" ] && [ -L "$W/sub/__pycache__/.git" ]
+  [ -p "$W/.build/.git" ] || { echo "an odd .git was touched"; return 1; }
+  [ -L "$W/sub/__pycache__/.git" ] || { echo "an odd .git was touched"; return 1; }
   # below the top, a .git file that cannot be read could not be cleaned, with its reason
   mkdir -p "$W/out/.build/dep"; printf 'gitdir: x\n' > "$W/out/.build/dep/.git"; chmod 000 "$W/out/.build/dep/.git"
   run CA --dry-run "$W/out/.build"
@@ -4222,7 +4236,8 @@ worktrees/03/thing/.build (it is a git repository of its own, not build output) 
   [ -d "$DAEDALUS_HOME/worktrees/02/thing" ]
   run LS release 03 --remove --force --operator-said "yes"
   [ "$status" -eq 0 ] && [ "$output" = "Window 03 released; its worktree and branch are deleted." ] || { echo "$output"; return 1; }
-  [ ! -e "$DAEDALUS_HOME/worktrees/03" ]; ! git -C "$T" rev-parse --verify -q lease/03 >/dev/null
+  [ ! -e "$DAEDALUS_HOME/worktrees/03" ] || { echo "the window's folder stayed"; return 1; }
+  if git -C "$T" rev-parse --verify -q lease/03 >/dev/null; then echo "lease/03 stayed"; return 1; fi
 }
 
 @test "ruling C: release --remove takes the window's scratch folder with its work, and says what its scratch and build output were" {
