@@ -1572,6 +1572,24 @@ def _purge(path: Path) -> Tuple[int, bool]:
     """Delete <path> (a folder renamed aside): (the bytes that really went, whether it is gone). What a failed delete
     left is finished, and counted, by a later run (fix round 2, finding 5)."""
     size = _bytes_under(path)
+    # v0.13.3 final review, wave 2 (item 6): rmtree took the folder in directory order, so a delete cut off part-way
+    # could take .updated first; the leftover then failed the mark check forever and repeated an untrue line.
+    # Everything else goes first, the mark last, then the folder: a cut-off leftover always carries its mark.
+    try:
+        names = os.listdir(str(path))
+    except OSError:
+        names = []
+    for n in names:
+        if n == BACKUP_DONE:
+            continue
+        p = path / n
+        if os.path.isdir(str(p)) and not os.path.islink(str(p)):
+            shutil.rmtree(str(p), ignore_errors=True)
+        else:
+            try:
+                os.unlink(str(p))
+            except OSError:
+                pass
     shutil.rmtree(str(path), ignore_errors=True)
     if os.path.lexists(str(path)):
         return size - _bytes_under(path), False

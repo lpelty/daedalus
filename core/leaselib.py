@@ -4425,11 +4425,18 @@ def clear_swept_trees_locked(root: Path, nn: str, lease: dict, timeout: int = 20
                              or scratch_worktree_recorded(root, nn, list(lease.get("trunks") or {})))
     if c is not None and checkout:
         c.scratch_stays = True
+    scratch_had: Optional[bool] = None            # wave 2 (item 5): what was there, read before it is parked
+    if c is not None:
+        try:
+            sd = root / "worktrees" / nn / "scratch"
+            scratch_had = _lstat(sd) is not None and not _scratch_is_empty(sd)
+        except OSError:
+            scratch_had = None
     entry, failed = remove_swept_trees_locked(root, nn, lease, timeout=timeout, keep_scratch=borrowed or checkout)
     if c is not None and said is not None:
         said.extend(_safe_lines(root, c, parked=entry))
     if c is not None and entry:
-        note_parked(root, c, entry, by)
+        note_parked(root, c, entry, by, scratch_had=scratch_had)
     if failed is None:
         return "removed", [entry]
     if entry:
@@ -4598,7 +4605,10 @@ NEEDS_SAID = ""                                  # the reason's own words say wh
 NEEDS_GIT = "it stays until git can read that checkout (git status there says why)"
 NEEDS_READABLE = "make it readable, or remove it by hand"
 NEEDS_GITFILE = "look at that .git file, then remove the folder by hand"
-NEEDS_NEXT_SWEEP = "the next sweep finishes it"
+# v0.13.3 final review, wave 2 (item 7): lines said "the next sweep" finishes what a cleanup left, but nothing runs a
+# sweep by itself: a later terminal start does, 2 seconds at a time, or a sweep someone types
+FINISHED_LATER = "a later terminal start (2 seconds at a time) or a typed `core/lease.sh sweep`"
+NEEDS_NEXT_SWEEP = FINISHED_LATER + " finishes it"
 
 CLEAN_TRACKED = _Why("git tracks files in it; that is work, not build output", CLEAN_NOT_CANDIDATE)
 CLEAN_OWN_REPO = _Why("it is a git repository of its own, not build output", CLEAN_KEPT_BY_RULE)
@@ -6565,12 +6575,12 @@ def pending_cleanups(root: Path) -> Tuple[List[str], List[str]]:
             if k == KIND_PARKED:
                 where, what = e.get("parked"), e.get("what")
                 if key not in _NOTED_HERE and isinstance(w, str) and valid_id(w) and isinstance(where, str) and where and \
-                        what in ("scratch", "build output", "scratch and build output"):
-                    both = " and " in what
-                    parked.append("Window %s's %s went with its worktree to %s: its cleanup had no time to remove "
-                                  "%s first; %s deleted after %d days." % (w, what, where, "them" if both else "it",
-                                                                          "they are" if both else "it is",
-                                                                          SWEPT_TREES_KEEP_DAYS))
+                        isinstance(what, str) and 0 < len(what) < 300:
+                    many = " and " in what or what.startswith("any ")
+                    parked.append("Window %s: %s went with its worktree to %s, because its cleanup had no time to "
+                                  "remove %s first; %s deleted with it after %d days."
+                                  % (w, what, where, "them" if many else "it", "they are" if many else "it is",
+                                     SWEPT_TREES_KEEP_DAYS))
                 continue
             if not (isinstance(w, str) and w and isinstance(k, str) and k) or isinstance(n, bool) \
                     or not isinstance(n, int) or n <= 0 or key in _NOTED_HERE:
@@ -7088,34 +7098,43 @@ def _cleanup_window_locked(root: Path, nn: str, deadline: float, whole: bool = T
     return c
 
 
-def _parked_what(root: Path, c: _Cleanup) -> Optional[str]:
-    """What of window c.nn's scratch and build output went into its parked tree because the cleanup was cut short:
-    "scratch and build output", "scratch", "build output", or None when nothing did. A scratch folder left where it
-    is (another session's temporary folder, or a checkout in it) was not parked."""
+def _parked_what(root: Path, c: _Cleanup, scratch_had: Optional[bool]) -> Optional[str]:
+    """What of window c.nn's scratch and build output went into its parked tree because the cleanup was cut short, in
+    words, or None when nothing did. Wave 2 (item 5): only what the window had — <scratch_had>, read before the
+    tree was parked: True when its scratch folder held more than an empty tmp/, False when it held nothing, None when
+    that could not be read ("what was in its scratch folder, if anything"). Build output nobody had time to look
+    for is "any build output in its checkouts"; one found and not reached is "its build output". A scratch folder
+    left where it is (another session's temporary folder, or a checkout in it) was not parked."""
     stays = c.tmp_stays == "borrowed" or c.scratch_stays
+    scratch = build = None
     if c.no_time:
-        return "build output" if stays else "scratch and build output"
-    kinds = set()
-    for p, why in c.failed:
-        if why is CLEAN_BUILD_NOT_REACHED:
-            kinds.add(KIND_BUILD)
-        elif why is CLEAN_NOT_REACHED:
-            in_scratch = _in_scratch(_rel_home(root, p))
-            if not (in_scratch and stays):
-                kinds.add(KIND_SCRATCH if in_scratch else KIND_BUILD)
-    if not kinds:
-        return None
-    return "scratch and build output" if len(kinds) == 2 else kinds.pop()
+        if not stays:
+            scratch = {True: "its scratch", False: None}.get(scratch_had, "what was in its scratch folder, if anything") \
+                if scratch_had is not None else "what was in its scratch folder, if anything"
+        build = "any build output in its checkouts"
+    else:
+        for p, why in c.failed:
+            if why is CLEAN_BUILD_NOT_REACHED:
+                build = "any build output in its checkouts"
+            elif why is CLEAN_NOT_REACHED:
+                if _in_scratch(_rel_home(root, p)):
+                    if not stays:
+                        scratch = "its scratch"
+                elif build is None:
+                    build = "its build output"
+    parts = [x for x in (scratch, build) if x]
+    return " and ".join(parts) if parts else None
 
 
-def note_parked(root: Path, c: _Cleanup, parked: str, deadline: Optional[float] = None) -> None:
+def note_parked(root: Path, c: _Cleanup, parked: str, deadline: Optional[float] = None,
+                scratch_had: Optional[bool] = None) -> None:
     """v0.13.3 final review (minor 8): a cleanup cut short before the window's worktree was parked — at a session's
     end above all, whose 3 s print nothing a person reads — left its scratch or build output in the parked tree for
     SWEPT_TREES_KEEP_DAYS with no line and no record. It is recorded (kind KIND_PARKED, the entry it went to in
     "parked", what went in "what"), and the next session start says it in a full sentence (pending_cleanups).
     Within <deadline>: the lock is tried, never waited past it, and the entry written anyway. Never raises."""
     try:
-        what = _parked_what(root, c)
+        what = _parked_what(root, c, scratch_had)
         if what is None:
             return
         entry = {"at": now_stamp(), "window": str(c.nn), "kind": KIND_PARKED, "bytes": 0, "seen": False,
@@ -7201,7 +7220,7 @@ def _cleanup_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going:
             tail = "its scratch and build output went with the worktree to %s, deleted after %d days" % (
                 parked, SWEPT_TREES_KEEP_DAYS)
         elif later:
-            tail = "the next sweep removes it"         # fix round 2 (minor 4): a window no lease names any more
+            tail = "a typed `core/lease.sh sweep` removes it"   # minor 4; wave 2: no start cleans a lease-less window
         else:
             tail = "core/lease.sh clean removes them"
         if c.tmp_stays == "borrowed":
@@ -7211,9 +7230,9 @@ def _cleanup_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going:
     head: Optional[str] = None
     if done:
         head = "%s: removed its %s" % (label, " and ".join("%s (%s)" % (k, size_words(n)) for k, n in done))
-        head += "; the time for it ran out, and the next sweep deletes the rest." if c.cut else "."
+        head += ("; the time for it ran out, and %s deletes the rest." % FINISHED_LATER) if c.cut else "."
     elif c.cut:
-        head = "%s: the time for its cleanup ran out; the next sweep deletes what was set aside." % label
+        head = "%s: the time for its cleanup ran out; %s deletes what was set aside." % (label, FINISHED_LATER)
     subs: List[str] = []
     if c.tmp_stays == "borrowed":
         subs.append("its temporary folder %s stays: another session is using it; the first sweep after that "
@@ -7243,14 +7262,15 @@ def _cleanup_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going:
         for p, why in e.kept:
             if why == KEPT_FOREIGN:
                 subs.append("could not remove all of %s: %s is a disk or volume mounted inside it; unmount it "
-                            "(umount -f %s), and the next sweep deletes what is left." % (_rel_home(root, was),
-                                                                                         _rel_home(root, p), p))
+                            "(umount -f %s), and %s deletes what is left." % (_rel_home(root, was),
+                                                                                         _rel_home(root, p), p,
+                                                                                         FINISHED_LATER))
             else:
                 subs.append("could not remove all of %s: %s is %s; remove it by hand." % (_rel_home(root, was),
                                                                                          _rel_home(root, p), why))
         for p, err in e.stuck:
-            subs.append("could not remove all of %s (%s); what is left is in %s, and the next sweep tries again."
-                        % (_rel_home(root, was), err, _rel_home(root, p)))
+            subs.append("could not remove all of %s (%s); what is left is in %s, and %s tries again."
+                        % (_rel_home(root, was), err, _rel_home(root, p), FINISHED_LATER))
     if c.error is not None:
         if parked is not None:
             tail = "what is left went with the worktree to %s, deleted after %d days" % (parked, SWEPT_TREES_KEEP_DAYS)
@@ -7369,21 +7389,22 @@ def finish_leftover_cleanups(root: Path, deadline: float, deleting: Optional["_D
             for p, why in e.kept:
                 if why == KEPT_FOREIGN:
                     lines.append("An interrupted cleanup left %s, a disk or volume mounted inside the folder being "
-                                 "deleted; unmount it (umount -f %s), and the next sweep deletes it."
-                                 % (_rel_home(root, p), p))
+                                 "deleted; unmount it (umount -f %s), and %s deletes it."
+                                 % (_rel_home(root, p), p, FINISHED_LATER))
                 else:
                     lines.append("An interrupted cleanup left %s (%s); remove it by hand." % (_rel_home(root, p), why))
             for p, err in e.stuck:
-                lines.append("An interrupted cleanup could not delete %s (%s); the next sweep tries again."
-                             % (_rel_home(root, p), err))
+                lines.append("An interrupted cleanup could not delete %s (%s); %s tries again."
+                             % (_rel_home(root, p), err, FINISHED_LATER))
         except Exception as e:    # ruling B
-            lines.append("An interrupted cleanup in %s could not be finished (%s); the next sweep tries again."
-                         % (_rel_home(root, q), _err_words(e)))
+            lines.append("An interrupted cleanup in %s could not be finished (%s); %s tries again."
+                         % (_rel_home(root, q), _err_words(e), FINISHED_LATER))
     if cut and freed > 0:
-        lines.insert(0, "Continued an interrupted cleanup (%s); the time ran out, and the next sweep finishes it."
-                     % size_words(freed))
+        lines.insert(0, "Continued an interrupted cleanup (%s); the time ran out, and %s finishes it."
+                     % (size_words(freed), FINISHED_LATER))
     elif cut:
-        lines.insert(0, "An interrupted cleanup is still waiting; the time ran out, and the next sweep finishes it.")
+        lines.insert(0, "An interrupted cleanup is still waiting; the time ran out, and %s finishes it."
+                     % FINISHED_LATER)
     elif freed > 0:
         lines.insert(0, "Finished an interrupted cleanup (%s)." % size_words(freed))
     return lines

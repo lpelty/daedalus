@@ -4102,7 +4102,7 @@ L.purge_quarantine = first_only
 print("\n".join(L.sweep(Path(sys.argv[1]))))
 PY
   [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
-  printf '%s\n' "$output" | grep -qxF "Window 01: removed its scratch (2.0 MB); the time for it ran out, and the next sweep deletes the rest." || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "Window 01: removed its scratch (2.0 MB); the time for it ran out, and a later terminal start (2 seconds at a time) or a typed \`core/lease.sh sweep\` deletes the rest." || { echo "$output"; return 1; }
   nothing_named 01
   run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   [ "$output" = "Finished an interrupted cleanup (1.1 MB)." ] || { echo "$output"; return 1; }
@@ -4184,7 +4184,7 @@ could not remove worktrees/03/thing/.build (a folder inside it is on another dis
 could not remove worktrees/03/thing/.build (git could not say whether it tracks anything here); it stays until git can read that checkout (git status there says why).
 could not remove worktrees/03/thing/.build (its .git file dep/.git names no git folder (no gitdir: line git can use)); look at that .git file, then remove the folder by hand.
 could not remove worktrees/03/thing/.build (worktrees/03/scratch is a git checkout, not a scratch folder); move that checkout out of the scratch folder.
-could not remove worktrees/03/thing/.build (its delete stopped (x); what is left is in q); the next sweep finishes it.
+could not remove worktrees/03/thing/.build (its delete stopped (x); what is left is in q); a later terminal start (2 seconds at a time) or a typed \`core/lease.sh sweep\` finishes it.
 could not remove worktrees/03/thing/.build (it is nested too deeply to check (more than 200 levels)); it went with the worktree to state/swept-trees/03-x, deleted after 7 days.
 worktrees/03/thing/.build (it changed between the check and the delete) is deleted with the worktree.
 could not remove worktrees/03/scratch/m (it changed between the check and the delete); core/lease.sh clean removes it.
@@ -4631,7 +4631,7 @@ L.SWEEP_CLEAN_CEILING_SECS = 0
 print("\n".join(L.sweep(Path(sys.argv[1]))))
 PY
   [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
-  [ "$output" = "Window 05: no time was left for its cleanup in this sweep; the next sweep removes it." ] || { echo "$output"; return 1; }
+  [ "$output" = "Window 05: no time was left for its cleanup in this sweep; a typed \`core/lease.sh sweep\` removes it." ] || { echo "$output"; return 1; }
   [ -f "$DAEDALUS_HOME/worktrees/05/scratch/copy/f" ] || { echo "it was removed with no time"; return 1; }
 }
 
@@ -5040,7 +5040,9 @@ PY
   printf '%s\n' "$output" | grep -qxF "deleting capped" || { echo "$output"; return 1; }
   printf '%s\n' "$output" | grep -qxF "took short" || { echo "$output"; return 1; }
   case "$output" in *"Swept window 01: it was released and its session has ended"*) : ;; *) echo "$output"; return 1 ;; esac
-  case "$output" in *"the next sweep"*) : ;; *) echo "no line says the rest is left for the next sweep: $output"; return 1 ;; esac
+  # wave 2 (item 7): nothing runs a sweep by itself — the line names what does finish it
+  case "$output" in *"Window 01: removed its scratch ("*"); the time for it ran out, and a later terminal start (2 seconds at a time) or a typed \`core/lease.sh sweep\` deletes the rest."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"the next sweep"*) echo "a line still promises a sweep nothing runs: $output"; return 1 ;; esac
   # the scratch was moved aside, not left in the window
   [ ! -e "$S/copy" ] || { echo "the scratch was not moved aside"; return 1; }
   ls -A "$DAEDALUS_HOME/state" | grep -q '^\.cleaning-' || { echo "nothing was left for the sweep: the cap did not bite"; return 1; }
@@ -5239,7 +5241,7 @@ PY
   [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
   [ "${lines[0]}" = 01 ] || { echo "$output"; return 1; }
   [ ! -e "$W" ] || { echo "the worktree was not parked"; return 1; }
-  case "${lines[1]}" in "Window 01's scratch and build output went with its worktree to state/swept-trees/01-"*": its cleanup had no time to remove them first; they are deleted after 7 days.") : ;; *) echo "$output"; return 1 ;; esac
+  case "${lines[1]}" in "Window 01: its scratch and any build output in its checkouts went with its worktree to state/swept-trees/01-"*", because its cleanup had no time to remove them first; they are deleted with it after 7 days.") : ;; *) echo "$output"; return 1 ;; esac
 }
 
 # --- v0.13.3 final review, wave 2: git's own record decides whether a checkout in scratch is kept ------------------
@@ -5327,4 +5329,30 @@ outside_kept() {
   [ "$status" -eq 1 ] || { echo "$output"; return 1; }
   case "$output" in *"refused: $S/lwwt: whose checkout it is cannot be told: target/lw's git folder could not be read"*) : ;; *) echo "$output"; return 1 ;; esac
   outside_kept || return 1
+}
+
+@test "wave 2 (item 5): a parked record says only what the window had — an empty scratch folder is not named" {
+  ignore_build
+  LS create >/dev/null
+  CLAUDE_CODE_SESSION_ID=sA LS claim 01 >/dev/null; CLAUDE_CODE_SESSION_ID=sA LS release 01 >/dev/null
+  mkdir -p "$DAEDALUS_HOME/worktrees/01/scratch/tmp"           # an empty tmp/ is nothing
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+L.SESSION_END_PRUNE_BY = 0
+print(L.session_end_sweep(Path(sys.argv[1]), "sA"))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+print("\n".join(L.pending_cleanups(Path(sys.argv[1]))[0]))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  case "$output" in *"scratch"*) echo "an empty scratch folder was said to have gone: $output"; return 1 ;; esac
+  case "$output" in "Window 01: any build output in its checkouts went with its worktree to state/swept-trees/01-"*) : ;; *) echo "$output"; return 1 ;; esac
 }

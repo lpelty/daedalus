@@ -1550,3 +1550,24 @@ PY
   [ -f "$H/state/update-backups/.removing-20250102T000000Z/CLAUDE.md" ] || { echo "a leftover with no mark went"; return 1; }
   [ "${lines[0]}" = "The update backup in state/update-backups/.removing-20250102T000000Z/ was left: it carries no .updated mark, so nothing shows its update finished; remove it by hand if it is not needed." ] || { echo "$output"; return 1; }
 }
+
+@test "wave 2 (item 6): a backup folder is deleted with its .updated mark last, so a delete cut off part-way leaves a leftover the next update can finish" {
+  fake_backup 20250101T000000Z file
+  d="$H/state/update-backups/20250101T000000Z"
+  mkdir -p "$d/a/b"; printf 'x\n' > "$d/a/b/c"; printf 'y\n' > "$d/zz.txt"; printf 'w\n' > "$d/AA.txt"
+  run python3 - "$REPO/core" "$d" <<'PY'
+import os, shutil, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import update as u
+order = []
+real_unlink, real_rmdir = os.unlink, os.rmdir
+def unlink(p, *a, **k):
+    order.append(os.path.basename(str(p))); return real_unlink(p, *a, **k)
+os.unlink = unlink
+freed, gone = u._purge(Path(sys.argv[2]))
+print(gone, order[-1] if order else None)
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = "True .updated" ] || { echo "the mark was not the last file deleted: $output"; return 1; }
+}
