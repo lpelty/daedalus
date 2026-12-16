@@ -15,7 +15,7 @@ core/status.py --json (2 s at most) and print one line per configured service, â
 service left out, or `services: couldn't check` when the check fails or is slow; hold the screen start.pause seconds
 (config.yaml, default 1.5, 0 skips); then exec claude with the arguments after `--`, so Claude Code owns the terminal
 and this process. --window NN sets DAEDALUS_LEASE=NN for it: the session binds window NN at start; and TMPDIR to
-worktrees/NN/scratch/tmp, made when missing (v0.13.3).
+worktrees/NN/scratch/tmp, made when missing, and GIT_CEILING_DIRECTORIES to worktrees/NN/scratch (v0.13.3).
 
 It starts, stops and fixes nothing: a down service is shown and never blocks the start. Standard library only.
 """
@@ -122,11 +122,17 @@ def main(argv: List[str]) -> int:
         env["DAEDALUS_LEASE"] = "%02d" % int(window)
         # v0.13.3 (PROP-049, field report 2026-12-15): tools that ask the system for a temporary place wrote under
         # /tmp, where nothing removed it. The session's TMPDIR is its window's scratch tmp/, made here when missing
-        # (the cleaner empties the scratch folder, tmp/ with it). With no --window, TMPDIR is left as it is.
+        # (the cleaner empties it and keeps it). With no --window, TMPDIR is left as it is.
+        # GIT_CEILING_DIRECTORIES (the rulings on task 2's review): scratch/ is inside the home's own work tree,
+        # ignored but inside, so git started from a temporary folder there found the home's repository; the ceiling
+        # stops git at the scratch folder. Appended to an operator's own value, never replacing it.
         import leaselib
         tmp = leaselib.ensure_scratch(home, env["DAEDALUS_LEASE"])
         if tmp is not None:
             env["TMPDIR"] = str(tmp)
+            ceiling = str(leaselib.scratch_dir(home, env["DAEDALUS_LEASE"]))
+            env["GIT_CEILING_DIRECTORIES"] = (env["GIT_CEILING_DIRECTORIES"] + os.pathsep + ceiling
+                                              if env.get("GIT_CEILING_DIRECTORIES") else ceiling)
         else:
             sys.stderr.write("daedalus: window %s's scratch folder (%s) could not be made as a plain folder; the "
                              "session's temporary files go to the usual place.\n"

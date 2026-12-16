@@ -211,6 +211,28 @@ PY
   [ "$(lease_json 02 session_id)" = "sH" ]; [ "$(lease_json 03 session_id)" = "sJ" ]
 }
 
+@test "a bind refused under daedalus start --window 02 names the scratch folder its TMPDIR is in, window 02's, numbered elsewhere or not" {
+  bash "$DAEDALUS_HOME/core/lease.sh" create >/dev/null; bash "$DAEDALUS_HOME/core/lease.sh" create >/dev/null
+  pid="$(live_pid)"; registry_entry "$pid" sH interactive cli daedalus-02
+  run env DAEDALUS_LEASE=02 bash -c "$(declare -f start); start sH startup"; [ "$(lease_json 02 session_id)" = "sH" ]
+  python3 "$DAEDALUS_HOME/core/leaselib.py" _test-write 02 "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["pid"]='"$pid"'; d["proc_started"]=json.load(open(sys.argv[2]))["startedAt"]; d["peer_name"]="daedalus-02"; print(json.dumps(d))' "$DAEDALUS_HOME/state/leases/02.json" "$BATS_TEST_TMPDIR/sessions/$pid.json")"
+  S2="$DAEDALUS_HOME/worktrees/02/scratch"
+  # headless: refused, no window at all
+  run env DAEDALUS_LEASE=02 TMPDIR="$S2/tmp" bash -c "$(declare -f start); start sQ startup"
+  case "$output" in *"ignored: window 02 is held by a live session"*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"Scratch for this window: $S2 ("*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"Scratch for this window: $DAEDALUS_HOME/.claude/scratch"*) echo "$output"; return 1 ;; esac
+  # interactive: refused, numbered 03 — its temporary files still land in 02's scratch, and that is the one named
+  p2="$(live_pid)"; registry_entry "$p2" sJ interactive cli daedalus-03
+  run env DAEDALUS_LEASE=02 TMPDIR="$S2/tmp" bash -c "$(declare -f start); start sJ startup"
+  [ "$(lease_json 03 session_id)" = "sJ" ]
+  case "$output" in *"Scratch for this window: $S2 ("*) : ;; *) echo "$output"; return 1 ;; esac
+  # without that TMPDIR (not started by daedalus start --window 02) it is told its own window's
+  p3="$(live_pid)"; registry_entry "$p3" sK interactive cli daedalus-04
+  run env DAEDALUS_LEASE=02 bash -c "$(declare -f start); start sK startup"
+  case "$output" in *"Scratch for this window: $DAEDALUS_HOME/worktrees/04/scratch ("*) : ;; *) echo "$output"; return 1 ;; esac
+}
+
 @test "a headless session (entrypoint sdk-cli, and separately kind bg) never auto-numbers or first-ups: state/leases stays empty and the unleased nag is injected; with DAEDALUS_LEASE=02 it binds 02 and nothing else" {
   # live pids: a dead pid is filtered out before kind/entrypoint are read, which would pass this test for the wrong reason
   pp="$(live_pid)"; registry_entry "$pp" sP interactive sdk-cli; run start sP startup

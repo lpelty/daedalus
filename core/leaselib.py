@@ -4523,8 +4523,8 @@ def scratch_dir(root: Path, nn: Optional[str]) -> Path:
 # v0.13.3 (PROP-049, field report 2026-12-15): sessions had nowhere of their own for throwaway work, so copies and
 # trial builds went under /tmp by a typed path or beside the worktree, and nothing removed them. Each window's
 # scratch folder and its tmp/ are made when the window's worktree is cut, at session start, and by `daedalus start
-# --window NN`, which points TMPDIR at tmp/. The cleaner empties the scratch folder, tmp/ with it, so every one of
-# those makes tmp/ again when it is missing. Plain folders only: the cleaner refuses a scratch folder that is a
+# --window NN`, which points TMPDIR at tmp/. The cleaner empties tmp/ and keeps it (SCRATCH_TMP); each of those
+# still makes tmp/ again when it is missing (removed by hand, or a tmp that was a link). Plain folders only: the cleaner refuses a scratch folder that is a
 # link or a git checkout, and so does this — nothing is made through a link or inside a checkout.
 def ensure_scratch(root: Path, nn: Optional[str]) -> Optional[Path]:
     """Make <nn>'s scratch folder and its tmp/ when missing (scratch_dir; worktrees/<NN>/ too when it is not there

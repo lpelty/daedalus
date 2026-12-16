@@ -84,14 +84,21 @@ REFUTER_SETTINGS = json.dumps({"disableAllHooks": True, "autoMemoryEnabled": Fal
 BINDING_VARS = ("DAEDALUS_LEASE", "DAEDALUS_SESSION_ID", "DAEDALUS_HOOK_PID", "DAEDALUS_TARGET_OVERRIDE")
 # v0.13.3 (PROP-049): `daedalus start --window NN` points a session's TMPDIR at its window's scratch, inside the
 # home, so the refuter's empty working directory, made from TMPDIR, landed inside the home and the review was
-# refused. The refuter's files and the reviewer's own TMPDIR use the system's temporary folder, never TMPDIR.
+# refused. The refuter's files and the reviewer's own TMPDIR use the system's temporary folder, never TMPDIR: the
+# per-user one transcriptlib.temp_roots finds (macOS), else the first of SYSTEM_TMP_DIRS.
 SYSTEM_TMP_DIRS = ("/tmp", "/var/tmp", "/usr/tmp")
 
 
 def system_tmp() -> Optional[str]:
-    """The system's own temporary folder, whatever TMPDIR says: the first of SYSTEM_TMP_DIRS that is a folder this
-    process can write in; None when none is (tempfile's own choice is used then, and checked as before)."""
-    for d in SYSTEM_TMP_DIRS:
+    """The system's own temporary folder, whatever TMPDIR says: transcriptlib.user_temp_dir() when there is one,
+    else the first of SYSTEM_TMP_DIRS — each only when it is a folder this process can write in; None when none is
+    (tempfile's own choice is used then, and checked as before)."""
+    try:
+        import transcriptlib
+        user = transcriptlib.user_temp_dir()
+    except ImportError:
+        user = None
+    for d in ([str(user)] if user is not None else []) + list(SYSTEM_TMP_DIRS):
         if os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK):
             return d
     return None

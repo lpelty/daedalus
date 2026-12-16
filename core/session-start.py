@@ -412,6 +412,13 @@ def main() -> int:
     # when missing and named here. A visitor writes nothing and is told of none.
     if ll is not None and not visitor and sid:
         own = lease_nn if lease_nn not in (None, "prime") else None
+        # a bind refused (the window held elsewhere, say) under `daedalus start --window NN`: the session's TMPDIR
+        # is still window NN's tmp/, whatever window it ends up with, so it is told that window's scratch, the one
+        # its temporary files land in (the rulings on task 2's review)
+        asked = os.environ.get("DAEDALUS_LEASE") or ""
+        if own != asked and ll.valid_id(asked) and asked != "prime" and os.environ.get("TMPDIR") and \
+                os.path.realpath(os.environ["TMPDIR"]) == os.path.realpath(str(ll.scratch_dir(root, asked) / "tmp")):
+            own = asked
         try:
             if ll.ensure_scratch(root, own) is not None:
                 bind_notes.append(SCRATCH_LINE % ll.scratch_dir(root, own))

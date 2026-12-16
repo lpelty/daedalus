@@ -3020,7 +3020,8 @@ PY
   run CA
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   case "$output" in *"deleted: $S/dangling (a link; its target was not touched)"*"deleted: $S/tofile (a link; its target was not touched)"*) : ;; *) echo "$output"; return 1 ;; esac
-  [ "$(ls -A "$S")" = tmp ]; [ -z "$(ls -A "$S/tmp")" ]; [ "$(cat "$BATS_TEST_TMPDIR/outfile")" = keep ]   # tmp is kept (task 2 ruling); [ -d "$H/vault/.git" ]; [ ! -e "$BATS_TEST_TMPDIR/missing" ]
+  # tmp is kept (the rulings on task 2's review)
+  [ "$(ls -A "$S")" = tmp ]; [ -z "$(ls -A "$S/tmp")" ]; [ "$(cat "$BATS_TEST_TMPDIR/outfile")" = keep ]; [ -d "$H/vault/.git" ]; [ ! -e "$BATS_TEST_TMPDIR/missing" ]
   S3="$H/worktrees/03/scratch"; ln -s "$H/vault" "$S3/tovault"
   run python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1] + "/core"); import leaselib as L; print(L.clean_window(Path(sys.argv[1]), "03"))' "$H"
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }

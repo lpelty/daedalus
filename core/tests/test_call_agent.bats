@@ -858,6 +858,11 @@ PY
   cwd="$(cat "$FAKE_CLAUDE_DIR/1.cwd")"
   case "$cwd" in "$DAEDALUS_HOME"*|"$(cd "$DAEDALUS_HOME" && pwd -P)"*) echo "the reviewer ran in $cwd"; return 1 ;; esac
   [ ! -d "$cwd" ] || { echo "its working directory was left behind: $cwd"; return 1; }
+  # made in the per-user temporary folder transcriptlib finds, when there is one (macOS), else /tmp
+  user="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import transcriptlib as t; d = t.user_temp_dir(); print(d or "")' "$DAEDALUS_HOME/core")"
+  want="${user:-$(cd /tmp && pwd -P)}"
+  [ "$(cd "$(dirname "$cwd")" 2>/dev/null && pwd -P || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$(dirname "$cwd")")" = "$want" ] \
+    || { echo "the reviewer ran in $cwd, not in $want"; return 1; }
   agents="$(python3 -c 'import sys; a=open(sys.argv[1]).read().split("\n"); print(a[a.index("--agents")+1])' "$FAKE_CLAUDE_DIR/1.argv")"
   case "$agents" in "$DAEDALUS_HOME"*) echo "the charter file was written in the home: $agents"; return 1 ;; esac
   # the reviewer is not given the window's temporary directory either
