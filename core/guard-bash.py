@@ -2881,53 +2881,54 @@ def check_command(cmd: str, cwd: Path, g: G, depth: int = 0) -> Tuple[Optional[s
     return None, contexts
 
 
-# v0.13.3 (PROP-049, the rulings on task 2's review, round 2): the tracked settings allow `core/lease.sh clean` and
-# `core/lease.sh release` without a prompt, and lease.sh runs the lib.sh beside it, from $DAEDALUS_HOME. Three
-# readings of the shell were each passed on review: a variable set in any spelling, a wrapper, a cd through a link
-# or a cd that fails, a linked script, process substitution, a heredoc, $( ) in a quoted value, a line continuation.
-# For these two verbs the guard no longer reads the shell: the command line must BEGIN with one, typed plain, in a
-# grammar on the raw text (LEASE_LINE) that cannot express any shell feature, from the home (the event's cwd), its
-# core/ and core/lease.sh real and no links; at most that one run on the line. Every other run of them the parser
-# finds, anywhere, is refused. What follows the run's segment gets the guard's ordinary checks.
+# v0.13.3 (PROP-049, the rulings on task 2's review, rounds 2 to 4): the tracked settings allow `core/lease.sh clean`
+# and `core/lease.sh release` without a prompt, and lease.sh runs the lib.sh beside it, from $DAEDALUS_HOME. Four
+# readings of the shell were each passed on review, 2026-12-15: a variable set in any spelling, a wrapper, a cd
+# through a link or a cd that fails, a linked script, process substitution, a heredoc, $( ) and ${…} in a quoted
+# value, a line continuation, and last a zsh name with an accented letter (`$xé[PATH=0]` assigned PATH) and `$'\''`,
+# which the shared tokenizer reads as an open quote (no segments, so the rule saw no run and the rest of the line ran).
+# For these two verbs the guard no longer reads the shell. A line that STARTS with one is judged on its raw text
+# alone (LEASE_LINE, the whole line: the run, at most one pipe to tail or head, nothing else), from the home (the
+# event's cwd), its core/ and core/lease.sh real and no links; the parser is not asked. Anywhere else on a line, every
+# run of them the parser finds is refused, and so is a line that names them beside `$'`, `$"` or `${`, which the
+# parser is known to misread.
 UNPROMPTED_LEASE_VERBS = ("clean", "release")
 LEASE_GRAMMAR = ("This command runs without a prompt, so it must be typed plain, as the first thing on the line, from "
                  "the Daedalus home: `core/lease.sh clean` or `core/lease.sh release <NN> …`, with ordinary words as "
                  "arguments.")
-_LEASE_WORD = r"[A-Za-z0-9_./=@:+,-]+"
-# the operator's words (v0.12.2): single-quoted, anything but a single quote or a newline; double-quoted, no double
-# quote, backtick, backslash or newline, and a `$` only as a plain $NAME not followed by `[`, `{` or `(` (review
-# round 3: `${…}`, `$[…]` and zsh's `${(e)…}` built and ran a command with no `$(` in the text)
-_LEASE_SAID = r"""--operator-said[ \t]+(?:'[^'\n]*'|"(?:[^"`\\\n$]|\$[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_\[{(]))*")"""
+_LEASE_WORD_CHARS = r"A-Za-z0-9_./=@:+,-"
+# a bare word; never one that begins with `=` (zsh replaces `=ls` with the path of ls before the command runs)
+_LEASE_WORD = r"(?!=)[" + _LEASE_WORD_CHARS + r"]+"
+_LEASE_VERB_END = r"(?![" + _LEASE_WORD_CHARS + r"])"
+# The operator's words (v0.12.2). Single-quoted: anything but a single quote or a newline. Double-quoted with no `$`:
+# anything but a double quote, a backtick, a backslash or a newline (an operator's words may hold accented letters).
+# Double-quoted with a `$` (review round 4): printable ASCII and tabs only, and each `$` a plain $NAME whose next
+# character is listed here — a space, a tab, the closing quote or one of . , ' ! ? ; - ) — instead of a list of the
+# characters that may not follow, which is how `$xé[…]`, `$HOME:h` and `$HOME/x` got through.
+_LEASE_SAID = (r"""--operator-said[ \t]+(?:'[^'\n]*'|"[^"`\\\n$]*"|"""
+               r'''"(?:[\t !#%-\[\]-_a-~]|\$[A-Za-z_][A-Za-z0-9_]*(?=[ \t".,'!?;)-]))*")''')
 _LEASE_REDIRECT = r"(?:2>&1|>/dev/null|2>/dev/null)"
-# One anchored regular expression over the segment (a scanner would restate the same alternatives by hand): the
-# script and verb, bare words, then (release only) the quoted --operator-said value, with nothing after it but the
-# three literal redirects and blanks (review round 3). The counts the expression cannot say are checked after it.
-LEASE_LINE = re.compile(r"core/lease\.sh[ \t]+(?P<verb>clean|release)(?P<args>(?:[ \t]+%s)*)(?P<said>[ \t]+%s)?"
-                        r"(?P<redirects>(?:[ \t]+%s)*)[ \t]*" % (_LEASE_WORD, _LEASE_SAID, _LEASE_REDIRECT))
-LEASE_CONTINUED = re.compile(r"core/lease\.sh[ \t]*\\\n")
-
-
-def lease_segment(cmd: str) -> str:
-    """The raw text from the start of <cmd>, leading spaces and tabs dropped, up to the first `|`, `;`, `&` or
-    newline outside single or double quotes. An `&` right after `>` (2>&1) is part of the word, and so is one right
-    before `>` (&>file, a redirect of the command itself, which the grammar then refuses)."""
-    text = cmd.lstrip(" \t")
-    quote = None
-    for i, c in enumerate(text):
-        if quote:
-            if c == quote:
-                quote = None
-        elif c in "'\"":
-            quote = c
-        elif c in "|;\n" or (c == "&" and not (i and text[i - 1] == ">") and text[i + 1:i + 2] != ">"):
-            return text[:i]
-    return text
+# the one thing that may follow the run (review round 4): a pipe to tail or head with a line count of 1 to 4 digits
+_LEASE_VIEWER = r"[ \t]+\|[ \t]+(?:tail|head)[ \t]+-(?:n[ \t]+)?[0-9]{1,4}"
+# One anchored regular expression over the WHOLE command (a scanner would restate the same alternatives by hand):
+# the script and verb, bare words, then (release only) the quoted --operator-said value, the three literal
+# redirects, the viewer, blanks. The counts the expression cannot say are checked after it.
+LEASE_LINE = re.compile(r"[ \t]*core/lease\.sh[ \t]+(?P<verb>clean|release)(?P<args>(?:[ \t]+" + _LEASE_WORD + r")*)"
+                        r"(?P<said>[ \t]+" + _LEASE_SAID + r")?(?P<redirects>(?:[ \t]+" + _LEASE_REDIRECT + r")*)"
+                        r"(?:" + _LEASE_VIEWER + r")?[ \t]*")
+# a line that starts with the lease command: the verb ends where a bare word would end, so `clean;`, `clean"`,
+# `clean\` and `clean$…` are all judged by LEASE_LINE (and refused), never handed to the parser
+LEASE_STARTS = re.compile(r"[ \t]*core/lease\.sh[ \t]+(?:clean|release)" + _LEASE_VERB_END)
+LEASE_MENTION = re.compile(r"lease\.sh[ \t]+(?:clean|release)" + _LEASE_VERB_END)
+LEASE_MISREAD = re.compile(r"""\$['"{]""")
+# a line continuation right after the script or right after the verb hides the verb from the parser
+LEASE_CONTINUED = re.compile(r"lease\.sh(?:[ \t]+(?:clean|release))?[ \t]*\\\n")
 
 
 def lease_line_ok(cmd: str, cwd: Path, g: G) -> bool:
     """The one accepted form of the two unprompted verbs: the event's cwd is the home, core/ and core/lease.sh are
-    real (no links, a regular file inside core/), and the line's first segment matches LEASE_LINE with its
-    --operator-said value only on release and each redirect at most once."""
+    real (no links, a regular file inside core/), and the whole command matches LEASE_LINE with its --operator-said
+    value only on release and each redirect at most once."""
     home = os.path.realpath(str(g.root))
     core, script = os.path.join(home, "core"), os.path.join(home, "core", "lease.sh")
     try:
@@ -2937,7 +2938,7 @@ def lease_line_ok(cmd: str, cwd: Path, g: G) -> bool:
             return False
     except OSError:
         return False
-    m = LEASE_LINE.fullmatch(lease_segment(cmd))
+    m = LEASE_LINE.fullmatch(cmd)
     if m is None:
         return False
     if m.group("said") and m.group("verb") != "release":
@@ -2948,19 +2949,19 @@ def lease_line_ok(cmd: str, cwd: Path, g: G) -> bool:
 
 def lease_grammar(cmd: str, cwd: Path, g: G) -> Optional[str]:
     """LEASE_GRAMMAR when <cmd> runs `lease.sh clean` or `lease.sh release` in any form but the one LEASE_LINE
-    accepts, or carries `core/lease.sh` then a line continuation; None otherwise. The runs are what the parser
-    finds (segments_of, then exec_index by basename, as check_lease_release finds the delete); the accepted line
-    may hold one, the run that starts it."""
-    if LEASE_CONTINUED.search(cmd):
+    accepts; None otherwise. A line that starts with the command is decided by its text alone. For any other line:
+    refused when a line continuation follows the script or the verb, when it names the verbs and holds `$'`, `$"`
+    or `${` (the parser cannot tell a mention from a run there), and when the parser finds a run (segments_of, then
+    exec_index by basename, as check_lease_release finds the delete)."""
+    if LEASE_STARTS.match(cmd):
+        return None if lease_line_ok(cmd, cwd, g) else LEASE_GRAMMAR
+    if LEASE_CONTINUED.search(cmd) or (LEASE_MENTION.search(cmd) and LEASE_MISREAD.search(cmd)):
         return LEASE_GRAMMAR
-    runs = 0
     for seg in segments_of(cmd, cwd, g):
         j = exec_index(seg, LEASE_HEADS)
         if os.path.basename(seg[j]) == "lease.sh" and seg[j + 1:j + 2] in ([v] for v in UNPROMPTED_LEASE_VERBS):
-            runs += 1
-    if runs == 0 or (runs == 1 and lease_line_ok(cmd, cwd, g)):
-        return None
-    return LEASE_GRAMMAR
+            return LEASE_GRAMMAR
+    return None
 
 
 def check_lease_release(seg: List[str], g: G) -> Optional[str]:

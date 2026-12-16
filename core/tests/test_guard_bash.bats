@@ -110,7 +110,7 @@ allowed() { [ -z "$output" ]; }
   # allowed
   for c in 'core/lease.sh clean' 'core/lease.sh clean --dry-run' 'core/lease.sh clean worktrees/01/scratch/x' \
            'core/lease.sh release 03' "core/lease.sh release 03 --force --operator-said 'yes it'" \
-           'core/lease.sh clean 2>&1 | tail -3' 'core/lease.sh clean; ls' 'core/lease.sh clean >/dev/null 2>&1' \
+           'core/lease.sh clean 2>&1 | tail -3' 'core/lease.sh clean >/dev/null 2>&1' \
            '  core/lease.sh clean' 'core/lease.sh release 03 --operator-said "yes $HOME" 2>/dev/null'; do
     run guard "$c"; allowed || { echo "denied: $c: $output"; return 1; }
   done
@@ -174,6 +174,80 @@ LINES
   mv "$H/core" "$H/core.real"; ln -s core.real "$H/core"
   run guard 'core/lease.sh clean'; denied || { echo "allowed with core a link"; return 1; }
   rm "$H/core"; mv "$H/core.real" "$H/core"
+}
+
+@test "PROP-049 round 4: a line that starts with a lease command is judged on its text alone — the run, one pipe to tail or head, nothing else — and only plain ASCII words may follow a $NAME" {
+  # v0.13.3, the rulings on task 2's review, round 4 (2026-12-15): two ways through were left. zsh read `$xé` as one
+  # name and `[PATH=0]` as arithmetic, which assigned PATH before lease.sh started; and `$'\''` made the guard's
+  # tokenizer return no segments, so the rule saw no run and `; touch F` ran, from any directory. A line that
+  # starts with the command is now decided by its raw text, whole; the parser is not asked.
+  GRAM="This command runs without a prompt, so it must be typed plain, as the first thing on the line, from the Daedalus home: \`core/lease.sh clean\` or \`core/lease.sh release <NN> "
+  H="$DAEDALUS_HOME"; W="$H/worktrees/01/thing"; mkdir -p "$W/core"; cp "$H/core/lease.sh" "$W/core/"
+  refused() {   # refused <command> [cwd]
+    run guard "$1" "${2:-$H}"; denied || { echo "allowed: $1"; return 1; }
+    case "$output" in *"$GRAM"*) : ;; *) echo "$1: $output"; return 1 ;; esac
+  }
+  # refused: each of these was allowed before this round
+  while IFS= read -r c; do refused "$c"; done <<'LINES'
+core/lease.sh release 03 --operator-said "ok$xé[PATH=0]"
+core/lease.sh release 03 --operator-said "$xé[2]"
+core/lease.sh release 03 --operator-said "$x中[R=7]"
+core/lease.sh release 03 --operator-said "$HOME:h"
+core/lease.sh release 03 --operator-said "$HOME/x"
+core/lease.sh release 03 --operator-said "café costs $PRICE"
+core/lease.sh release 03 --operator-said "$x$y"
+core/lease.sh release 03 --operator-said "$x="
+core/lease.sh clean $'\''; touch F
+core/lease.sh release 03 --operator-said $'\''; touch F
+core/lease.sh clean $'\''; core/lease.sh release 03 --remove --force; touch F
+core/lease.sh clean"" $'\''; touch F
+core/lease.sh clean; ls
+core/lease.sh clean && ls
+core/lease.sh clean &
+core/lease.sh clean | tail -3 | cat
+core/lease.sh clean | tail -3; ls
+core/lease.sh clean | sh
+core/lease.sh clean | tail -f
+core/lease.sh clean | tail -12345
+core/lease.sh clean | tail -٣
+core/lease.sh clean | tail -n3
+core/lease.sh clean|tail -3
+core/lease.sh clean =ls
+echo $'\''; core/lease.sh clean
+echo "${X:-";'core/lease.sh clean';"}"
+echo ${X}; grep 'lease.sh clean' f
+LINES
+  refused "$(printf 'core/lease.sh clean\nls')"
+  refused "$(printf 'core/lease.sh release 03 --operator-said "a\001 $x"')"       # a control character beside a $NAME
+  # a line continuation right after the verb hid the verb from the parser (the shell joins the lines and deletes 03)
+  refused "$(printf 'core/lease.sh release\\\n 03 --force')"; refused "$(printf 'true; core/lease.sh release\\\n 03 --force')"
+  # the tokenizer's blind spot worked from any directory: from a worktree, the worktree's own core/lease.sh ran
+  refused "core/lease.sh clean \$'\\''; touch F" "$W"
+  # allowed
+  while IFS= read -r c; do run guard "$c"; allowed || { echo "denied: $c: $output"; return 1; }; done <<'LINES'
+core/lease.sh clean
+core/lease.sh clean --dry-run
+core/lease.sh clean worktrees/01/scratch/x
+core/lease.sh release 03
+core/lease.sh clean 2>&1 | tail -3
+core/lease.sh clean | head -n 20
+core/lease.sh clean >/dev/null 2>&1
+core/lease.sh clean >/dev/null 2>&1 | tail -n 5  
+core/lease.sh release 03 --operator-said "yes $HOME"
+core/lease.sh release 03 --operator-said "yes, delete $USER's window"
+core/lease.sh release 03 --operator-said "($x) $y; $z- $w! $v? $u. $t, $s"
+core/lease.sh release 03 --operator-said "oui, supprime la fenêtre"
+core/lease.sh release 03 --operator-said 'ok $xé[PATH=0]'
+core/lease.sh release 03 --operator-said 'then run lease.sh clean ${X}' | tail -3
+echo core/lease.sh clean
+grep 'lease.sh clean' file
+git log --grep "core/lease.sh clean"
+FOO=1 core/lease.sh list
+echo "${X}"; core/lease.sh list
+LINES
+  # the delete gate still judges an accepted line (no session here, so it denies, in its own words)
+  run guard 'core/lease.sh release 02 --remove --force --operator-said "yes $HOME" 2>&1 | tail -3'; denied
+  case "$output" in *"$GRAM"*) echo "the grammar answered, not the gate: $output"; return 1 ;; esac
 }
 
 @test "v0.13.3 changed no other guard decision: gawk -i inplace writing x+=/../core/lib.sh is refused as before" {
