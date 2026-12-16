@@ -419,6 +419,9 @@ def main() -> int:
         if own != asked and ll.valid_id(asked) and asked != "prime" and os.environ.get("TMPDIR") and \
                 os.path.realpath(os.environ["TMPDIR"]) == os.path.realpath(str(ll.scratch_dir(root, asked) / "tmp")):
             own = asked
+            # v0.13.3 Task 3 fix round 1 (Important 1): recorded as borrowing window NN's tmp/, so NN's session end
+            # does not empty it and a sweep of NN leaves it, until this session ends
+            ll.note_tmp_borrower(root, asked, sid)
         try:
             if ll.ensure_scratch(root, own) is not None:
                 bind_notes.append(SCRATCH_LINE % ll.scratch_dir(root, own))

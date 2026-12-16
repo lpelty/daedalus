@@ -2295,9 +2295,24 @@ def _delete_window_locked(root: Path, nn: str, lease: dict, sid: Optional[str], 
     for repo, files in dirty:
         out.append("Deleting window %s's uncommitted changes in worktrees/%s/%s: %s" % (nn, nn, repo, ", ".join(files)))
     # v0.13.3 Task 3 (the controller's ruling C): the window's scratch folder goes with its work — it was left behind
-    # as worktrees/<NN>/scratch — and its build output with its size said; rename first, delete after, as a sweep does
+    # as worktrees/<NN>/scratch — and its build output with its size said; rename first, delete after, as a sweep does.
+    # Fix round 1 (minor 4): from the window's own session its tmp/ is emptied and stays (that session's TMPDIR),
+    # and the session is recorded as borrowing it, so the first sweep after it ends removes it.
+    cleaned = False
     if (root / "worktrees" / nn).is_dir():
-        out.extend(_cleanup_lines(root, _cleanup_window_locked(root, nn, time.time() + AUTO_CLEAN_SECS), going=True))
+        own = sid if sid is not None and lease.get("session_id") == sid else None
+        c = _cleanup_window_locked(root, nn, time.time() + AUTO_CLEAN_SECS, caller=own)
+        cleaned = any(n > 0 for n in c.freed.values())
+        out.extend(_safe_lines(root, c, going=True))
+        if own is not None:
+            note_tmp_borrower(root, nn, own)
+
+    def stopped(why: str) -> Refused:
+        """Fix round 1 (Important 4): the cleanup's lines are always shown, and the refusal says what did go."""
+        if cleaned:
+            why += "; its scratch and build output were deleted, but its worktree and branch were not"
+        return Refused("\n".join(out + [why]))
+
     for repo in reversed(list(trunks)):          # nested repos first: they sit inside the outer worktree
         src = root / "target" / repo
         dest = root / "worktrees" / nn / repo
@@ -2305,15 +2320,15 @@ def _delete_window_locked(root: Path, nn: str, lease: dict, sid: Optional[str], 
             code, _, err = _git(src, "worktree", "remove", "--force", str(dest))
             if code != 0:
                 last = err.strip().splitlines()[-1:] or ["no output"]
-                raise Refused("could not remove worktrees/%s/%s (git worktree remove: %s); nothing was deleted from the lease"
-                              % (nn, repo, last[0]))
+                raise stopped("could not remove worktrees/%s/%s (git worktree remove: %s)%s"
+                              % (nn, repo, last[0], "" if cleaned else "; nothing was deleted from the lease"))
         else:
             prune_under(src, root / "worktrees")
         if _git(src, "rev-parse", "--verify", "-q", "lease/%s" % nn)[0] == 0:
             code, _, err = _git(src, "branch", "-D", "lease/%s" % nn)
             if code != 0:
                 last = err.strip().splitlines()[-1:] or ["no output"]
-                raise Refused("could not delete branch lease/%s in target/%s (%s)" % (nn, repo, last[0]))
+                raise stopped("could not delete branch lease/%s in target/%s (%s)" % (nn, repo, last[0]))
         # split's kept tips (spec §7.1 step 2): kept until release --remove, then gone.
         _, split_refs, _ = _git(src, "for-each-ref", "--format=%(refname)", "refs/daedalus/split/%s-*" % nn)
         for ref in split_refs.split():
@@ -4254,7 +4269,8 @@ def reflog_only(src: Path, dest: Path, trunk: str, nn: str, timeout: int) -> Opt
     return None
 
 
-def remove_swept_trees_locked(root: Path, nn: str, lease: dict, timeout: int = 20) -> Tuple[Optional[str], Optional[str]]:
+def remove_swept_trees_locked(root: Path, nn: str, lease: dict, timeout: int = 20,
+                              keep_scratch: bool = False) -> Tuple[Optional[str], Optional[str]]:
     """Take a swept window's worktrees and lease/<NN> away in every repository, once swept_tree_checks found nothing
     to keep: (the trash entry, relative to the home, or None; a sentence when something stayed, else None).
     worktrees/<NN> is moved whole, in one rename, into the trash, state/swept-trees/<NN>-<stamp>, and kept there
@@ -4266,7 +4282,9 @@ def remove_swept_trees_locked(root: Path, nn: str, lease: dict, timeout: int = 2
     the record makes it findable. Then each repository's records of the gone directory are pruned (prune_under,
     under worktrees/ only), lease/<NN> deleted (its tip is on trunk: checked), and the number's unpromoted-work
     answers dropped. CALLER HOLDS THE LOCK, and calls this before the lease files go (prune_under knows a window's
-    record by them)."""
+    record by them). <keep_scratch> (v0.13.3 Task 3 fix round 1): worktrees/<NN>/scratch stays where it is —
+    another live session's TMPDIR is in it — and each other entry of worktrees/<NN> (the window's repositories:
+    swept_tree_checks allows nothing else) is moved into the trash entry instead, one rename each."""
     trunks = lease.get("trunks") or {}
     unsafe = trash_unsafe(root)
     if unsafe:
@@ -4282,7 +4300,12 @@ def remove_swept_trees_locked(root: Path, nn: str, lease: dict, timeout: int = 2
     rel = trash.relative_to(root).as_posix()
     try:
         trash_root.mkdir(parents=True, exist_ok=True)
-        if base.exists():
+        if keep_scratch and base.is_dir() and not base.is_symlink():
+            trash.mkdir()
+            for e in sorted(os.listdir(str(base))):
+                if e != "scratch":
+                    os.rename(str(base / e), str(trash / e))
+        elif base.exists():
             os.rename(str(base), str(trash))
         else:
             trash.mkdir()
@@ -4339,18 +4362,24 @@ def clear_swept_trees_locked(root: Path, nn: str, lease: dict, timeout: int = 20
     has_tree = (root / "worktrees" / nn).is_dir()
     kept = swept_tree_checks(root, nn, lease, timeout=timeout)
     if kept:
-        return "kept", kept + ([SCRATCH_STAYS] if has_tree else [])
+        # fix round 1 (minor 2): said only when there is something to stay; looked for only when the sentences are
+        # printed (<said> given) — the session's end prints nothing, and its 3 s have no second to spare for it
+        stays = said is not None and has_tree and _has_leftovers(root, nn)
+        return "kept", kept + ([SCRATCH_STAYS] if stays else [])
     c = None
     if has_tree and trash_unsafe(root) is None:
         c = _cleanup_window_locked(root, nn, clean_by if clean_by is not None else time.time() + AUTO_CLEAN_SECS)
-    entry, failed = remove_swept_trees_locked(root, nn, lease, timeout=timeout)
+    # fix round 1 (Important 1): a scratch/tmp another live session borrows stays where it is, and so does scratch/
+    entry, failed = remove_swept_trees_locked(root, nn, lease, timeout=timeout,
+                                              keep_scratch=c is not None and c.tmp_stays == "borrowed")
     if c is not None and said is not None:
-        said.extend(_cleanup_lines(root, c, parked=entry))
+        said.extend(_safe_lines(root, c, parked=entry))
     if failed is None:
         return "removed", [entry]
     if entry:
         return "partial", [failed]
-    return "kept", [failed] + ([SCRATCH_STAYS] if c is None and has_tree else [])
+    stays = said is not None and c is None and has_tree and _has_leftovers(root, nn)
+    return "kept", [failed] + ([SCRATCH_STAYS] if stays else [])
 
 
 SESSION_OPEN = "open"       # clear_swept_trees_locked was not asked: the window's session may still be running
@@ -4395,8 +4424,10 @@ def sweep(root: Path, force_nn: Optional[str] = None) -> list:
         now = time.time()
         quiet_after = stale_after_secs(root)
         prune_swept_trees(root)                  # trash older than SWEPT_TREES_KEEP_DAYS (review 2026-10-21, round 2)
-        # v0.13.3 Task 3 (ruling D): what an earlier cleanup set aside and did not finish
-        lines.extend(finish_leftover_cleanups(root, time.time() + AUTO_CLEAN_SECS))
+        # v0.13.3 Task 3 (ruling D): what an earlier cleanup set aside and did not finish; fix round 1 (Important
+        # 2): every cleanup of this sweep, together, stops at SWEEP_CLEAN_CEILING_SECS
+        ceiling = time.time() + SWEEP_CLEAN_CEILING_SECS
+        lines.extend(finish_leftover_cleanups(root, min(time.time() + AUTO_CLEAN_SECS, ceiling)))
         for nn in sorted(k for k in leases if k != "prime"):
             lease = leases[nn]
             state = liveness(root, nn, lease, now=now, quiet_after=quiet_after)
@@ -4437,11 +4468,14 @@ def sweep(root: Path, force_nn: Optional[str] = None) -> list:
             elif lease.get("pid") is None:
                 how, kept = NO_SESSION_RECORD, []
             else:
-                how, kept = clear_swept_trees_locked(root, nn, lease, said=said)
+                how, kept = clear_swept_trees_locked(root, nn, lease, said=said,
+                                                     clean_by=min(time.time() + AUTO_CLEAN_SECS, ceiling))
             _remove_lease_files(root, nn)
             carry_hot_locked(root, nn, leases)
             lines.append("removed the lease of window %s (%s)%s" % (nn, why, swept_words(how, kept)))
             lines.extend(said)              # v0.13.3 Task 3: the cleanup's line, under the window's
+        # fix round 1 (Important 1): a scratch folder left for a borrower who has gone
+        lines.extend(sweep_orphan_scratch_locked(root, read_all(root), min(time.time() + AUTO_CLEAN_SECS, ceiling)))
     return lines
 
 
@@ -4523,6 +4557,8 @@ CLEAN_GITFILE_UNPARSED = _Why("its .git file %s names no git folder (no gitdir: 
 CLEAN_NOT_REACHED = _Why("the time for this cleanup ran out before it was reached", CLEAN_COULD_NOT)
 CLEAN_SCRATCH_REPO = _Why(CLEAN_SCRATCH_REPO_WORDS, CLEAN_COULD_NOT, "move that checkout out of the scratch folder")
 CLEAN_LINK_SAID = _Why(CLEAN_SYMLINK, CLEAN_COULD_NOT, NEEDS_SAID)
+CLEAN_BUILD_NOT_REACHED = _Why("the time for this cleanup ran out before its build output was looked for",
+                               CLEAN_COULD_NOT)
 CLEAN_GIT_CANNOT_SAY = _Why("git could not say whether it tracks anything here", CLEAN_COULD_NOT, NEEDS_GIT)
 
 
@@ -4532,6 +4568,11 @@ def _outcome(why: object) -> str:
 
 def _needs(why: object) -> Optional[str]:
     return getattr(why, "needs", None)
+
+
+class _NoTime(Exception):
+    """An automatic cleanup's deadline left too little time for a call that can wait (git, the config read): the
+    call was not made, or was cut off, and nothing is concluded from it (Task 3 review, Important 2)."""
 
 
 CLEAN_USAGE = "usage: core/lease.sh clean [--dry-run] [PATH ...]"
@@ -4648,7 +4689,29 @@ def _block_list(root: Path) -> bool:
     return False
 
 
-def build_output_names(root: Path) -> List[str]:
+CONFIG_NOT_TEXT = ("%s could not be read as text (%s), so nothing is taken as build output; save it as UTF-8 "
+                   "text.")
+
+
+class _ConfigWhy(_Why):
+    """A reason the build output was not looked for at all: the config could not give the names. Its line names
+    the key or the file and what to do, in every context (fix round 1, minor 2)."""
+
+    def __mod__(self, args: object) -> "_ConfigWhy":
+        return _ConfigWhy(str.__mod__(self, args), self.outcome, self.needs)
+
+
+class ConfigRefused(Refused):
+    """build_output_names could not give the names. <why> is the reason as an automatic cleanup's line words it
+    (v0.13.3 Task 3 fix round 1, minor 2): it names the key or the file and what to do, and — unlike the message,
+    written for `clean`, which stops there — does not say nothing was cleaned (the scratch still goes)."""
+
+    def __init__(self, msg: str, why: str) -> None:
+        Refused.__init__(self, msg)
+        self.why = why
+
+
+def build_output_names(root: Path, timeout: float = 5) -> List[str]:
     """The folder names the cleaner takes as build output: config leases.build_output, comma separated; by default
     .build, __pycache__ and .pytest_cache. A name holding a slash, or .git or scratch, is refused naming the key:
     the name is matched against a folder's own name, and those would reach a repository or the scratch folder.
@@ -4658,22 +4721,46 @@ def build_output_names(root: Path) -> List[str]:
     # round 4: a read that failed (lib.sh missing or broken, no config file, the 5 s limit) came back as "" and the
     # defaults were used — "nothing configured" concluded from a lookup that did not run. Only a read that ran and
     # printed nothing means the key is not set.
-    code, raw, _ = v._lib_full(root, "cfg %s 2>/dev/null || true" % BUILD_OUTPUT_KEY)
+    try:
+        code, raw, err = v._lib_full(root, "cfg %s || true" % BUILD_OUTPUT_KEY, timeout=timeout)
+    except UnicodeDecodeError as e:
+        # v0.13.3 Task 3 fix round 1 (minor 2): a config file that is not UTF-8 raised out of every caller
+        where = os.environ.get("DAEDALUS_CONFIG") or str(root / "config.yaml")
+        raise ConfigRefused(CONFIG_NOT_TEXT % (where, e.reason),
+                            _ConfigWhy("%s could not be read as text (%s)" % (where, e.reason), CLEAN_COULD_NOT,
+                                 "save %s as UTF-8 text" % where))
     if code != 0:
-        raise Refused("config %s could not be read (core/lib.sh cfg did not run to its end), so nothing is taken "
-                      "as build output and nothing was cleaned." % BUILD_OUTPUT_KEY)
+        raise ConfigRefused("config %s could not be read (core/lib.sh cfg did not run to its end), so nothing is "
+                            "taken as build output and nothing was cleaned." % BUILD_OUTPUT_KEY,
+                            _ConfigWhy("config %s could not be read (core/lib.sh cfg did not run to its end)"
+                                 % BUILD_OUTPUT_KEY, CLEAN_COULD_NOT, "core/doctor.sh says what is wrong with the "
+                                 "config"))
+    if err.strip():
+        # v0.13.3 Task 3 fix round 1 (minor 2): a config.yaml awk cannot read (bytes that are not UTF-8: "towc:
+        # multibyte conversion failure") made cfg exit 1 like a key that is not set, and the defaults were used
+        # without a word; standard error was thrown away. A read that complained is not "not set".
+        last = err.strip().splitlines()[-1].strip()
+        raise ConfigRefused("config %s could not be read (%s), so nothing is taken as build output and nothing "
+                            "was cleaned." % (BUILD_OUTPUT_KEY, last),
+                            _ConfigWhy("config %s could not be read (%s)" % (BUILD_OUTPUT_KEY, last),
+                                       CLEAN_COULD_NOT, "fix config.yaml; core/doctor.sh says what is wrong"))
     raw = raw.strip()
     names = [n.strip() for n in raw.split(",")] if raw else []
     if any(c in raw for c in "[]'\"") or any(re.search(r"\s", n) for n in names) or (not raw and _block_list(root)):
-        raise Refused("config %s must be a comma-separated list of folder names, written like "
-                      "`build_output: %s` (got: %s). Fix %s in config.yaml."
-                      % (BUILD_OUTPUT_KEY, ", ".join(BUILD_OUTPUT_DEFAULT), raw, BUILD_OUTPUT_KEY))
+        raise ConfigRefused("config %s must be a comma-separated list of folder names, written like "
+                            "`build_output: %s` (got: %s). Fix %s in config.yaml."
+                            % (BUILD_OUTPUT_KEY, ", ".join(BUILD_OUTPUT_DEFAULT), raw, BUILD_OUTPUT_KEY),
+                            _ConfigWhy("config %s is not a comma-separated list of folder names (got: %s)"
+                                 % (BUILD_OUTPUT_KEY, raw), CLEAN_COULD_NOT,
+                                 "fix %s in config.yaml" % BUILD_OUTPUT_KEY))
     names = [n for n in names if n]
     for n in names:
         if "/" in n or n in BUILD_OUTPUT_NEVER or _is_git_marker(n):
-            raise Refused("config %s names %s, which the cleaner never takes as build output: a name is one folder's "
-                          "own name, holds no slash, and is never .git or scratch. Fix %s in config.yaml."
-                          % (BUILD_OUTPUT_KEY, n, BUILD_OUTPUT_KEY))
+            raise ConfigRefused("config %s names %s, which the cleaner never takes as build output: a name is one "
+                                "folder's own name, holds no slash, and is never .git or scratch. Fix %s in "
+                                "config.yaml." % (BUILD_OUTPUT_KEY, n, BUILD_OUTPUT_KEY),
+                                _ConfigWhy("config %s names %s, which is never build output" % (BUILD_OUTPUT_KEY, n),
+                                     CLEAN_COULD_NOT, "fix %s in config.yaml" % BUILD_OUTPUT_KEY))
     return names or list(BUILD_OUTPUT_DEFAULT)
 
 
@@ -4775,15 +4862,34 @@ class _TrackedIndex:
     the whole index is read once and matched here. A checkout git cannot read keeps every candidate in it, with
     the reason."""
 
-    def __init__(self, git_secs: float = CLEAN_GIT_SECS) -> None:
+    def __init__(self, git_secs: float = CLEAN_GIT_SECS, deadline: Optional[float] = None) -> None:
         self.git_secs = git_secs            # the limit on each git call (clean_window's git_secs)
+        self.deadline = deadline            # v0.13.3 Task 3 fix round 1: the automatic cleanup's deadline
         self.read: Dict[str, Tuple[Optional[set], str]] = {}
         self.marked: Dict[str, Optional[bool]] = {}
+
+    def _git(self, checkout: Path, *args: str) -> Tuple[int, str, str]:
+        """_clean_git with min(git_secs, the time left), worked out at the call (Task 3 review, Important 2: the
+        limit was fixed once when the cleanup began, and every later call could run its whole limit past the
+        deadline). With less than MIN_CALL_SECS left the call is not made, and one cut off by the deadline is not
+        believed: _NoTime either way — "not reached", never "nothing tracked here"."""
+        if self.deadline is None:
+            return _clean_git(checkout, *args, timeout=self.git_secs)
+        left = self.deadline - time.time()
+        if left < MIN_CALL_SECS:
+            raise _NoTime()
+        r = _clean_git(checkout, *args, timeout=min(self.git_secs, left))
+        if r[0] == 127 and time.time() >= self.deadline - 0.05:
+            raise _NoTime()
+        return r
 
     def _checkout(self, checkout: Path) -> Tuple[Optional[set], str]:
         key = str(checkout)
         if key not in self.read:
-            self.read[key] = self._read(checkout)
+            try:
+                self.read[key] = self._read(checkout)
+            except _NoTime:
+                self.read[key] = (None, CLEAN_NOT_REACHED)
         return self.read[key]
 
     def _marked(self, folder: Path) -> Optional[bool]:
@@ -4811,7 +4917,7 @@ class _TrackedIndex:
         That knowingly keeps build output in a checkout on an orphan branch with no commit yet while other refs
         exist: the safe side."""
         cannot: Tuple[Optional[set], str] = (None, CLEAN_GIT_CANNOT_SAY)
-        code, out, _ = _clean_git(checkout, "rev-parse", "--show-toplevel", "--verify", "-q", "HEAD^{tree}", timeout=self.git_secs)
+        code, out, _ = self._git(checkout, "rev-parse", "--show-toplevel", "--verify", "-q", "HEAD^{tree}")
         lines = out.splitlines()
         if code not in (0, 1) or not lines or not lines[0].strip():
             return cannot
@@ -4821,19 +4927,19 @@ class _TrackedIndex:
         if not tree:
             if code == 0:
                 return cannot
-            scode, sout, _ = _clean_git(checkout, "symbolic-ref", "-q", "HEAD", timeout=self.git_secs)
+            scode, sout, _ = self._git(checkout, "symbolic-ref", "-q", "HEAD")
             if scode != 0 or not sout.strip():
                 return cannot
-            fcode, fout, ferr = _clean_git(checkout, "for-each-ref", "--count=1", timeout=self.git_secs)
+            fcode, fout, ferr = self._git(checkout, "for-each-ref", "--count=1")
             if fcode != 0 or fout or ferr:
                 return cannot
         listings = []
-        code, out, _ = _clean_git(checkout, "ls-files", "-z", timeout=self.git_secs)
+        code, out, _ = self._git(checkout, "ls-files", "-z")
         if code != 0:
             return cannot
         listings.append(out)
         if tree:
-            code, out, _ = _clean_git(checkout, "ls-tree", "-r", "-z", "--name-only", tree, timeout=self.git_secs)
+            code, out, _ = self._git(checkout, "ls-tree", "-r", "-z", "--name-only", tree)
             if code != 0:
                 return cannot
             listings.append(out)
@@ -5178,6 +5284,8 @@ def _survey(parent_fd: int, name: str, real: Path, build: bool,
             return unreadable(rel, e)
         for n in names:
             r = n if not rel else rel + "/" + n
+            if deadline is not None and time.time() >= deadline:
+                return CLEAN_NOT_REACHED            # fix round 1: between entries, inside one large folder too
             try:
                 s = os.stat(n, dir_fd=fd, follow_symlinks=False)
             except OSError as e:
@@ -5776,8 +5884,8 @@ def _scratch_entries(sd: Path) -> Tuple[List[Path], List[Path]]:
 
 
 def _clean_window(root: Path, nn: str, dry: bool, git_secs: float = CLEAN_GIT_SECS,
-                  deadline: Optional[float] = None, stage: Optional[list] = None,
-                  tmp_only: bool = False) -> Tuple[List[str], int, int, List[Tuple[str, str]]]:
+                  deadline: Optional[float] = None, stage: Optional[list] = None, tmp_only: bool = False,
+                  keep_tmp: bool = False, auto: bool = False) -> Tuple[List[str], int, int, List[Tuple[str, str]]]:
     """(lines, scratch bytes, build bytes, and what the window route found and did not delete, each path with its
     reason — less the folders that are not candidates). The session asked "clean my window" (the ruling on round
     4): a folder git tracks files in is not build output and is not part of the answer, so it has no line and is
@@ -5788,13 +5896,33 @@ def _clean_window(root: Path, nn: str, dry: bool, git_secs: float = CLEAN_GIT_SE
     stops there, the rest left in the quarantine; <stage> (a list) — each entry is only moved into the quarantine
     and (kind — "scratch" or "build output" —, its path there, its real path) appended, for the caller to purge
     (rename first, delete after: nothing large is deleted inside a hook's budget); <tmp_only> — only what is in
-    scratch/tmp/ (the session's temporary folder), nothing else of the scratch, no build output."""
-    names = [] if tmp_only else build_output_names(root)
+    scratch/tmp/ (the session's temporary folder), nothing else of the scratch, no build output; <keep_tmp> — the
+    reverse: everything of the scratch but tmp/ and what is in it (another live session's TMPDIR, fix round 1).
+    <auto> (fix round 1, Important 2 and minor 2): the config read is given min(its 5 s, the time left), and a
+    config that cannot give the names is a note on the window — the scratch still goes, the build output is
+    reported not done — instead of a refusal of the whole run."""
     base = root.resolve()
     win = base / "worktrees" / nn
     lines: List[str] = []
     sbytes = bbytes = 0
     kept: List[Tuple[str, str]] = []
+    names: Optional[List[str]] = []
+    if not tmp_only:
+        if not auto:
+            names = build_output_names(root)
+        else:
+            left = 5.0 if deadline is None else min(5.0, deadline - time.time())
+            try:
+                if left < MIN_CALL_SECS:
+                    raise _NoTime()
+                names = build_output_names(root, timeout=left)
+            except _NoTime:
+                names = None
+                kept.append((str(win), CLEAN_BUILD_NOT_REACHED))
+            except ConfigRefused as e:
+                names = None
+                cut = deadline is not None and time.time() >= deadline - 0.05     # cut off by the time left
+                kept.append((str(win), CLEAN_BUILD_NOT_REACHED if cut else e.why))
 
     def note(p: Path, why: str, line: str) -> None:
         """<p> was found and not deleted, for <why>; <line> is what the explicit-path route would print."""
@@ -5820,7 +5948,7 @@ def _clean_window(root: Path, nn: str, dry: bool, git_secs: float = CLEAN_GIT_SE
             # a link in the scratch folder is scratch: removed as a link, its target never touched (ruling 2)
             real: Optional[Path] = p
             if seen is None or not stat.S_ISLNK(seen.st_mode):
-                real, why, owner = _judge(base, p.resolve(), names, index)
+                real, why, owner = _judge(base, p.resolve(), names or [], index)
                 if real is None or owner != nn:
                     refuse(p, why or "it is not window %s's" % nn)
                     return 0
@@ -5856,7 +5984,7 @@ def _clean_window(root: Path, nn: str, dry: bool, git_secs: float = CLEAN_GIT_SE
         refuse(win, CLEAN_LINK_SAID)
     if what != "dir":
         return lines, 0, 0, kept
-    index = _TrackedIndex(git_secs)
+    index = _TrackedIndex(git_secs, deadline if auto else None)
     q = _Quarantine(base)
     try:
         sd = win / "scratch"
@@ -5872,6 +6000,8 @@ def _clean_window(root: Path, nn: str, dry: bool, git_secs: float = CLEAN_GIT_SE
                 elif tmp_only:
                     tmp = sd / SCRATCH_TMP
                     scratch = sorted(tmp.iterdir()) if _is_scratch_tmp(tmp, _lstat(tmp)) else []
+                elif keep_tmp:
+                    scratch = [p for p in top if not (p.name == SCRATCH_TMP and _is_scratch_tmp(p, _lstat(p)))]
             except OSError as e:
                 # round 4: this said "Part of it may remain." — the listing failed before anything moved
                 fail(sd, _Why("it could not be read (%s)" % _err_words(e), CLEAN_COULD_NOT, NEEDS_READABLE),
@@ -5879,7 +6009,7 @@ def _clean_window(root: Path, nn: str, dry: bool, git_secs: float = CLEAN_GIT_SE
                 scratch = []
             for p in scratch:
                 sbytes += one(p, "scratch")
-        if tmp_only:
+        if tmp_only or names is None:
             return lines, sbytes, 0, kept
         found, unsearched = _window_build_output(win, names, deadline)
         for p, why in unsearched:
@@ -5926,14 +6056,16 @@ def clean_window(root: Path, nn: str, dry: bool = False, git_secs: float = CLEAN
 # approved the delete by hand, about twenty times in four weeks; and a released window's worktree was parked in
 # state/swept-trees with its build output in it for seven more days (one copy left behind was 8.8 GB). Now the sweep
 # that parks a window's worktree first takes its build output and its scratch folder, and the session's end empties
-# the session's temporary folder. All of it runs under the lease lock, so every git call gets AUTO_CLEAN_GIT_SECS
-# and the cleanup of one window a time budget (AUTO_CLEAN_SECS in a sweep, what is left of the 3 s at a session's
-# end — the controller's ruling A). It is rename first, delete after: every entry is moved into a quarantine folder
-# (state/.cleaning-<pid>-<id>), then purged while time remains; what the time does not reach stays in the
-# quarantine, and the next sweep or session start finishes it (finish_leftover_cleanups). Nothing it raises stops
-# the sweep or the hook (ruling B): it becomes a line.
+# the session's temporary folder. All of it runs under the lease lock, so every call that can wait (each git call,
+# the config read) gets min(its own limit, the time left), worked out at the call (fix round 1, Important 2); the
+# cleanup of one window has a time budget (AUTO_CLEAN_SECS in a sweep, what is left of the 3 s at a session's end);
+# and one sweep's cleanups together stop at SWEEP_CLEAN_CEILING_SECS. It is rename first, delete after: every entry
+# is moved into a quarantine folder (state/.cleaning-<pid>-<id>), then purged while time remains; what the time does
+# not reach stays in the quarantine, and the next sweep or session start finishes it (finish_leftover_cleanups).
+# Nothing it raises stops the sweep or the hook (ruling B): it becomes a line.
 AUTO_CLEAN_SECS = 20         # the cleanup of one window in a sweep; and the leftovers one sweep finishes
 AUTO_CLEAN_GIT_SECS = 5      # each git call the cleaner makes while the lease lock is held (CLEAN_GIT_SECS is 60)
+SWEEP_CLEAN_CEILING_SECS = 60    # fix round 1 (Important 2): all of one sweep's cleanups, under the lock, together
 KIND_SCRATCH, KIND_BUILD, KIND_TMP = "scratch", "build output", "temporary files"
 SCRATCH_STAYS = "its scratch and build output stay with it"
 
@@ -5945,11 +6077,91 @@ def note_cleanup(root: Path, nn: str, kind: str, nbytes: int) -> None:
     return None
 
 
+# v0.13.3 Task 3 fix round 1 (Important 1): `daedalus start --window NN` points a session's TMPDIR at window NN's
+# scratch/tmp, and when its bind is refused the session goes on holding another window, or none, with that TMPDIR
+# (core/session-start.py names it). The end of NN's own session emptied that tmp/ under it, and a sweep of NN took
+# the whole scratch folder away. Such a session is recorded here, state/tmp-borrowers/<NN>-<id>.json, at its start;
+# its end removes the record, and a record whose session the registry no longer shows live is ignored (and
+# removed). While NN has a live borrower its tmp/ is never emptied, and a sweep that removes NN leaves scratch/tmp/
+# — and so worktrees/<NN>/scratch/ — where it is; a later sweep, the borrower gone, removes it.
+TMP_BORROWERS = "state/tmp-borrowers"
+
+
+def _borrow_file(root: Path, nn: str, sid: str) -> Path:
+    return root / TMP_BORROWERS / ("%s-%s.json" % (nn, hashlib.sha1(sid.encode("utf-8", "surrogateescape"))
+                                                    .hexdigest()[:16]))
+
+
+def note_tmp_borrower(root: Path, nn: str, sid: str) -> None:
+    """Record that session <sid> uses window <nn>'s scratch/tmp/ as its TMPDIR without holding <nn>: written whole
+    (a temporary file, then os.replace), no lock needed. Never raises."""
+    if not (valid_id(nn) and sid):
+        return
+    try:
+        d = root / TMP_BORROWERS
+        d.mkdir(parents=True, exist_ok=True)
+        p = _borrow_file(root, nn, sid)
+        tmp = d / (".%s.%d" % (p.name, os.getpid()))
+        tmp.write_text(json.dumps({"window": nn, "session_id": sid, "at": now_stamp()}) + "\n")
+        os.replace(str(tmp), str(p))
+    except Exception:
+        pass
+
+
+def drop_tmp_borrower(root: Path, sid: Optional[str]) -> None:
+    """Session <sid> has ended: its records go. Never raises."""
+    if not sid:
+        return
+    try:
+        for p in (root / TMP_BORROWERS).glob("*.json"):
+            try:
+                if (json.loads(p.read_text()) or {}).get("session_id") == sid:
+                    p.unlink()
+            except (OSError, ValueError, AttributeError):
+                continue
+    except OSError:
+        pass
+
+
+def tmp_borrowers(root: Path, nn: str, but: Optional[str] = None) -> List[str]:
+    """The live sessions (other than <but>) recorded as using window <nn>'s scratch/tmp/. Live is the registry's
+    own test (registry_live_entries); a record whose session it no longer shows is removed. With no session
+    registry on this build nothing can be told, so every record counts as live (the folder stays). A record that
+    cannot be read counts as a live borrower too: the safe side. Never raises."""
+    out: List[str] = []
+    try:
+        files = sorted((root / TMP_BORROWERS).glob("%s-*.json" % nn))
+    except OSError:
+        return out
+    for p in files:
+        try:
+            sid = (json.loads(p.read_text()) or {}).get("session_id")
+        except (OSError, ValueError, AttributeError):
+            out.append("(unreadable record %s)" % p.name)
+            continue
+        if not isinstance(sid, str) or sid == but:
+            continue
+        try:
+            live = not registry_present() or bool(registry_live_entries(sid))
+        except Exception:
+            live = True
+        if live:
+            out.append(sid)
+        else:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    return out
+
+
 class _Cleanup:
     """What one automatic cleanup of a window did: bytes freed per kind (in the order met); what was kept by rule and
     what could not be cleaned, each (path, reason — a _Why); entries a purge kept or could not finish, each
     (the entry's real path before it moved, the PurgeKept); cut — the time ran out with something still in the
-    quarantine for the next sweep; error — the words of an exception that stopped the cleanup (ruling B)."""
+    quarantine for the next sweep; no_time — no time was left to begin at all; tmp_stays — "borrowed" (another live
+    session's TMPDIR) or "caller" (the session deleting its own window) when scratch/tmp/ was left; error — the
+    words of an exception that stopped the cleanup (ruling B)."""
 
     def __init__(self, nn: str) -> None:
         self.nn = nn
@@ -5958,6 +6170,8 @@ class _Cleanup:
         self.failed: List[Tuple[str, str]] = []
         self.purge_kept: List[Tuple[str, "PurgeKept"]] = []
         self.cut = False
+        self.no_time = False
+        self.tmp_stays: Optional[str] = None
         self.error: Optional[str] = None
 
     def add(self, kind: str, n: int) -> None:
@@ -5982,55 +6196,98 @@ def _purge_staged(root: Path, c: _Cleanup, kind: str, there: Path, was: Path, de
     c.add(kind, n)
 
 
+CLEAN_WRITTEN_MEANWHILE = _Why("something was written into it while it was being removed, so it was put back",
+                               CLEAN_COULD_NOT)
+
+
+def _scratch_is_empty(sd: Path) -> bool:
+    """<sd> holds nothing, or nothing but an empty plain tmp/. Raises OSError when it cannot be listed."""
+    names = os.listdir(str(sd))
+    if names == [SCRATCH_TMP]:
+        tmp = sd / SCRATCH_TMP
+        return _is_scratch_tmp(tmp, _lstat(tmp)) and not os.listdir(str(tmp))
+    return not names
+
+
+def _moved_scratch_is_empty(there: Path) -> bool:
+    """The scratch folder, moved into the quarantine as <there>: nothing in it, or nothing but an empty plain tmp/
+    (_scratch_is_empty knows tmp/ by its place under worktrees/, which it has left)."""
+    names = os.listdir(str(there))
+    if names == [SCRATCH_TMP]:
+        st = _lstat(there / SCRATCH_TMP)
+        return st is not None and stat.S_ISDIR(st.st_mode) and not os.listdir(str(there / SCRATCH_TMP))
+    return not names
+
+
 def _drop_scratch_folder(root: Path, c: _Cleanup, nn: str, deadline: float) -> None:
     """The controller's ruling C: when the window goes, its scratch folder goes too, tmp/ included — once the
     cleaner has emptied it. Only a plain folder holding nothing but an empty plain tmp/ (or nothing): whatever the
     cleaner could not take is still in it, keeps it, and has its own line; a link or a checkout is the cleaner's
-    refusal, already said."""
+    refusal, already said. Fix round 1 (Important 1): it is looked at again after the rename, and when something
+    was written into it between the look and the rename it is put back where it was, untouched."""
     sd = root.resolve() / "worktrees" / nn / "scratch"
     st = _lstat(sd)
     if st is None or not stat.S_ISDIR(st.st_mode):
         return
+    there: Optional[Path] = None
     try:
-        names = os.listdir(str(sd))
-        if names == [SCRATCH_TMP]:
-            tmp = sd / SCRATCH_TMP
-            if not _is_scratch_tmp(tmp, _lstat(tmp)) or os.listdir(str(tmp)):
-                return
-        elif names:
+        if not _scratch_is_empty(sd):
             return
         there = quarantine(root, sd)
-        if there is not None:
-            purge_quarantine(root, there, deadline)
+        if there is None:
+            return
+        if not _moved_scratch_is_empty(there):
+            if not os.path.lexists(str(sd)):
+                os.rename(str(there), str(sd))
+                try:
+                    os.rmdir(str(there.parent))       # the quarantine folder this move made, empty again
+                except OSError:
+                    pass
+            c.failed.append((str(sd), CLEAN_WRITTEN_MEANWHILE))
+            return
+        purge_quarantine(root, there, deadline)
     except PurgeCut:
         c.cut = True
     except Exception as e:        # ruling B
         c.failed.append((str(sd), _Why("it could not be removed (%s)" % _err_words(e))))
 
 
-def _cleanup_window_locked(root: Path, nn: str, deadline: float, whole: bool = True) -> _Cleanup:
+def _cleanup_window_locked(root: Path, nn: str, deadline: float, whole: bool = True,
+                           caller: Optional[str] = None) -> _Cleanup:
     """The automatic cleanup of window <nn>, within <deadline> (an absolute time.time()): <whole> — the window goes
     (its worktree parked by a sweep, or deleted by release --remove): its build output, everything in its scratch,
     then the scratch folder itself; else only what is in scratch/tmp/, the session's temporary folder (a session's
     end, its window staying). Every entry is renamed into the quarantine first, then purged while time remains.
-    note_cleanup is called for each kind that freed something. CALLER HOLDS THE LOCK (the cleaner takes none).
-    Never raises (ruling B); KeyboardInterrupt and SystemExit go through."""
+    scratch/tmp/ is left alone when another live session borrows it (tmp_borrowers; for <whole>, the rest of the
+    scratch still goes and tmp/ with what is in it stays); <caller> — the session deleting its own window: its
+    tmp/ is emptied and stays (its TMPDIR for the rest of the session). note_cleanup is called for each kind that
+    freed something. CALLER HOLDS THE LOCK (the cleaner takes none). Never raises (ruling B); KeyboardInterrupt and
+    SystemExit go through."""
     c = _Cleanup(nn)
     staged: list = []
     try:
-        git_secs = max(MIN_CALL_SECS, min(AUTO_CLEAN_GIT_SECS, deadline - time.time()))
-        _, _, _, notes = _clean_window(root, nn, False, git_secs, deadline=deadline, stage=staged,
-                                       tmp_only=not whole)
+        if deadline - time.time() < MIN_CALL_SECS:
+            c.no_time = True
+            return c
+        borrowed = bool(tmp_borrowers(root, nn, but=caller))
+        if borrowed:
+            c.tmp_stays = "borrowed"
+            if not whole:
+                return c
+        elif caller is not None and whole:
+            c.tmp_stays = "caller"
+        _, _, _, notes = _clean_window(root, nn, False, AUTO_CLEAN_GIT_SECS, deadline=deadline, stage=staged,
+                                       tmp_only=not whole, keep_tmp=borrowed, auto=True)
         for p, why in notes:
             (c.kept if _outcome(why) == CLEAN_KEPT_BY_RULE else c.failed).append((p, why))
-    except Exception as e:        # ruling B: a config not in UTF-8, an odd tree — a line, and the sweep goes on
+    except Exception as e:        # ruling B: an odd tree — a line, and the sweep goes on
         c.error = _err_words(e) or type(e).__name__
     for what, there, was in staged:
         try:
             _purge_staged(root, c, what if whole else KIND_TMP, there, was, deadline)
         except Exception as e:
             c.error = c.error or _err_words(e) or type(e).__name__
-    if whole and c.error is None:
+    if whole and c.error is None and c.tmp_stays is None:
         _drop_scratch_folder(root, c, nn, deadline)
     for kind, n in c.freed.items():
         if n > 0:
@@ -6048,22 +6305,33 @@ def _rel_home(root: Path, p: object) -> str:
         return str(p)
 
 
+def _in_scratch(rel: str) -> bool:
+    return rel.split("/")[2:3] == ["scratch"]          # worktrees/<NN>/scratch/...
+
+
+def _parked_tail(parked: str) -> str:
+    return "it went with the worktree to %s, deleted after %d days" % (parked, SWEPT_TREES_KEEP_DAYS)
+
+
 def _could_not_line(root: Path, p: object, why: str, parked: Optional[str], going: bool) -> str:
     """The controller's ruling E: `could not remove <path> (<reason>); core/lease.sh clean removes it.` — unless
     that would be false: the reason's tag (_needs) says what it needs instead, and a path that went with a parked
-    worktree (<parked>, its trash entry) or goes with a deleted one (<going>, release --remove) says so. Decided
-    from the tags, never from the words."""
+    worktree (<parked>, its trash entry) or goes with a deleted one (<going>, release --remove) says that instead
+    of advice to run the cleaner on it (fix round 1, minor 2). Decided from the tags, never from the words."""
     rel = _rel_home(root, p)
     needs = _needs(why)
-    in_scratch = rel.split("/")[2:3] == ["scratch"]          # worktrees/<NN>/scratch/...
+    if isinstance(why, _ConfigWhy):
+        where = ("; it is deleted with the worktree" if going
+                 else "; %s" % _parked_tail(parked) if parked is not None else "")
+        return "the build output in %s was not removed: %s; %s%s." % (rel, why, needs, where)
     if needs == NEEDS_NEXT_SWEEP:
-        tail: Optional[str] = needs
-    elif parked is not None:
-        tail = "it went with the worktree to %s, deleted after %d days" % (parked, SWEPT_TREES_KEEP_DAYS)
-    elif going and not in_scratch:
-        tail = "it is deleted with the worktree"
-    elif needs is None:
-        tail = "core/lease.sh clean removes it"
+        return "could not remove %s (%s); %s." % (rel, why, needs)
+    if going and not _in_scratch(rel):
+        return "%s (%s) is deleted with the worktree." % (rel, why)
+    if parked is not None:
+        return "could not remove %s (%s); %s." % (rel, why, _parked_tail(parked))
+    if needs is None:
+        tail: Optional[str] = "core/lease.sh clean removes it"
     elif needs == NEEDS_SAID:
         tail = None
     else:
@@ -6071,13 +6339,32 @@ def _could_not_line(root: Path, p: object, why: str, parked: Optional[str], goin
     return "could not remove %s (%s)%s." % (rel, why, "; " + tail if tail else "")
 
 
+def _kept_line(root: Path, p: object, why: str, parked: Optional[str], going: bool) -> str:
+    """`kept: <path>: <reason>.` — and, when the worktree it is in is parked or deleted, what happens to it
+    then (fix round 1, minor 2: "kept" was said of a folder the worktree's removal deleted)."""
+    rel = _rel_home(root, p)
+    if going and not _in_scratch(rel):
+        return "%s (%s) is deleted with the worktree." % (rel, why)
+    if parked is not None:
+        return "kept: %s: %s; %s." % (rel, why, _parked_tail(parked))
+    return "kept: %s: %s." % (rel, why)
+
+
 def _cleanup_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going: bool = False) -> List[str]:
     """The lines for one automatic cleanup (§4.4; the controller's ruling E): `Window 03: removed its scratch
     (1.2 GB) and build output (430 MB).`, naming only the kinds that freed something — nothing at all for a window
-    with neither and nothing to say — then one short line for each folder kept by rule (`kept: <path>: <reason>.`)
-    and each that could not be removed. <parked>: the trash entry the window's worktree went to; <going>: the
-    worktree is being deleted (release --remove)."""
+    with neither and nothing to say — then one short line for each folder kept by rule and each that could not be
+    removed. <parked>: the trash entry the window's worktree went to; <going>: the worktree is being deleted
+    (release --remove)."""
     label = "Window %s" % c.nn
+    rel_tmp = "worktrees/%s/scratch/%s" % (c.nn, SCRATCH_TMP)
+    if c.no_time:
+        if parked is not None:
+            tail = "its scratch and build output went with the worktree to %s, deleted after %d days" % (
+                parked, SWEPT_TREES_KEEP_DAYS)
+        else:
+            tail = "core/lease.sh clean removes them"
+        return ["%s: no time was left for its cleanup in this sweep; %s." % (label, tail)]
     done = [(k, n) for k, n in c.freed.items() if n > 0]
     head: Optional[str] = None
     if done:
@@ -6086,8 +6373,14 @@ def _cleanup_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going:
     elif c.cut:
         head = "%s: the time for its cleanup ran out; the next sweep deletes what was set aside." % label
     subs: List[str] = []
+    if c.tmp_stays == "borrowed":
+        subs.append("its temporary folder %s stays: another session is using it; the first sweep after that "
+                    "session ends removes it." % rel_tmp)
+    elif c.tmp_stays == "caller":
+        subs.append("its temporary folder %s stays, emptied: it is this session's temporary directory; the first "
+                    "sweep after this session ends removes it." % rel_tmp)
     for p, why in c.kept:
-        subs.append("kept: %s: %s." % (_rel_home(root, p), why))
+        subs.append(_kept_line(root, p, why, parked, going))
     late = [p for p, why in c.failed if why is CLEAN_NOT_REACHED]
     for p, why in c.failed:
         if why is not CLEAN_NOT_REACHED:
@@ -6115,12 +6408,75 @@ def _cleanup_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going:
     if c.error is not None:
         if parked is not None:
             tail = "what is left went with the worktree to %s, deleted after %d days" % (parked, SWEPT_TREES_KEEP_DAYS)
+        elif going:
+            tail = "what is left of its build output is deleted with the worktree; core/lease.sh clean removes what " \
+                   "is left in its scratch"
         else:
-            tail = "core/lease.sh clean removes it"
-        subs.append("could not remove its scratch and build output (%s); %s." % (c.error, tail))
+            tail = "core/lease.sh clean removes what is left"
+        subs.append("its cleanup stopped (%s); %s." % (c.error, tail))
     if head is None:
         return ["%s: %s" % (label, s) for s in subs]
     return [head] + ["  " + s for s in subs]
+
+
+def _safe_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going: bool = False) -> List[str]:
+    """_cleanup_lines inside the cleanup's own protection (fix round 1, minor 3): an exception while wording the
+    line is a line, never the end of the sweep before its lease files go."""
+    try:
+        return _cleanup_lines(root, c, parked=parked, going=going)
+    except Exception as e:
+        return ["Window %s: its cleanup ran, but its line could not be written (%s)." % (c.nn, _err_words(e))]
+
+
+def _has_leftovers(root: Path, nn: str) -> bool:
+    """A kept window has something for SCRATCH_STAYS to speak of (fix round 1, minor 2): anything in its scratch
+    folder beyond an empty tmp/, or a folder with a build-output name in its checkouts (searched for at most a
+    second; the config's names, else the defaults). Never raises: a folder that cannot be told counts."""
+    win = root.resolve() / "worktrees" / nn
+    try:
+        sd = win / "scratch"
+        if _lstat(sd) is not None and not _scratch_is_empty(sd):
+            return True
+    except OSError:
+        return True
+    try:
+        names = build_output_names(root, timeout=1)
+    except Exception:
+        names = list(BUILD_OUTPUT_DEFAULT)
+    try:
+        found, _ = _window_build_output(win, names, time.time() + 1)
+        return bool(found)
+    except Exception:
+        return True
+
+
+def sweep_orphan_scratch_locked(root: Path, leases: Dict[str, dict], deadline: float) -> List[str]:
+    """Fix round 1 (Important 1): the scratch folder a sweep left for a borrower — worktrees/<NN> holding nothing
+    but scratch/, no lease file naming <NN> — goes once no live session borrows its tmp/, cleaned like any swept
+    window's, and worktrees/<NN> with it when empty. CALLER HOLDS THE LOCK. Never raises."""
+    lines: List[str] = []
+    try:
+        dirs = sorted((root / "worktrees").iterdir())
+    except OSError:
+        return lines
+    for d in dirs:
+        nn = d.name
+        try:
+            if not valid_id(nn) or nn in leases or d.is_symlink() or not d.is_dir():
+                continue
+            if os.listdir(str(d)) != ["scratch"]:
+                continue
+            if os.path.lexists(str(lease_path(root, nn))) or tmp_borrowers(root, nn):
+                continue
+            c = _cleanup_window_locked(root, nn, deadline)
+            lines.extend(_safe_lines(root, c))
+            try:
+                os.rmdir(str(d))
+            except OSError:
+                pass
+        except Exception:
+            continue
+    return lines
 
 
 def finish_leftover_cleanups(root: Path, deadline: float) -> List[str]:
@@ -6247,6 +6603,7 @@ def session_end_sweep(root: Path, sid: Optional[str]) -> Optional[str]:
         return None
     started = time.time()
     by = started + SESSION_END_PRUNE_BY
+    drop_tmp_borrower(root, sid)          # fix round 1 (Important 1): it borrows no window's tmp/ any more
     with lock(root, deadline=time.time() + SESSION_END_LOCK_WAIT, busy="the lease lock stayed busy at session end"):
         nn, lease = lease_of_session(read_all(root), sid)
         if nn is None:
@@ -6266,7 +6623,10 @@ def session_end_sweep(root: Path, sid: Optional[str]) -> Optional[str]:
         except Exception:
             pass
         if how not in ("removed", "partial"):
-            _cleanup_window_locked(root, nn, by, whole=False)      # the window stays: only its temporary folder
+            # the window stays — released but kept for its unpromoted work, say: its temporary folder is emptied
+            # (the session-end rule) and nothing else of it is touched, its scratch and build output included
+            # (fix round 1, minor 5); not while another live session borrows that tmp/ (_cleanup_window_locked)
+            _cleanup_window_locked(root, nn, by, whole=False)
         _remove_lease_files(root, nn)
         carry_hot_locked(root, nn, {k: d for k, d in read_all(root).items()})
         # the trash older than SWEPT_TREES_KEEP_DAYS, only with time to spare: the swept tree itself was only renamed
@@ -8837,6 +9197,19 @@ def main(argv: list) -> int:
                 if a.startswith("--"):
                     break
                 nums.append(a)
+            # fix round 1 (minor 1): the value must be there, and it is the last argument — anything after it was
+            # silently ignored, so `release 03 --operator-said "x" --remove` was a plain release while the guard had
+            # treated it as a delete; and a missing value ended in a traceback
+            if "--operator-said" in args:
+                at = args.index("--operator-said")
+                if at + 1 >= len(args):
+                    sys.stderr.write("daedalus: --operator-said needs the operator's words after it, in quotes, as "
+                                     "the last argument; nothing was released.\n")
+                    return 1
+                if at + 2 < len(args):
+                    sys.stderr.write("daedalus: Nothing may follow the --operator-said value (got: %s); put every "
+                                     "flag before --operator-said. Nothing was released.\n" % " ".join(args[at + 2:]))
+                    return 1
             said = _after("--operator-said") if "--operator-said" in args else None
             # v0.13.3 Task 3 (the controller's ruling F2): --remove and --force are read only BEFORE --operator-said.
             # The value after it is the operator's words and never a flag: a quoted "$X" that expanded to exactly

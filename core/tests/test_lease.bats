@@ -4057,7 +4057,15 @@ import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1] + "/core")
 import leaselib as L
-L.AUTO_CLEAN_SECS = 0                 # no time at all: nothing is begun
+import time
+L.AUTO_CLEAN_SECS = 1.5
+real, calls = L._clean_one, []
+def slow_first(*a, **k):              # the first entry takes longer than the whole budget
+    if not calls:
+        time.sleep(1.6)
+    calls.append(1)
+    return real(*a, **k)
+L._clean_one = slow_first
 print("\n".join(L.sweep(Path(sys.argv[1]))))
 PY
   [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
@@ -4096,13 +4104,14 @@ import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1] + "/core")
 import leaselib as L
-def not_utf8(root):
+def odd(*a, **k):
     raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
-L.build_output_names = not_utf8
+L._window_build_output = odd          # an odd tree: the search for build output raises
 print("\n".join(L.sweep(Path(sys.argv[1]))))
 PY
   [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
-  case "$output" in *"Window 01: could not remove its scratch and build output ('utf-8' codec can't decode byte 0xff in position 0: invalid start byte); what is left went with the worktree to state/swept-trees/01-"*", deleted after 7 days."*) : ;; *) echo "$output"; return 1 ;; esac
+  # fix round 1: the scratch, set aside before the search raised, still goes, and the line says the cleanup stopped
+  case "$output" in *"Window 01: removed its scratch (2.0 MB)."*"  its cleanup stopped ('utf-8' codec can't decode byte 0xff in position 0: invalid start byte); what is left went with the worktree to state/swept-trees/01-"*", deleted after 7 days."*) : ;; *) echo "$output"; return 1 ;; esac
   case "$output" in *"removed the lease of window 02 (released), and its worktree and branch"*) : ;; *) echo "$output"; return 1 ;; esac
   nothing_named 01; nothing_named 02
   LS create >/dev/null; released_ended 01
@@ -4111,13 +4120,28 @@ import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1] + "/core")
 import leaselib as L
-def interrupted(root):
+def interrupted(*a, **k):
     raise KeyboardInterrupt()
 L.build_output_names = interrupted
 L.sweep(Path(sys.argv[1]))
 PY
-  [ "$status" -ne 0 ]; case "$stderr" in *KeyboardInterrupt*) : ;; *) echo "$output / $stderr"; return 1 ;; esac
-  [ -f "$DAEDALUS_HOME/state/leases/01.json" ]
+  [ "$status" -ne 0 ] || { echo "a KeyboardInterrupt was swallowed"; return 1; }
+  case "$stderr" in *KeyboardInterrupt*) : ;; *) echo "$output / $stderr"; return 1 ;; esac
+  [ -f "$DAEDALUS_HOME/state/leases/01.json" ] || { echo "the interrupted sweep removed the lease"; return 1; }
+  # fix round 1 (minor 3): the wording of the line runs inside the same protection — the lease still goes
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+def broken(*a, **k):
+    raise ValueError("test: the line could not be worded")
+L._cleanup_lines = broken
+print("\n".join(L.sweep(Path(sys.argv[1]))))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  case "$output" in *"Window 01: its cleanup ran, but its line could not be written (test: the line could not be worded)."*) : ;; *) echo "$output"; return 1 ;; esac
+  nothing_named 01
 }
 
 @test "ruling E: each cleaner outcome's line is chosen by its tag — retry, what the reason needs, the reason's own words, the next sweep, a parked or a deleted worktree" {
@@ -4135,6 +4159,10 @@ for why in (L.CLEAN_CHANGED, L.CLEAN_TOO_DEEP, L.CLEAN_FOREIGN % "m/vol", L.CLEA
 print(L._could_not_line(root, p, L.CLEAN_TOO_DEEP, "state/swept-trees/03-x", False))
 print(L._could_not_line(root, p, L.CLEAN_CHANGED, None, True))
 print(L._could_not_line(root, s, L.CLEAN_CHANGED, None, True))
+cw = L._ConfigWhy("config leases.build_output names .git, which is never build output", L.CLEAN_COULD_NOT, "fix leases.build_output in config.yaml")
+print(L._could_not_line(root, b + "/worktrees/03", cw, "state/swept-trees/03-x", False))
+print(L._kept_line(root, p, L.CLEAN_OWN_REPO, "state/swept-trees/03-x", False))
+print(L._kept_line(root, p, L.CLEAN_OWN_REPO, None, True))
 PY
   [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
   [ "$output" = "could not remove worktrees/03/thing/.build (it changed between the check and the delete); core/lease.sh clean removes it.
@@ -4145,8 +4173,11 @@ could not remove worktrees/03/thing/.build (its .git file dep/.git names no git 
 could not remove worktrees/03/thing/.build (worktrees/03/scratch is a git checkout, not a scratch folder); move that checkout out of the scratch folder.
 could not remove worktrees/03/thing/.build (its delete stopped (x); what is left is in q); the next sweep finishes it.
 could not remove worktrees/03/thing/.build (it is nested too deeply to check (more than 200 levels)); it went with the worktree to state/swept-trees/03-x, deleted after 7 days.
-could not remove worktrees/03/thing/.build (it changed between the check and the delete); it is deleted with the worktree.
-could not remove worktrees/03/scratch/m (it changed between the check and the delete); core/lease.sh clean removes it." ] || { echo "$output"; return 1; }
+worktrees/03/thing/.build (it changed between the check and the delete) is deleted with the worktree.
+could not remove worktrees/03/scratch/m (it changed between the check and the delete); core/lease.sh clean removes it.
+the build output in worktrees/03 was not removed: config leases.build_output names .git, which is never build output; fix leases.build_output in config.yaml; it went with the worktree to state/swept-trees/03-x, deleted after 7 days.
+kept: worktrees/03/thing/.build: it is a git repository of its own, not build output; it went with the worktree to state/swept-trees/03-x, deleted after 7 days.
+worktrees/03/thing/.build (it is a git repository of its own, not build output) is deleted with the worktree." ] || { echo "$output"; return 1; }
 }
 
 @test "ruling E in a sweep: a folder kept by rule has its kept line, one that could not be cleaned its could-not line, under the window's" {
@@ -4158,7 +4189,7 @@ could not remove worktrees/03/scratch/m (it changed between the check and the de
   run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   e="$(ls "$DAEDALUS_HOME/state/swept-trees" | grep '^01-')"
   [ "$(printf '%s\n' "$output" | sed -n '2,$p')" = "Window 01: removed its scratch (2.0 MB) and build output (1.1 MB).
-  kept: worktrees/01/thing/sub/.build: it is a git repository of its own, not build output.
+  kept: worktrees/01/thing/sub/.build: it is a git repository of its own, not build output; it went with the worktree to state/swept-trees/$e, deleted after 7 days.
   could not remove worktrees/01/thing/.pytest_cache (its .git file odd/.git names no git folder (no gitdir: line git can use)); it went with the worktree to state/swept-trees/$e, deleted after 7 days." ] || { echo "$output"; return 1; }
   [ -f "$DAEDALUS_HOME/state/swept-trees/$e/thing/sub/.build/notes.txt" ]
 }
@@ -4201,4 +4232,258 @@ could not remove worktrees/03/scratch/m (it changed between the check and the de
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   [ "$output" = $'Window 01: removed its scratch (2.0 MB) and build output (1.1 MB).\nWindow 01 released; its worktree and branch are deleted.' ] || { echo "$output"; return 1; }
   [ ! -e "$DAEDALUS_HOME/worktrees/01" ]; no_quarantine
+}
+
+# --- v0.13.3 Task 3, fix round 1 ------------------------------------------------------------------------------------
+SS() { printf '{"hook_event_name":"SessionStart","session_id":"%s","source":"startup","transcript_path":"%s/transcripts/%s.jsonl"}' "$1" "$BATS_TEST_TMPDIR" "$1" | python3 "$DAEDALUS_HOME/core/session-start.py"; }
+SEND() { printf '{"session_id":"%s","reason":"prompt_input_exit"}' "$1" | python3 "$DAEDALUS_HOME/core/leaselib.py" session-end; }
+# held_live <NN> <sid> — window NN claimed by session <sid>, whose process is live and on file (so a bind elsewhere is refused)
+held_live() {
+  local pid; pid="$(live_pid)"; registry_entry "$pid" "$2" interactive cli "daedalus-$1"
+  CLAUDE_CODE_SESSION_ID="$2" LS claim "$1" >/dev/null
+  python3 "$LL" _test-write "$1" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["pid"]=int(sys.argv[3]); d["proc_started"]=json.load(open(sys.argv[2]))["startedAt"]; print(json.dumps(d))' "$DAEDALUS_HOME/state/leases/$1.json" "$BATS_TEST_TMPDIR/sessions/$pid.json" "$pid")"
+  HELD_PID="$pid"
+}
+
+@test "fix round 1 (Important 1): a session borrowing window 01's temporary folder keeps it — 01's session end leaves it, a sweep of 01 leaves scratch/tmp in place and says so, and the first sweep after the borrower is gone removes it" {
+  ignore_build
+  LS create >/dev/null; fill_window 01
+  held_live 01 sA
+  # sX was started with `daedalus start --window 01` while sA holds 01: its bind is refused, its TMPDIR is 01's tmp/
+  px="$(live_pid)"; registry_entry "$px" sX interactive sdk-cli
+  run env DAEDALUS_LEASE=01 TMPDIR="$S/tmp" bash -c "$(declare -f SS); SS sX"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -n "$(ls "$DAEDALUS_HOME/state/tmp-borrowers" 2>/dev/null)" ] || { echo "no borrower recorded: $output"; return 1; }
+  printf 'b\n' > "$S/tmp/borrowed.txt"
+  # 01's own session ends, unreleased: its tmp/ would be emptied — not while sX uses it
+  run SEND sA; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -f "$S/tmp/borrowed.txt" ] || { echo "the session end emptied a borrowed tmp/"; return 1; }
+  [ -f "$S/tmp/t/f" ] || { echo "the session end emptied a borrowed tmp/"; return 1; }
+  # 01 is released and its session has ended: the sweep takes the rest of its scratch and its build output, parks its
+  # repositories, and leaves scratch/tmp where it is
+  CLAUDE_CODE_SESSION_ID=sA LS release 01 >/dev/null; stale_lease 01
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "Window 01: removed its scratch (2.0 MB) and build output (1.1 MB)." || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "  its temporary folder worktrees/01/scratch/tmp stays: another session is using it; the first sweep after that session ends removes it." || { echo "$output"; return 1; }
+  [ -f "$S/tmp/borrowed.txt" ] || { echo "the sweep took a borrowed tmp/"; return 1; }
+  [ ! -e "$S/copy" ] || { echo "the rest of the scratch stayed"; return 1; }
+  [ ! -e "$W" ] || { echo "the repositories were not parked"; return 1; }
+  [ ! -e "$DAEDALUS_HOME/state/leases/01.json" ] || { echo "the lease stayed"; return 1; }
+  e="$(ls "$DAEDALUS_HOME/state/swept-trees" | grep '^01-')"
+  [ -f "$DAEDALUS_HOME/state/swept-trees/$e/thing/a.txt" ] || { ls -R "$DAEDALUS_HOME/state/swept-trees"; return 1; }
+  # while sX lives, a later sweep leaves it too
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -f "$S/tmp/borrowed.txt" ] || { echo "a later sweep took a borrowed tmp/: $output"; return 1; }
+  # sX's process is gone (no session end ran): its record is ignored, and the sweep removes what is left
+  kill "$px"; wait "$px" 2>/dev/null || true
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = "Window 01: removed its scratch (under 0.1 MB)." ] || { echo "$output"; return 1; }
+  [ ! -e "$DAEDALUS_HOME/worktrees/01" ] || { ls -R "$DAEDALUS_HOME/worktrees"; return 1; }
+  [ -z "$(ls "$DAEDALUS_HOME/state/tmp-borrowers")" ] || { echo "a dead borrower's record stayed"; return 1; }
+  no_quarantine
+}
+
+@test "fix round 1 (Important 1): a borrower's own session end removes its record" {
+  LS create >/dev/null; held_live 01 sA
+  px="$(live_pid)"; registry_entry "$px" sX interactive sdk-cli
+  run env DAEDALUS_LEASE=01 TMPDIR="$DAEDALUS_HOME/worktrees/01/scratch/tmp" bash -c "$(declare -f SS); SS sX"
+  [ -n "$(ls "$DAEDALUS_HOME/state/tmp-borrowers")" ] || { echo "no borrower recorded"; return 1; }
+  run SEND sX; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -z "$(ls "$DAEDALUS_HOME/state/tmp-borrowers")" ] || { echo "the ended borrower's record stayed"; return 1; }
+}
+
+@test "fix round 1 (Important 2): under a deadline every git call gets only the time left — a git that hangs costs no more than the budget, and what it could not tell is not reached, never deleted" {
+  ignore_build
+  LS create >/dev/null; fill_window 01
+  fake_git 'case " $* " in *" ls-files "*) exec sleep 30 ;; esac'
+  run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" python3 - "$DAEDALUS_HOME" <<'PY'
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+t = time.time()
+c = L._cleanup_window_locked(root, "01", time.time() + 2)
+d = time.time() - t
+print("within", d < 3.0, round(d, 1))
+print(sorted(set(str(w) for _, w in c.failed)))
+print("build", c.freed.get("build output", 0), "cut", c.cut)
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in "within True "*) : ;; *) echo "$output"; return 1 ;; esac
+  printf '%s\n' "$output" | grep -qxF "['the time for this cleanup ran out before it was reached']" || { echo "$output"; return 1; }
+  # the scratch was set aside before git hung; with no time left to delete it, it waits in the quarantine
+  printf '%s\n' "$output" | grep -qxF "build 0 cut True" || { echo "$output"; return 1; }
+  [ ! -e "$S/copy" ] || { echo "the scratch was not set aside"; return 1; }
+  [ -f "$W/.build/x/o" ] || { echo "build output went though git could not tell"; return 1; }
+  [ -f "$W/sub/__pycache__/m.pyc" ] || { echo "build output went though git could not tell"; return 1; }
+}
+
+@test "fix round 1 (Important 2): the config read gets only the time left, and too little time is not reached — the scratch still goes" {
+  ignore_build
+  LS create >/dev/null; fill_window 01
+  run python3 - "$DAEDALUS_HOME" <<'PY'
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+seen = []
+real = L.v._lib_full
+def timed(r, snippet, timeout=5):
+    seen.append(timeout)
+    return real(r, snippet, timeout=timeout)
+L.v._lib_full = timed
+L._cleanup_window_locked(root, "01", time.time() + 1.5)
+print("limit", len(seen) == 1 and seen[0] <= 1.5)
+c = L._cleanup_window_locked(root, "01", time.time() + 0.1)
+print("none left", c.no_time)
+PY
+  [ "$status" -eq 0 ] && [ "$output" = $'limit True\nnone left True' ] || { echo "$output"; return 1; }
+}
+
+@test "fix round 1 (Important 2): one sweep's cleanups stop at their ceiling — later windows are still swept, and each line says its cleanup had no time" {
+  ignore_build
+  LS create >/dev/null; fill_window 01; released_ended 01
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+L.SWEEP_CLEAN_CEILING_SECS = 0
+print("\n".join(L.sweep(Path(sys.argv[1]))))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  e="$(ls "$DAEDALUS_HOME/state/swept-trees" | grep '^01-')"
+  printf '%s\n' "$output" | grep -qxF "Window 01: no time was left for its cleanup in this sweep; its scratch and build output went with the worktree to state/swept-trees/$e, deleted after 7 days." || { echo "$output"; return 1; }
+  nothing_named 01
+}
+
+@test "fix round 1 (Important 4): when git cannot remove the worktree after the cleanup, the refusal shows the cleanup's line and says what did go and what did not" {
+  ignore_build
+  LS create >/dev/null; fill_window 01
+  fake_git 'case " $* " in *" worktree remove "*) echo "fatal: test refusal" >&2; exit 1 ;; esac'
+  run --separate-stderr env PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$DAEDALUS_HOME/core/lease.sh" release 01 --remove
+  [ "$status" -ne 0 ] || { echo "$output / $stderr"; return 1; }
+  case "$stderr" in *"Window 01: removed its scratch (2.0 MB) and build output (1.1 MB)."*) : ;; *) echo "$output / $stderr"; return 1 ;; esac
+  case "$stderr" in *"could not remove worktrees/01/thing/sub (git worktree remove: fatal: test refusal); its scratch and build output were deleted, but its worktree and branch were not"*) : ;; *) echo "$stderr"; return 1 ;; esac
+  case "$stderr" in *"nothing was deleted"*) echo "it says nothing was deleted: $stderr"; return 1 ;; *) : ;; esac
+}
+
+@test "fix round 1 (minor 1): release refuses anything after the --operator-said value, and a missing value, in a sentence" {
+  LS create >/dev/null; LS create >/dev/null; LS create >/dev/null
+  run --separate-stderr LS release 03 --operator-said "x" --remove
+  [ "$status" -eq 1 ] || { echo "$status: $output / $stderr"; return 1; }
+  case "$stderr" in *"Nothing may follow the --operator-said value (got: --remove)"*) : ;; *) echo "$stderr"; return 1 ;; esac
+  [ "$(lease_json 03 released)" = None ] || { echo "it released"; return 1; }
+  [ -d "$DAEDALUS_HOME/worktrees/03/thing" ] || { echo "it deleted"; return 1; }
+  run --separate-stderr LS release 03 --remove --operator-said
+  [ "$status" -eq 1 ] || { echo "$status: $output / $stderr"; return 1; }
+  case "$stderr" in *Traceback*) echo "$stderr"; return 1 ;; *"--operator-said needs the operator's words after it"*) : ;; *) echo "$stderr"; return 1 ;; esac
+  [ -d "$DAEDALUS_HOME/worktrees/03/thing" ] || { echo "it deleted"; return 1; }
+}
+
+@test "fix round 1 (minor 2): a config that cannot give the build-output names does not stop the scratch, and the line names the file and what to do" {
+  ignore_build
+  LS create >/dev/null; fill_window 01; released_ended 01
+  printf 'leases:\n  build_output: .build,\377x\n' >> "$DAEDALUS_HOME/config.yaml"
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  e="$(ls "$DAEDALUS_HOME/state/swept-trees" | grep '^01-')"
+  printf '%s\n' "$output" | grep -qxF "Window 01: removed its scratch (2.0 MB)." || { echo "$output"; return 1; }
+  # awk cannot read it (macOS: "towc: multibyte conversion failure"), or Python cannot decode what it says: either way
+  # the line names the file or the key and says to fix it — and the build output is not taken on a guess
+  case "$output" in *"  the build output in worktrees/01 was not removed: "*"config"*"; "*"fix config.yaml"*"; it went with the worktree to state/swept-trees/$e, deleted after 7 days."*|*"  the build output in worktrees/01 was not removed: "*"config.yaml could not be read as text"*"save "*"config.yaml as UTF-8 text; it went with the worktree to state/swept-trees/$e, deleted after 7 days."*) : ;; *) echo "$output"; return 1 ;; esac
+  case "$output" in *"core/lease.sh clean removes"*) echo "advice that would not work: $output"; return 1 ;; *) : ;; esac
+}
+
+@test "fix round 1 (minor 2): the stay clause is said only when a kept window has scratch contents or build output" {
+  LS create >/dev/null; W="$DAEDALUS_HOME/worktrees/01/thing"
+  printf 'w\n' >> "$W/a.txt"; git -C "$W" -c user.email=t@x -c user.name=t commit -q -am "work"
+  stale_lease 01
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = "removed the lease of window 01 (stale); kept its worktree and branch — kept lease/01: 1 commit not on main" ] || { echo "$output"; return 1; }
+}
+
+@test "fix round 1 (minor 4): release --remove from the window's own session empties its tmp/ and leaves it, says so, and the first sweep after that session ends removes it" {
+  ignore_build
+  LS create >/dev/null; fill_window 01
+  held_live 01 sA
+  CLAUDE_CODE_SESSION_ID=sA run LS release 01 --remove
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "Window 01: removed its scratch (2.0 MB) and build output (1.1 MB)." || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "  its temporary folder worktrees/01/scratch/tmp stays, emptied: it is this session's temporary directory; the first sweep after this session ends removes it." || { echo "$output"; return 1; }
+  [ -d "$S/tmp" ] || { echo "the session's TMPDIR went"; return 1; }
+  [ -z "$(ls -A "$S/tmp")" ] || { echo "tmp/ was not emptied"; return 1; }
+  [ ! -e "$W" ] || { echo "the worktree stayed"; return 1; }
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -d "$S/tmp" ] || { echo "a sweep took a live session's TMPDIR"; return 1; }
+  kill "$HELD_PID"; wait "$HELD_PID" 2>/dev/null || true
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$DAEDALUS_HOME/worktrees/01" ] || { ls -R "$DAEDALUS_HOME/worktrees"; return 1; }
+}
+
+@test "fix round 1 (minor 5): the session end of a window released but kept for its unpromoted work empties its tmp/ and touches nothing else of it" {
+  ignore_build
+  LS create >/dev/null; fill_window 01
+  held_live 01 sA
+  printf 'w\n' >> "$W/a.txt"; git -C "$W" -c user.email=t@x -c user.name=t commit -q -am "kept work"
+  CLAUDE_CODE_SESSION_ID=sA LS release 01 >/dev/null
+  run SEND sA; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -f "$DAEDALUS_HOME/state/leases/01.json" ] || { echo "the lease stayed"; return 1; }
+  [ -d "$S/tmp" ] || { echo "tmp/ went"; return 1; }
+  [ -z "$(ls -A "$S/tmp")" ] || { echo "tmp/ was not emptied"; return 1; }
+  [ -f "$S/copy/big" ] || { echo "the rest of the scratch was touched"; return 1; }
+  [ -f "$W/.build/x/o" ] || { echo "build output was touched"; return 1; }
+  [ -f "$W/sub/__pycache__/m.pyc" ] || { echo "build output was touched"; return 1; }
+  [ "$(git -C "$W" log -1 --format=%s lease/01)" = "kept work" ] || { echo "the work moved"; return 1; }
+}
+
+@test "fix round 1 (minor 6): one sweep keeps one window and removes another — each line under its own window" {
+  ignore_build
+  LS create >/dev/null; LS create >/dev/null; fill_window 01; S1="$S"; W1="$W"; fill_window 02
+  printf 'w\n' >> "$W1/a.txt"; git -C "$W1" -c user.email=t@x -c user.name=t commit -q -am "work"
+  stale_lease 01; released_ended 02
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  e="$(ls "$DAEDALUS_HOME/state/swept-trees" | grep '^02-')"
+  [ "$output" = "removed the lease of window 01 (stale); kept its worktree and branch — kept lease/01: 1 commit not on main; its scratch and build output stay with it
+removed the lease of window 02 (released), and its worktree and branch: nothing uncommitted, nothing trunk lacks; its worktree moved to state/swept-trees/$e, deleted after 7 days
+Window 02: removed its scratch (2.0 MB) and build output (1.1 MB)." ] || { echo "$output"; return 1; }
+  [ -f "$S1/copy/big" ] || { echo "the kept window's scratch went"; return 1; }
+  [ -f "$W1/.build/x/o" ] || { echo "the kept window's build output went"; return 1; }
+  nothing_named 02; no_quarantine
+}
+
+@test "fix round 1 (minor 6): a terminal session start finishes a cleanup an ended process left in the quarantine" {
+  pq="$(live_pid)"; Q="$DAEDALUS_HOME/state/.cleaning-$pq-abcdef12"
+  mkdir -p "$Q/001/d"; head -c 1000000 /dev/zero > "$Q/001/d/f"
+  kill "$pq"; wait "$pq" 2>/dev/null || true
+  mkdir -p "$DAEDALUS_HOME/state/leases"
+  pz="$(live_pid)"; registry_entry "$pz" sZ interactive cli daedalus-01
+  run SS sZ; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Finished an interrupted cleanup (1.0 MB)."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ ! -e "$Q" ] || { echo "the leftover stayed"; return 1; }
+}
+
+@test "fix round 1 (Important 1): a file written into the scratch folder between its last look and its move is put back, untouched, and said" {
+  ignore_build
+  LS create >/dev/null; fill_window 01
+  run --separate-stderr PYL <<'PY'
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+real = L.quarantine
+def late_writer(r, path):
+    if path.name == "scratch":
+        (path / "late.txt").write_text("written meanwhile\n")
+    return real(r, path)
+L.quarantine = late_writer
+c = L._cleanup_window_locked(root, "01", time.time() + 20)
+print([str(w) for _, w in c.failed])
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = "['something was written into it while it was being removed, so it was put back']" ] || { echo "$output"; return 1; }
+  [ "$(cat "$S/late.txt")" = "written meanwhile" ] || { echo "the late file was not put back"; ls -R "$S"; return 1; }
+  no_quarantine
 }

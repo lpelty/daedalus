@@ -773,9 +773,8 @@ fd=os.open(sys.argv[1], os.O_RDWR|os.O_CREAT, 0o644); fcntl.flock(fd, fcntl.LOCK
   [ "$(first_line)" = "Daedalus session orientation: window 02, prime, $DAEDALUS_HOME" ] || { echo "$output"; return 1; }
   [ ! -f "$DAEDALUS_HOME/state/leases/01.json" ]
   [ "$(git -C "$T1" log -1 --format=%s lease/01)" = "kept work" ]
-  # (the context is JSON: the dash between the two parts arrives escaped); v0.13.3 Task 3: a kept worktree keeps its
-  # scratch and build output, and the sentence says so
-  case "$output" in *"Swept window 01: it was released and its session has ended; kept its worktree and branch "*"kept lease/01: 1 commit not on main; its scratch and build output stay with it."*) : ;; *) echo "no sweep sentence: $output"; return 1 ;; esac
+  # (the context is JSON: the dash between the two parts arrives escaped)
+  case "$output" in *"Swept window 01: it was released and its session has ended; kept its worktree and branch "*"kept lease/01: 1 commit not on main."*) : ;; *) echo "no sweep sentence: $output"; return 1 ;; esac
   [ -d "$T1" ]
   case "$output" in *"Numbered 02, not a lower number: 01 has unpromoted commits on lease/01"*) : ;; *) echo "no skip sentence: $output"; return 1 ;; esac
 }
