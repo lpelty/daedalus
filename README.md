@@ -338,14 +338,19 @@ keeps it until `python3 core/upgrade.py --forget-snapshot`, or until the
 end of a later `daedalus update` or a terminal run of `python3
 core/upgrade.py` finds the newest copy older than 14 days by its stamp and
 nothing in any copy missing from `target/` (v0.13.3; never at a session
-start, and any doubt keeps every copy). `--forget-snapshot` refuses while
+start). That run prints a line when it removes the copies, and when it keeps
+copies older than 14 days because one holds something `target/` lacks, a
+check could not finish or they could not be moved aside; nothing while the
+newest copy is younger than 14 days, or when a copy's folder is not one
+Daedalus wrote. `--forget-snapshot` refuses while
 anything in it is missing — `python3 core/upgrade.py --restore-help` lists what
 is, with the commands that bring each back (into a new repository under
 `state/upgrade-restore/` when the repository itself is gone). The copy covers
 every repository the upgrade can reach: those under `target/` (through a
 symlink too), every worktree of each wherever it is, and any repository cloned
 or checked out as a submodule inside one. A repository cloned into a window's
-scratch folder or `.claude/scratch/` is not copied (v0.13.3). A later run copies only what no
+scratch folder or `.claude/scratch/` is not copied (v0.13.3); a linked
+worktree of a target repository there is, even one moved there with `mv`. A later run copies only what no
 kept copy holds yet. A copy that would not fit in a session start is taken in
 the background, and changes nothing; no window is numbered, and `lease.sh`
 makes or changes none, until it is done; the next session start makes the
@@ -579,7 +584,8 @@ only its reflog holds, and the branch holds nothing `origin/<trunk>` lacks (a
 released window whose session is still open keeps both). The worktree is not
 deleted then but moved to `state/swept-trees/<NN>-<time>` with a `.swept.json`
 naming each branch's last commit — its scratch folder and untracked build
-output removed first (v0.13.3) — and kept 7 days — git-ignored files such as
+output removed first while there is time (v0.13.3; past the cleanup's time
+limits they go with the parked tree) — and kept 7 days — git-ignored files such as
 an `.env` go with it — before a later sweep deletes it; doctor lists what is
 there. Otherwise both stay, the
 sweep's line names which check kept them, and if the branch holds unpromoted
@@ -634,22 +640,34 @@ front of the delete and may refuse it as it did before 2026-10-15;
 
 Each window has a scratch folder for throwaway work, `worktrees/<NN>/scratch/`,
 made when its worktree is cut and at session start, which names it. A session
-holding no window uses `.claude/scratch/` (git-ignored). `daedalus start
+holding no window uses `.claude/scratch/` (git-ignored), and session start
+names that as its scratch ("Scratch for this session"). `daedalus start
 --window NN` points the session's `TMPDIR` at `worktrees/<NN>/scratch/tmp/`
 and sets `GIT_CEILING_DIRECTORIES` to the scratch folder, so git run there
-does not find the home's repository; a plain `claude` keeps the system's
-temporary directory.
+does not find the home's repository. A plain `claude` keeps the system's
+temporary directory, and so does a session numbered by the session-start
+hook rather than by `daedalus start --window`.
 
 `core/lease.sh clean [--dry-run] [PATH …]` removes the caller's window's
 scratch (it empties `tmp/` and keeps it) and its build output: each folder in
 its worktree named in `leases.build_output` (default `.build`, `__pycache__`,
-`.pytest_cache`; comma separated) in which git tracks nothing. With paths it
-removes only what is inside a scratch folder or such build output, never what
-another window holds. It refuses a path that is a link, anything on another
-volume, a build-output folder that is a repository of its own, and anything
-git tracks; a dependency checkout inside build output goes with it. Each
-entry is moved aside into `state/.cleaning-<pid>-<id>` first, then deleted. A
-direct-call visitor is refused. The tracked settings allow
+`.pytest_cache`; comma separated) in which git tracks nothing. For a session
+holding no window the no-path form cleans nothing; an entry of
+`.claude/scratch` goes by name (`core/lease.sh clean
+.claude/scratch/<name>`). With paths it removes an entry inside a scratch
+folder, or a build-output folder itself (a folder with a configured name
+inside a window's repository; a file or folder inside `.build` is refused),
+never what another window holds. It refuses anything git tracks (in
+`.claude/scratch`, anything the home's repository tracks), anything on
+another volume, and a build-output folder that is a repository of its own; a
+dependency checkout inside build output goes with it. A link inside a
+scratch folder is removed as a link, its target untouched; a link anywhere
+else is refused. A linked worktree of a target repository in scratch (made
+with `git worktree add`) is kept and named, with `git -C target/<repo>
+worktree remove <path>`; so is a `.git` file there that cannot be read. A
+standalone clone in scratch goes. Each entry is moved aside into
+`state/.cleaning-<pid>-<id>` first, then deleted. A direct-call visitor is
+refused. It prints one line per entry; what it deletes is not recorded. The tracked settings allow
 `Bash(core/lease.sh clean:*)`, so it runs without a prompt; whether auto mode
 honours that rule ahead of its classifier has not been checked headless, as
 it was for `release`. The refusal of `git clean -f` names it.
@@ -660,27 +678,40 @@ accepts them only typed plain: first on the line, from the home, with no
 letters, digits and `_ . / = @ : + , -` (a path with a space or a quote
 cannot be passed; the no-path form covers the window); then only `2>&1`,
 `>/dev/null` and `2>/dev/null`, each once, and at most one `| tail -N` or
-`| head -N`. Release's `--operator-said` value comes last, single-quoted or
-double-quoted with `$` only as a plain `$NAME`. Any other form is refused
-with the reason.
+`| tail -n N` (or `head`; `-n20` with no space is refused). Release's
+`--operator-said` value (release only) comes last: single-quoted with no
+apostrophe in it, or double-quoted with no backslash or backtick, and with
+`$` only as a plain `$NAME` among plain ASCII characters. Any other form is
+refused with the reason. This is a rule the guard did not have before; some
+forms of `release` it accepted until v0.13.2 are refused now.
 
 Cleanup also happens without being asked. When a sweep or `release --remove`
-removes a window's worktree, its build output and scratch go first; a window
-kept for its work keeps both, and the line says so. When a session ends and
-its window stays, its `scratch/tmp/` is emptied, unless another live session
-uses that folder as its temporary directory. Inside a hook's time budget each
-entry is only renamed aside; what the time does not reach, the next sweep or
-terminal start finishes. A disk or volume mounted inside a folder being
-deleted is never entered: the line names it, and after `umount -f <path>`
-the next sweep deletes what is left. `.claude/scratch/` is never cleaned
-without being asked.
+removes a window's worktree, its build output and scratch go first, while
+there is time: a sweep gives one window 20 seconds and all its cleanups 60,
+and past that they go with the parked worktree, deleted after 7 days. A
+window kept for its work keeps both, and the line says so. A linked worktree
+of a target in scratch stays, and so does the scratch folder holding it.
+When a session ends and its window stays, its `scratch/tmp/` is emptied,
+unless another live session uses that folder as its temporary directory (a
+session that moved to another window with `claim` counts). Inside a hook's
+time budget each entry is only renamed aside, and at a terminal start the
+deletes take 2 seconds at most; what is left, the next sweep or terminal
+start finishes. A volume mounted inside a folder is found before anything
+moves: `clean` refuses that folder, with a line to unmount it or remove it
+by hand, and a sweep leaves it to go with the parked worktree. One found
+after the folder was moved aside is never entered: the line names it, and
+after `umount -f <path>` the next sweep deletes what is left.
+`.claude/scratch/` is never cleaned without being asked.
 
-Each cleanup prints one line (`Window 03: removed its scratch (1.2 GB) and
-build output (430 MB).`) and is recorded in `state/cleanups.json`; the next
-session start says it once (`Cleaned up since last time: …`). Session start
-also says how much scratch is on disk, and where, when it is over
-`leases.scratch_report_mb` (default 500); a count that cannot finish within
-one second says nothing.
+Each cleanup done without being asked prints one line (`Window 03: removed
+its scratch (1.2 GB) and build output (430 MB).`) and is recorded in
+`state/cleanups.json`; the next session start says it once (`Cleaned up
+since last time: …`). One cut short before its worktree was parked is
+recorded too, and the next start says what went with the parked worktree.
+Session start also says how much scratch is on disk, and where, when it is
+over `leases.scratch_report_mb` (default 500). It says nothing when the
+count cannot finish within one second, when the start has no second to
+spare, or when all scratch together is under 1 MB.
 
 ## Service status (`core/status.py`)
 

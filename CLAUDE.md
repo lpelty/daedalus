@@ -95,8 +95,11 @@ never move or rename your own files into it: what is in it is deleted.
 - `core/lease.sh clean` removes your window's scratch (it empties `tmp/` and
   keeps it) and its build output (`.build`, `__pycache__`, `.pytest_cache`
   and any other name in `leases.build_output`, only where git tracks
-  nothing). `--dry-run` says what it would remove. With no window, name the
-  paths under `.claude/scratch/`. Repeat its lines.
+  nothing). `--dry-run` says what it would remove. With no window, the
+  no-path form cleans nothing: name each entry,
+  `core/lease.sh clean .claude/scratch/<name>`. Repeat its lines.
+- A checkout you made with `git worktree add` in scratch is kept, not
+  cleaned; remove it with the `git worktree remove` command its line names.
 - Never `rm -r` or `git clean` for this: they are refused, or stop to ask
   the operator. `clean` runs without a prompt.
 - Never type a path under `/tmp`. Write into the scratch folder instead; a
@@ -109,11 +112,13 @@ never move or rename your own files into it: what is in it is deleted.
 the guard accepts them only typed plain: first on the line, from the home,
 with nothing in front (no `cd`, no `./`, no full path, no variable, no
 wrapper) and nothing after but `2>&1`, `>/dev/null`, `2>/dev/null` and one
-`| tail -N` or `| head -N`. Arguments are plain words; a path with a space
-or a quote cannot be passed, so use the no-path form. `--operator-said`
-comes last, its words in single quotes, or in double quotes with `$` only as
-a plain `$NAME`. A refusal names the form; type it that way, as its own
-command.
+`| tail -N` or `| tail -n N` (with the space; `head` the same). Arguments
+are plain words; a path with a space or a quote cannot be passed, so use the
+no-path form. `--operator-said` is for `release` only and comes last: the
+operator's words in single quotes, or in double quotes when they contain an
+apostrophe. In double quotes there is no backslash or backtick, and no `$`
+unless the words are plain ASCII and each `$` is a plain `$NAME`. A refusal
+names the form; type it that way, as its own command.
 
 ## What the operator says, and what you run
 

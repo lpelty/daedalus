@@ -319,7 +319,8 @@ leases:
   # Optional (v0.13.3). Session start says how much scratch is on disk, and
   # where, when all the windows' scratch folders and .claude/scratch together
   # hold more than this many MB. A whole number; default 500. Nothing is said
-  # when the count cannot finish within one second.
+  # when the count cannot finish within one second, when the start has no
+  # second to spare, or when all scratch is under 1 MB, whatever this says.
   # scratch_report_mb: 500
 
 # Optional. daedalus start: how long the banner and the service lines stay on
