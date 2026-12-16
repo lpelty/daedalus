@@ -98,8 +98,10 @@ never move or rename your own files into it: what is in it is deleted.
   nothing). `--dry-run` says what it would remove. With no window, the
   no-path form cleans nothing: name each entry,
   `core/lease.sh clean .claude/scratch/<name>`. Repeat its lines.
-- A checkout you made with `git worktree add` in scratch is kept, not
-  cleaned; remove it with the `git worktree remove` command its line names.
+- A checkout you made with `git worktree add` from a target, in scratch, is
+  kept, not cleaned; remove it with the `git worktree remove` command its
+  line names. One you moved into scratch needs the `git worktree repair`
+  its line names first. A `cp -R` copy of a checkout is scratch, and goes.
 - Never `rm -r` or `git clean` for this: they are refused, or stop to ask
   the operator. `clean` runs without a prompt.
 - Never type a path under `/tmp`. Write into the scratch folder instead; a

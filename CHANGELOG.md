@@ -54,12 +54,17 @@ repository a build had cloned into a window.
   inside build output (a Swift package's `.build` holds one per package)
   goes with it. A link inside a scratch folder is removed as a link, its
   target never touched; a link anywhere else is refused.
-- A linked worktree of a target repository (a `git worktree add` into
-  scratch) is real work and is kept on every route. `clean` refuses it and
-  names `git -C target/<repo> worktree remove <path>`; a cleanup done without
-  being asked keeps it, says so, and leaves the window's scratch folder
-  where it is with it. A `.git` file there that cannot be read is kept too.
-  A standalone clone in scratch is throwaway and goes.
+- A checkout of a target repository in scratch (a `git worktree add` from
+  one of the home's targets) is real work, and git's own record of it,
+  read from files, decides. Kept on every route: `clean` refuses it and
+  names `git -C target/<repo> worktree remove <path>`. One moved into
+  scratch with `mv` is kept too, and its line names `git -C target/<repo>
+  worktree repair <path>` first. A copy of a checkout (`cp -R`) is scratch
+  and goes, and so does a standalone clone. A `.git` file or a record that
+  cannot be read keeps the entry, and the line says why.
+- When a kept checkout outlives its window, the scratch folder stays with
+  it. The next window with that number finds it there, and each typed
+  sweep says so until it is removed.
 - Everything is moved aside into `state/.cleaning-<pid>-<id>` first, then
   deleted. A visiting direct-call session is refused.
 - `clean` prints one line for each entry (`deleted:`, `would delete:`,
@@ -86,9 +91,9 @@ repository a build had cloned into a window.
   sweep removed.
 - Inside a hook's time budget nothing large is deleted where it stands: it
   is renamed aside first. At a terminal start the deletes together take at
-  most 2 seconds, so other terminals do not wait on the lease lock. Every
-  sweep and every terminal start finishes what an earlier cleanup set aside
-  ("Finished an interrupted cleanup (120 MB).").
+  most 2 seconds, so other terminals do not wait on the lease lock. Nothing
+  runs a sweep by itself: a later terminal start (2 seconds at a time) or a typed `core/lease.sh sweep` finishes what an earlier cleanup set aside
+  ("Finished an interrupted cleanup (120 MB)."), and the lines say so.
 - Each cleanup done without being asked prints one line, such as `Window 03:
   removed its scratch (1.2 GB) and build output (430 MB).`, and is recorded
   in `state/cleanups.json`. The next session start says it once: `Cleaned up
@@ -100,8 +105,9 @@ repository a build had cloned into a window.
   is over `leases.scratch_report_mb` (default 500).
 - `core/upgrade.py`: the safety copy no longer walks into a window's scratch
   folder or `.claude/scratch/`, so a repository cloned there is not copied.
-  A linked worktree of a target repository there is still copied, even one
-  moved there with `mv`.
+  The copy takes from scratch exactly what the cleaner keeps: a checkout of
+  a target, even one moved there with `mv`, and one whose record cannot be
+  read. A copy of a checkout is not copied.
 - The upgrade's safety copies are removed, all together, when the newest is
   older than 14 days (by the stamp in its name) when the run ends, and
   nothing in any of them is missing from `target/`. This runs only at the
@@ -175,7 +181,7 @@ re-runs nothing. If you track PROP-049, this release closes it.
   that folder. A sweep leaves such a folder to go with the parked worktree,
   and its line says so. One found only after the folder was moved aside, or
   in a leftover, is never entered: the line names it, and after
-  `umount -f <path>` the next sweep deletes what is left.
+  `umount -f <path>`, a later terminal start (2 seconds at a time) or a typed `core/lease.sh sweep` deletes what is left.
 - A malformed `leases.build_output` stops a typed `clean` before it cleans
   anything, the line naming the key. The cleanups done without being asked
   still remove scratch, and say the build output was not removed.
@@ -195,6 +201,8 @@ re-runs nothing. If you track PROP-049, this release closes it.
 - A linked worktree moved into scratch with `mv` is found only when the
   cleanup has time to look inside the folder; a sweep with no time parks it
   with the worktree for 7 days.
+- A linked worktree in scratch of a repository that is not one of the
+  home's targets is deleted with the window, uncommitted changes included.
 - A `.git` created inside build output while the cleaner is scanning it may
   be missed. A checkout that has lost all its refs and its index looks like a
   new repository with no commits, and its untracked build output is cleaned.

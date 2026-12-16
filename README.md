@@ -662,10 +662,15 @@ never what another window holds. It refuses anything git tracks (in
 another volume, and a build-output folder that is a repository of its own; a
 dependency checkout inside build output goes with it. A link inside a
 scratch folder is removed as a link, its target untouched; a link anywhere
-else is refused. A linked worktree of a target repository in scratch (made
-with `git worktree add`) is kept and named, with `git -C target/<repo>
-worktree remove <path>`; so is a `.git` file there that cannot be read. A
-standalone clone in scratch goes. Each entry is moved aside into
+else is refused. A checkout of a target repository in scratch (made with
+`git worktree add` from a target) is kept, and git's own record of it, read
+from files, decides: one git records here is named with `git -C
+target/<repo> worktree remove <path>`; one moved here with `mv` is kept and
+named with `git -C target/<repo> worktree repair <path>` first; a `.git`
+file or a record that cannot be read keeps the entry, with the reason. A
+copy of a checkout (`cp -R`) is scratch and goes, and so does a standalone
+clone. A linked worktree of a repository that is not one of the home's
+targets goes, uncommitted changes included. Each entry is moved aside into
 `state/.cleaning-<pid>-<id>` first, then deleted. A direct-call visitor is
 refused. It prints one line per entry; what it deletes is not recorded. The tracked settings allow
 `Bash(core/lease.sh clean:*)`, so it runs without a prompt; whether auto mode
@@ -689,18 +694,20 @@ Cleanup also happens without being asked. When a sweep or `release --remove`
 removes a window's worktree, its build output and scratch go first, while
 there is time: a sweep gives one window 20 seconds and all its cleanups 60,
 and past that they go with the parked worktree, deleted after 7 days. A
-window kept for its work keeps both, and the line says so. A linked worktree
-of a target in scratch stays, and so does the scratch folder holding it.
+window kept for its work keeps both, and the line says so. A checkout of a
+target in scratch stays, and so does the scratch folder holding it; the next
+window with that number finds it there, and each typed sweep says so until
+it is removed.
 When a session ends and its window stays, its `scratch/tmp/` is emptied,
 unless another live session uses that folder as its temporary directory (a
 session that moved to another window with `claim` counts). Inside a hook's
 time budget each entry is only renamed aside, and at a terminal start the
-deletes take 2 seconds at most; what is left, the next sweep or terminal
-start finishes. A volume mounted inside a folder is found before anything
+deletes take 2 seconds at most; nothing runs a sweep by itself, so what is
+left a later terminal start (2 seconds at a time) or a typed `core/lease.sh sweep` finishes. A volume mounted inside a folder is found before anything
 moves: `clean` refuses that folder, with a line to unmount it or remove it
 by hand, and a sweep leaves it to go with the parked worktree. One found
 after the folder was moved aside is never entered: the line names it, and
-after `umount -f <path>` the next sweep deletes what is left.
+after `umount -f <path>`, a later terminal start (2 seconds at a time) or a typed `core/lease.sh sweep` deletes what is left.
 `.claude/scratch/` is never cleaned without being asked.
 
 Each cleanup done without being asked prints one line (`Window 03: removed
