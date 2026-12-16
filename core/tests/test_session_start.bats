@@ -178,6 +178,76 @@ PY
   [ -d "$DAEDALUS_HOME/.claude/scratch" ] && [ ! -L "$DAEDALUS_HOME/.claude/scratch" ]
 }
 
+# v0.13.3 Task 4 (PROP-049 §4.4): what was cleaned up since the last start, and how much scratch is on disk
+@test "a cleanup in a closed window is reported at the next session start, once" {
+  for r in "$T" "$T/sub"; do printf '.build/\n' >> "$r/.git/info/exclude"; done
+  p1="$(live_pid)"; registry_entry "$p1" sA interactive cli daedalus-01
+  start sA startup >/dev/null
+  S="$DAEDALUS_HOME/worktrees/01/scratch"; W="$DAEDALUS_HOME/worktrees/01/thing"
+  mkdir -p "$S/copy" "$W/.build"
+  head -c 2000000 /dev/zero > "$S/copy/big"; head -c 1000000 /dev/zero > "$W/.build/o"
+  DAEDALUS_SESSION_ID=sA bash "$DAEDALUS_HOME/core/lease.sh" release 01 >/dev/null
+  # the window's session ends: its end cleans and parks the window, and prints nothing anyone reads
+  run bash -c "printf '{\"session_id\":\"sA\",\"reason\":\"prompt_input_exit\"}' | python3 '$DAEDALUS_HOME/core/leaselib.py' session-end"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -e "$S" ] || { echo "the session end did not clean window 01"; ls -R "$DAEDALUS_HOME/worktrees"; return 1; }
+  kill "$p1"; wait "$p1" 2>/dev/null || true
+  p2="$(live_pid)"; registry_entry "$p2" sB interactive cli daedalus-01
+  run start sB startup; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Cleaned up since last time: window 01, scratch (2.0 MB) and build output (1.0 MB)."*) : ;; *) echo "$output"; return 1 ;; esac
+  # once: not at this session's next start, nor at another's
+  run start sB resume
+  case "$output" in *"Cleaned up since last time"*) echo "said again: $output"; return 1 ;; esac
+  p3="$(live_pid)"; registry_entry "$p3" sC interactive cli daedalus-02
+  run start sC startup
+  case "$output" in *"Cleaned up since last time"*) echo "said again: $output"; return 1 ;; esac
+  # a cleanup this start made itself (its reclaim of a released window whose session ended) is said by that line,
+  # and not again as "since last time", at this start or the next
+  mkdir -p "$DAEDALUS_HOME/worktrees/02/scratch/copy"; head -c 3000000 /dev/zero > "$DAEDALUS_HOME/worktrees/02/scratch/copy/big"
+  DAEDALUS_SESSION_ID=sC bash "$DAEDALUS_HOME/core/lease.sh" release 02 >/dev/null
+  kill "$p3"; wait "$p3" 2>/dev/null || true
+  p4="$(live_pid)"; registry_entry "$p4" sD interactive cli daedalus-02
+  run start sD startup; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Swept window 02"*"Window 02: removed its scratch (3.0 MB)."*) : ;; *) echo "no reclaim cleanup line: $output"; return 1 ;; esac
+  case "$output" in *"Cleaned up since last time"*) echo "said twice at the start that made it: $output"; return 1 ;; esac
+  p5="$(live_pid)"; registry_entry "$p5" sE interactive cli daedalus-03
+  run start sE startup
+  case "$output" in *"Cleaned up since last time"*) echo "said again at the next start: $output"; return 1 ;; esac
+}
+
+@test "session start says how much scratch is on disk when it is over leases.scratch_report_mb, and nothing when under" {
+  p1="$(live_pid)"; registry_entry "$p1" sA interactive cli daedalus-01
+  start sA startup >/dev/null
+  head -c 3000000 /dev/zero > "$DAEDALUS_HOME/worktrees/01/scratch/big"
+  mkdir -p "$DAEDALUS_HOME/.claude/scratch"; head -c 1000000 /dev/zero > "$DAEDALUS_HOME/.claude/scratch/x"
+  # 4 MB is under the default 500 MB: nothing
+  run start sA resume; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Scratch on disk"*) echo "said under the default: $output"; return 1 ;; esac
+  printf 'leases:\n  scratch_report_mb: 2\n' >> "$DAEDALUS_HOME/config.yaml"
+  run start sA resume; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Scratch on disk: 4.0 MB (window 01: 3.0 MB; .claude/scratch: 1.0 MB). core/lease.sh clean empties this window's."*) : ;; *) echo "$output"; return 1 ;; esac
+  [ "$(printf '%s' "$output" | grep -o 'Scratch on disk' | wc -l | tr -d ' ')" = "1" ] || { echo "$output"; return 1; }
+  sed -i '' 's/scratch_report_mb: 2/scratch_report_mb: 10/' "$DAEDALUS_HOME/config.yaml"
+  run start sA resume; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Scratch on disk"*) echo "said under the threshold: $output"; return 1 ;; esac
+  # a value that is not a whole number is the default
+  sed -i '' 's/scratch_report_mb: 10/scratch_report_mb: lots/' "$DAEDALUS_HOME/config.yaml"
+  run start sA resume; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Scratch on disk"*) echo "an unreadable threshold was not the default: $output"; return 1 ;; esac
+}
+
+@test "a home with no windows and no scratch prints nothing new at session start" {
+  printf 'leases:\n  scratch_report_mb: 0\n' >> "$DAEDALUS_HOME/config.yaml"
+  run start sH startup; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Cleaned up since last time"*|*"Scratch on disk"*) echo "$output"; return 1 ;; esac
+  [ ! -e "$DAEDALUS_HOME/state/cleanups.json" ] || { echo "a record was written with nothing cleaned"; return 1; }
+  # a corrupt record is no error and says nothing
+  printf '{oops' > "$DAEDALUS_HOME/state/cleanups.json"
+  run start sH resume; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  case "$output" in *"Cleaned up since last time"*|*"Scratch on disk"*|*Traceback*) echo "$output"; return 1 ;; esac
+  first_line >/dev/null || { echo "no context: $output"; return 1; }
+}
+
 @test "a second interactive window numbers 02 and does not take the pen; a derived registry name gets the one-time /rename courtesy" {
   p1="$(live_pid)"; registry_entry "$p1" sA interactive cli daedalus-01; start sA startup >/dev/null
   p2="$(live_pid)"; registry_entry "$p2" sB interactive cli daedalus-x7

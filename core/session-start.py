@@ -427,6 +427,27 @@ def main() -> int:
                 bind_notes.append(SCRATCH_LINE % ll.scratch_dir(root, own))
         except Exception:
             pass
+    # v0.13.3 Task 4 (PROP-049 §4.4, field report 2026-12-15): a cleanup at a session's end or in another terminal's
+    # sweep printed its line where nobody read it, and scratch grew unseen. Each start says, once, what was cleaned
+    # up since the last one (state/cleanups.json; a cleanup this start's own reclaim made was said by its own line),
+    # and how much scratch is on disk when that is over leases.scratch_report_mb — counted within one second, and
+    # only while the start's budget has a second to spare. A visitor writes nothing (marking seen is a write) and is
+    # told neither. Nothing here can break or slow the start: any failure, a corrupt file, a count out of time, says
+    # nothing.
+    if ll is not None and not visitor and sid:
+        try:
+            cleaned = ll.unseen_cleanups(root)
+            if cleaned:
+                bind_notes.append("\n".join(cleaned))
+        except Exception:
+            pass
+        try:
+            if time.time() + ll.CENSUS_SECS <= started_at + ADD_BUDGET_SECS:
+                line = ll.scratch_line(root, time.time() + ll.CENSUS_SECS)
+                if line:
+                    bind_notes.append(line)
+        except Exception:
+            pass
     # The board at start (§4.3), rendered HERE after the bind: an event's hooks
     # run in parallel, so lease-board.py on SessionStart could not be ordered
     # after the numbering and might show this window unleased. Same render,

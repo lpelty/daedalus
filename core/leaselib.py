@@ -4372,7 +4372,9 @@ def clear_swept_trees_locked(root: Path, nn: str, lease: dict, timeout: int = 20
     # time left, or an exception in the cleanup, a borrowed scratch/tmp still stays where it is, and so does scratch/
     borrowed = has_tree and bool(tmp_borrowers(root, nn))
     if has_tree and trash_unsafe(root) is None:
-        c = _cleanup_window_locked(root, nn, by)
+        # v0.13.3 Task 4 (task 3 review): this decision is the cleanup's too — read once. Read again in the cleanup, a
+        # record written between the two reads gave a line saying the temporary folder stays while it was parked
+        c = _cleanup_window_locked(root, nn, by, borrowed=borrowed)
     entry, failed = remove_swept_trees_locked(root, nn, lease, timeout=timeout, keep_scratch=borrowed)
     if c is not None and said is not None:
         said.extend(_safe_lines(root, c, parked=entry))
@@ -6073,11 +6075,234 @@ KIND_SCRATCH, KIND_BUILD, KIND_TMP = "scratch", "build output", "temporary files
 SCRATCH_STAYS = "its scratch and build output stay with it"
 
 
+# --- The record of each cleanup (v0.13.3 Task 4, PROP-049 §4.4) ----------------------------------------------------
+# PROP-049 (field report, 2026-12-15): a cleanup at a session's end, or in a sweep run from another terminal, printed
+# its line where nobody read it, and the operator could not tell what Daedalus had deleted or that it had. Each
+# automatic cleanup is now recorded, and the next session start says it once ("Cleaned up since last time: ...").
+#
+# state/cleanups.json — the file's format, for every writer (this module's note_cleanup; core/update.py writes the
+# same entry through a helper of its own, since it must not import leaselib):
+#   - a JSON list of entries, oldest first; a writer appends and keeps the newest CLEANUPS_KEEP (50), dropping the
+#     oldest;
+#   - an entry: {"at": local time "%Y-%m-%dT%H:%M:%S", "window": a window number "NN", or "home" (CLEANUP_HOME) for
+#     a cleanup that belongs to no window (safety copies, update backups), "kind": "scratch" | "build output" |
+#     "temporary files" | "safety copies" | "update backups", "bytes": whole number freed, "seen": false};
+#   - a writer holds an exclusive flock on state/cleanups.lock while it reads, changes and writes the file (waiting
+#     at most CLEANUPS_LOCK_SECS, and writing anyway when it stays busy), and replaces the file atomically: a
+#     temporary file in state/, then os.replace. A file that is not a JSON list is replaced, never an error;
+#   - a reader tolerates fields it does not know (kept as they are), a missing "seen" (unseen), and entries that are
+#     not objects or whose bytes are not a whole number (never said, kept until they age out).
+CLEANUPS_FILE = "state/cleanups.json"
+CLEANUPS_LOCK = "state/cleanups.lock"
+CLEANUPS_KEEP = 50
+CLEANUPS_LOCK_SECS = 1.0
+CLEANUP_HOME = "home"
+# what this process recorded: a session start whose own reclaim cleaned a window printed that cleanup's line already,
+# so its "since last time" leaves those entries out (and marks them seen) — said once
+_NOTED_HERE: List[Tuple[str, str, str, int]] = []
+
+
+@contextlib.contextmanager
+def _cleanups_locked(root: Path) -> Iterator[None]:
+    """state/cleanups.lock held exclusively for at most CLEANUPS_LOCK_SECS of waiting; the body runs anyway when it
+    stays busy or cannot be opened (a lost entry costs a line; a hook that waits costs the start)."""
+    fd = None
+    try:
+        fd = os.open(str(root / CLEANUPS_LOCK), os.O_RDWR | os.O_CREAT, 0o644)
+        until = time.time() + CLEANUPS_LOCK_SECS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= until:
+                    break
+                time.sleep(0.02)
+    except OSError:
+        fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _read_cleanups(root: Path) -> list:
+    """The entries of state/cleanups.json; [] when it is missing or is not a JSON list."""
+    try:
+        d = json.loads((root / CLEANUPS_FILE).read_text())
+    except (OSError, ValueError, UnicodeDecodeError):
+        return []
+    return d if isinstance(d, list) else []
+
+
+def _write_cleanups(root: Path, entries: list) -> None:
+    """Write the newest CLEANUPS_KEEP <entries>, atomically (a temporary file, then os.replace)."""
+    f = root / CLEANUPS_FILE
+    tmp = f.parent / (".cleanups.%d.tmp" % os.getpid())
+    try:
+        tmp.write_text(json.dumps(entries[-CLEANUPS_KEEP:]) + "\n")
+        os.replace(str(tmp), str(f))
+    finally:
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
+
+
 def note_cleanup(root: Path, nn: str, kind: str, nbytes: int) -> None:
-    """Record one automatic cleanup — window <nn>, <kind> ("scratch", "build output" or "temporary files"),
-    <nbytes> freed — for the next session start to say. Task 4 of v0.13.3 writes the record; until then it does
-    nothing. Never raises."""
-    return None
+    """Record one automatic cleanup — window <nn> (or CLEANUP_HOME), <kind>, <nbytes> freed — in
+    state/cleanups.json (its format: the comment above), for the next session start to say. Never raises."""
+    try:
+        entry = {"at": now_stamp(), "window": str(nn), "kind": str(kind), "bytes": int(nbytes), "seen": False}
+        (root / "state").mkdir(parents=True, exist_ok=True)
+        with _cleanups_locked(root):
+            _write_cleanups(root, _read_cleanups(root) + [entry])
+        _NOTED_HERE.append((entry["at"], entry["window"], entry["kind"], entry["bytes"]))
+    except Exception:
+        pass
+
+
+def _cleanup_said_here(e: dict) -> bool:
+    return (e.get("at"), e.get("window"), e.get("kind"), e.get("bytes")) in _NOTED_HERE
+
+
+def unseen_cleanups(root: Path) -> List[str]:
+    """The cleanups recorded since they were last said, one sentence per window — `Cleaned up since last time:
+    window 03, scratch (1.2 GB) and build output (430 MB).`, a home cleanup without the word window — windows in
+    number order, home last, each kind once with its bytes summed. Every entry is marked seen. An entry this
+    process recorded is marked seen and not said: its own line said it. [] when there is nothing, or the file
+    cannot be read. Never raises."""
+    try:
+        if not (root / CLEANUPS_FILE).exists():
+            return []
+        with _cleanups_locked(root):
+            entries = _read_cleanups(root)
+            fresh = [e for e in entries if isinstance(e, dict) and e.get("seen") is not True]
+            if not fresh:
+                return []
+            for e in fresh:
+                e["seen"] = True
+            _write_cleanups(root, entries)
+    except Exception:
+        return []
+    by: Dict[str, Dict[str, int]] = {}
+    for e in fresh:
+        w, k, n = e.get("window"), e.get("kind"), e.get("bytes")
+        if not (isinstance(w, str) and w and isinstance(k, str) and k) or isinstance(n, bool) \
+                or not isinstance(n, int) or n <= 0 or _cleanup_said_here(e):
+            continue
+        kinds = by.setdefault(w, {})
+        kinds[k] = kinds.get(k, 0) + n
+    lines = []
+    for w in sorted(by, key=lambda w: (w == CLEANUP_HOME, w)):
+        parts = ["%s (%s)" % (k, size_words(n)) for k, n in by[w].items()]
+        said = parts[0] if len(parts) == 1 else "%s and %s" % (", ".join(parts[:-1]), parts[-1])
+        lines.append("Cleaned up since last time: %s%s." % ("" if w == CLEANUP_HOME else "window %s, " % w, said))
+    return lines
+
+
+# --- How much scratch is on disk (v0.13.3 Task 4, PROP-049 §4.4) --------------------------------------------------
+# PROP-049 (field report, 2026-12-15): scratch grew unseen until the disk was short (one copy left behind was 8.8 GB).
+# Session start now says, in one line, how much scratch exists and where when it is over leases.scratch_report_mb.
+# The count has a time limit (CENSUS_SECS at session start) and says nothing when it cannot finish.
+SCRATCH_REPORT_KEY = "leases.scratch_report_mb"
+SCRATCH_REPORT_DEFAULT_MB = 500
+CENSUS_SECS = 1.0
+
+
+class CensusCut(Exception):
+    """scratch_census ran out of time."""
+
+
+def _bytes_by(path: Path, deadline: float) -> int:
+    """tree_bytes, within <deadline> (raises CensusCut past it). No link is followed; a link counts as itself."""
+    def used(st: os.stat_result) -> int:
+        blocks = getattr(st, "st_blocks", None)
+        return blocks * 512 if blocks is not None else st.st_size
+    st = _lstat(path)
+    if st is None:
+        return 0
+    total = used(st)
+    if not stat.S_ISDIR(st.st_mode):
+        return total
+    stack = [str(path)]
+    while stack:
+        if time.time() > deadline:
+            raise CensusCut()
+        try:
+            it = os.scandir(stack.pop())
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                try:
+                    s = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                total += used(s)
+                if stat.S_ISDIR(s.st_mode):
+                    stack.append(e.path)
+    return total
+
+
+def scratch_census(root: Path, deadline: Optional[float] = None) -> List[Tuple[str, int]]:
+    """(place, bytes) for each window's scratch folder that is a plain folder — "window NN", in number order, its
+    tmp/ included — then .claude/scratch (".claude/scratch") when it is one. A scratch folder that is a link is not
+    counted (nothing is followed). Raises CensusCut past <deadline> (default CENSUS_SECS from now)."""
+    by = deadline if deadline is not None else time.time() + CENSUS_SECS
+    if time.time() > by:
+        raise CensusCut()
+    out: List[Tuple[str, int]] = []
+    try:
+        names = sorted(os.listdir(str(root / "worktrees")))
+    except OSError:
+        names = []
+    for nn in names:
+        if not valid_id(nn) or nn == "prime":
+            continue
+        sd = root / "worktrees" / nn / "scratch"
+        wst, st = _lstat(root / "worktrees" / nn), _lstat(sd)
+        if wst is None or not stat.S_ISDIR(wst.st_mode) or st is None or not stat.S_ISDIR(st.st_mode):
+            continue
+        out.append(("window %s" % nn, _bytes_by(sd, by)))
+    cd = root / ".claude" / "scratch"
+    cst, st = _lstat(root / ".claude"), _lstat(cd)
+    if cst is not None and stat.S_ISDIR(cst.st_mode) and st is not None and stat.S_ISDIR(st.st_mode):
+        out.append((".claude/scratch", _bytes_by(cd, by)))
+    return out
+
+
+def scratch_report_mb(root: Path, timeout: float = 1.0) -> int:
+    """config leases.scratch_report_mb: a whole number of MB; SCRATCH_REPORT_DEFAULT_MB when it is not set, is not
+    a whole number, or cannot be read within <timeout>."""
+    try:
+        code, raw, _ = v._lib_full(root, "cfg %s 2>/dev/null || true" % SCRATCH_REPORT_KEY, timeout=timeout)
+    except Exception:
+        return SCRATCH_REPORT_DEFAULT_MB
+    raw = (raw or "").strip()
+    return int(raw) if code == 0 and re.fullmatch(r"[0-9]+", raw) else SCRATCH_REPORT_DEFAULT_MB
+
+
+def scratch_line(root: Path, deadline: Optional[float] = None) -> Optional[str]:
+    """`Scratch on disk: 2.1 GB (window 02: 1.6 GB; .claude/scratch: 0.5 GB). core/lease.sh clean empties this
+    window's.` when the scratch on disk totals more than leases.scratch_report_mb; None when it does not, when there
+    is none, or when the count and the config read do not finish by <deadline> (default CENSUS_SECS from now)."""
+    by = deadline if deadline is not None else time.time() + CENSUS_SECS
+    try:
+        places = [(p, n) for p, n in scratch_census(root, by) if n > 0]
+    except CensusCut:
+        return None
+    total = sum(n for _, n in places)
+    if total <= 0:
+        return None
+    left = by - time.time()
+    if left < 0.05:
+        return None
+    if total <= scratch_report_mb(root, timeout=left) * 10 ** 6 or time.time() > by:
+        return None
+    return "Scratch on disk: %s (%s). core/lease.sh clean empties this window's." % (
+        size_words(total), "; ".join("%s: %s" % (p, size_words(n)) for p, n in places))
 
 
 # v0.13.3 Task 3 fix round 1 (Important 1): `daedalus start --window NN` points a session's TMPDIR at window NN's
@@ -6312,7 +6537,7 @@ def _drop_scratch_folder(root: Path, c: _Cleanup, nn: str, deadline: float) -> N
 
 
 def _cleanup_window_locked(root: Path, nn: str, deadline: float, whole: bool = True,
-                           caller: Optional[str] = None) -> _Cleanup:
+                           caller: Optional[str] = None, borrowed: Optional[bool] = None) -> _Cleanup:
     """The automatic cleanup of window <nn>, within <deadline> (an absolute time.time()): <whole> — the window goes
     (its worktree parked by a sweep, or deleted by release --remove): its build output, everything in its scratch,
     then the scratch folder itself; else only what is in scratch/tmp/, the session's temporary folder (a session's
@@ -6320,12 +6545,14 @@ def _cleanup_window_locked(root: Path, nn: str, deadline: float, whole: bool = T
     scratch/tmp/ is left alone when another live session borrows it (tmp_borrowers; for <whole>, the rest of the
     scratch still goes and tmp/ with what is in it stays); <caller> — the session deleting its own window: its
     tmp/ is emptied and stays (its TMPDIR for the rest of the session). note_cleanup is called for each kind that
-    freed something. CALLER HOLDS THE LOCK (the cleaner takes none). Never raises (ruling B); KeyboardInterrupt and
-    SystemExit go through."""
+    freed something. <borrowed>: the caller's own decision whether tmp/ is borrowed (clear_swept_trees_locked, which
+    parks the tree by it); None — read here. CALLER HOLDS THE LOCK (the cleaner takes none). Never raises (ruling
+    B); KeyboardInterrupt and SystemExit go through."""
     c = _Cleanup(nn)
     staged: list = []
     # fix round 2 (Important 1): who borrows tmp/ is read first, whatever the time — reading the records never waits
-    borrowed = bool(tmp_borrowers(root, nn, but=caller))
+    if borrowed is None:
+        borrowed = bool(tmp_borrowers(root, nn, but=caller))
     if borrowed:
         c.tmp_stays = "borrowed"
         if not whole:

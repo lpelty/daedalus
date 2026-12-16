@@ -4652,3 +4652,146 @@ PY
   [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
   [ "$output" = "removed the lease of window 01 (stale); kept its worktree and branch — kept lease/01: 1 commit not on main" ] || { echo "$output"; return 1; }
 }
+
+# --- v0.13.3 Task 4: the record of each cleanup, for the next session start (PROP-049 §4.4) ----------------------
+
+@test "state/cleanups.json keeps the newest 50; a corrupt file is replaced, never an error" {
+  run --separate-stderr PYL <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1]); f = root / "state" / "cleanups.json"
+for bad in ("{not json", '{"a": 1}', "[1, 2", "\xff\xfe"):
+    f.write_bytes(bad.encode("latin-1"))
+    assert L.unseen_cleanups(root) == [], bad              # a corrupt file says nothing and raises nothing
+    L.note_cleanup(root, "01", "scratch", 1000)
+    d = json.loads(f.read_text())
+    assert isinstance(d, list) and len(d) == 1, (bad, d)
+    e = d[0]
+    assert (e["window"], e["kind"], e["bytes"], e["seen"]) == ("01", "scratch", 1000, False), e
+    assert isinstance(e["at"], str) and e["at"], e
+for i in range(60):
+    L.note_cleanup(root, "02", "build output", i + 1)
+d = json.loads(f.read_text())
+assert len(d) == 50, len(d)
+assert [e["bytes"] for e in d] == list(range(11, 61)), [e["bytes"] for e in d]
+# no temporary file is left beside it
+left = [p.name for p in f.parent.iterdir() if p.name.startswith(".cleanups") or p.name.startswith("cleanups.json.")]
+assert not left, left
+# a state/ that cannot be written: never an error
+f.unlink(); (root / "state").chmod(0o500)
+try:
+    L.note_cleanup(root, "03", "scratch", 5)
+finally:
+    (root / "state").chmod(0o700)
+print("ok")
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = ok ] || { echo "$output / $stderr"; return 1; }
+}
+
+@test "unseen_cleanups: one sentence per window with its kinds joined, a home cleanup without the word window, another writer's entry read, each said once" {
+  run --separate-stderr PYL <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1]); f = root / "state" / "cleanups.json"
+entries = [
+    {"at": "2026-12-15T09:00:00", "window": "03", "kind": "scratch", "bytes": 1200000000, "seen": False},
+    {"at": "2026-12-15T09:00:00", "window": "01", "kind": "scratch", "bytes": 9000000, "seen": True},
+    "not an entry",
+    {"at": "2026-12-15T09:00:01", "window": "03", "kind": "build output", "bytes": 430000000, "seen": False},
+    # another writer's entry: no seen field, a field this reader does not know
+    {"at": "2026-12-15T09:01:00", "window": "home", "kind": "safety copies", "bytes": 384000000, "by": "update"},
+    {"at": "2026-12-15T09:01:00", "window": "home", "kind": "update backups", "bytes": 2000000, "seen": False},
+    {"at": "2026-12-15T09:02:00", "window": "10", "kind": "temporary files", "bytes": 3000000, "seen": False},
+    {"at": "2026-12-15T09:02:00", "window": "10", "kind": "temporary files", "bytes": 1000000, "seen": False},
+    {"at": "2026-12-15T09:02:00", "window": "04", "kind": "scratch", "bytes": "many", "seen": False},
+]
+f.write_text(json.dumps(entries))
+print("\n".join(L.unseen_cleanups(root)))
+print("--")
+print("\n".join(L.unseen_cleanups(root)))
+d = json.loads(f.read_text())
+assert all(e.get("seen") is True for e in d if isinstance(e, dict)), d
+assert any(isinstance(e, dict) and e.get("by") == "update" for e in d), d
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  expected="Cleaned up since last time: window 03, scratch (1.2 GB) and build output (430 MB).
+Cleaned up since last time: window 10, temporary files (4.0 MB).
+Cleaned up since last time: safety copies (384 MB) and update backups (2.0 MB).
+--"
+  [ "$output" = "$expected" ] || { echo "$output"; return 1; }
+}
+
+@test "scratch_census: each window's scratch and .claude/scratch with its size, tmp/ counted; a link is not followed; out of time it raises" {
+  mkdir -p "$DAEDALUS_HOME/worktrees/02/scratch/tmp" "$DAEDALUS_HOME/worktrees/01/scratch" "$DAEDALUS_HOME/.claude/scratch" \
+           "$DAEDALUS_HOME/worktrees/notawindow/scratch" "$BATS_TEST_TMPDIR/elsewhere"
+  head -c 1000000 /dev/zero > "$DAEDALUS_HOME/worktrees/02/scratch/a"
+  head -c 2000000 /dev/zero > "$DAEDALUS_HOME/worktrees/02/scratch/tmp/b"
+  head -c 500000 /dev/zero > "$DAEDALUS_HOME/.claude/scratch/c"
+  head -c 3000000 /dev/zero > "$BATS_TEST_TMPDIR/elsewhere/big"
+  head -c 3000000 /dev/zero > "$DAEDALUS_HOME/worktrees/notawindow/scratch/big"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$DAEDALUS_HOME/worktrees/01/scratch/link"
+  mkdir -p "$DAEDALUS_HOME/worktrees/03"; ln -s "$BATS_TEST_TMPDIR/elsewhere" "$DAEDALUS_HOME/worktrees/03/scratch"
+  run --separate-stderr PYL <<'PY'
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+root = Path(sys.argv[1])
+got = dict(L.scratch_census(root))
+assert set(got) == {"window 01", "window 02", ".claude/scratch"}, got
+assert 3000000 <= got["window 02"] < 3100000, got
+assert got["window 01"] < 100000, got
+assert 500000 <= got[".claude/scratch"] < 600000, got
+assert list(dict(L.scratch_census(root)))[-1] == ".claude/scratch"
+try:
+    L.scratch_census(root, deadline=time.time() - 1)
+except L.CensusCut:
+    print("cut")
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  [ "$output" = cut ] || { echo "$output / $stderr"; return 1; }
+}
+
+@test "a sweep records each cleanup it said, once, with its kinds; a session end's cleanup of a window's temporary folder is recorded too" {
+  ignore_build
+  LS create >/dev/null; fill_window 01; released_ended 01
+  run LS sweep; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "Window 01: removed its scratch (2.0 MB) and build output (1.1 MB)." || { echo "$output"; return 1; }
+  run python3 -c 'import json,sys; print("\n".join("%s %s %s" % (e["window"], e["kind"], e["seen"]) for e in json.load(open(sys.argv[1]))))' "$DAEDALUS_HOME/state/cleanups.json"
+  [ "$output" = $'01 scratch False\n01 build output False' ] || { echo "$output"; return 1; }
+  # a window that stays: its session end empties its temporary folder, and that is recorded as temporary files
+  LS create >/dev/null; held_live 02 sB
+  mkdir -p "$DAEDALUS_HOME/worktrees/02/scratch/tmp/t"; head -c 200000 /dev/zero > "$DAEDALUS_HOME/worktrees/02/scratch/tmp/t/f"
+  run SEND sB; [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  run python3 -c 'import json,sys; print("\n".join("%s %s" % (e["window"], e["kind"]) for e in json.load(open(sys.argv[1]))))' "$DAEDALUS_HOME/state/cleanups.json"
+  [ "$output" = $'01 scratch\n01 build output\n02 temporary files' ] || { echo "$output"; return 1; }
+}
+
+@test "task 3 review: a sweep decides once whether a window's temporary folder is borrowed — a record that appears during the cleanup does not make its line say the folder stays while the tree is parked" {
+  ignore_build
+  LS create >/dev/null; fill_window 01; released_ended 01
+  run --separate-stderr PYL <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/core")
+import leaselib as L
+calls = []
+real = L.tmp_borrowers
+def appears_later(root, nn, but=None):
+    calls.append(nn)
+    return [] if len(calls) == 1 else ["sLate"]       # a borrower recorded between the first read and any later one
+L.tmp_borrowers = appears_later
+print("\n".join(L.sweep(Path(sys.argv[1]))))
+print("reads of 01: %d" % calls.count("01"))
+PY
+  [ "$status" -eq 0 ] || { echo "$output / $stderr"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "Window 01: removed its scratch (2.0 MB) and build output (1.1 MB)." || { echo "$output"; return 1; }
+  if printf '%s\n' "$output" | grep -q "stays"; then echo "the line says the temporary folder stays: $output"; return 1; fi
+  printf '%s\n' "$output" | grep -qxF "reads of 01: 1" || { echo "$output"; return 1; }
+  [ ! -e "$DAEDALUS_HOME/worktrees/01" ] || { ls -R "$DAEDALUS_HOME/worktrees"; return 1; }
+}
