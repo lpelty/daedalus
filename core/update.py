@@ -1480,22 +1480,27 @@ def git_blob_of(home: Path, data: bytes) -> str:
 
 # --- Update backups do not pile up (v0.13.3 Task 5, PROP-049) ------------------------------------------------------
 # PROP-049 (field report, 2026-12-15): every update that moved the home left a backup, state/update-backups/<stamp>/
-# and the branch local/before-update-<stamp>, and nothing ever removed them. After an update that succeeded, only the
-# newest BACKUPS_KEEP backups of updates that succeeded stay:
-#   - a successful update writes <its backup>/.updated as its very last step (mark_backup). An update that was
-#     restored, refused, or stopped by an error after the move never writes it, so its backup is never removed by
-#     this, and never counted. Backups made before v0.13.3 carry no marker and stay; nothing guesses about them;
+# and the branch local/before-update-<stamp>, and nothing ever removed them. After an update that completed and whose
+# upgrade finished (doctor findings alone still count), only the newest BACKUPS_KEEP backups of such updates stay:
+#   - such an update writes <its backup>/.updated as its very last step (mark_backup, in tidy). An update that was
+#     restored, refused, stopped by an error after the move, or whose upgrade stopped never writes it, so its backup is
+#     never removed by this, and never counted; an update whose upgrade stopped prunes nothing either (fix round 1,
+#     finding 1: finish() says whether the upgrade finished, never read from its sentence). Backups made before
+#     v0.13.3 carry no marker and stay; nothing guesses about them;
 #   - a candidate is a folder directly under state/update-backups/ (neither it nor that folder a symlink, its real
 #     path inside this home's state/) whose name is a stamp _new_stamp writes and whose .updated is a regular file.
 #     Anything else there is left alone and not counted. "Newest" is the stamp's order (its time, then its -N),
-#     never file times;
-#   - for each one removed, its branch, named exactly local/before-update-<stamp>, is deleted first (git branch -D,
-#     which refuses a branch checked out somewhere: then the pair stays), then the folder is renamed to
-#     .removing-<stamp> and deleted. A leftover .removing-<stamp> (a run cut off) is finished by the next tidy;
+#     never file times. The backup this update made is never a candidate and is always one of those kept, whatever
+#     the stamps say (fix round 1, finding 3);
+#   - each one removed goes with its branch, named exactly local/before-update-<stamp>, or neither goes (fix round 1,
+#     finding 4): the folder is renamed to .removing-<stamp>, then the branch is deleted (git branch -D refuses one
+#     checked out anywhere), and if that fails the folder is renamed back; only then is it deleted. A leftover
+#     .removing-<stamp> (a run cut off) is finished by the next tidy once its branch is gone;
 #   - the line: "Removed 3 older update backups (the newest 2 are kept)." It is recorded in state/cleanups.json
-#     (kind "update backups"), so the next session start says it once.
+#     (kind "update backups") with the bytes really removed, so the next session start says it once.
 # Then the upgrade's own clean-up of safety copies no longer needed runs (core/upgrade.py --auto-forget, its line
-# relayed): never inside a session's hook, and said once per update (upgrade.py skips it under --caller update).
+# relayed, at most FORGET_SECS waited for): never inside a session's hook, and said once per update (upgrade.py skips
+# it under --caller update).
 BACKUPS_KEEP = 2
 BACKUP_DONE = ".updated"
 BACKUP_STAMP_RE = re.compile(r"([0-9]{8}T[0-9]{6}Z)(?:-([0-9]+))?")
@@ -1547,25 +1552,48 @@ def _bytes_under(p: Path) -> int:
     return n
 
 
-def _drop_backup(home: Path, stamp: str) -> int:
-    """The branch local/before-update-<stamp>, then the folder (renamed aside first); the folder's bytes, or -1 when
-    the branch could not be deleted and both stay."""
+def _branch_gone(home: Path, stamp: str) -> bool:
+    """local/before-update-<stamp> is not there, or was deleted now (git branch -D refuses one checked out
+    anywhere: then False)."""
     branch = "local/before-update-" + stamp
-    if git(home, "rev-parse", "-q", "--verify", "refs/heads/" + branch)[0] == 0 and \
-            git(home, "branch", "-q", "-D", branch)[0] != 0:
-        return -1
-    aside = BACKUP_REMOVING + stamp
-    size = _bytes_under(home / BACKUPS / stamp)
+    if git(home, "rev-parse", "-q", "--verify", "refs/heads/" + branch)[0] != 0:
+        return True
+    return git(home, "branch", "-q", "-D", branch)[0] == 0
+
+
+def _purge(path: Path) -> int:
+    """Delete <path> (a folder renamed aside); the bytes that really went — what a failed delete left is finished by
+    a later run."""
+    size = _bytes_under(path)
+    shutil.rmtree(str(path), ignore_errors=True)
+    return size - (_bytes_under(path) if os.path.lexists(str(path)) else 0)
+
+
+def _drop_backup(home: Path, stamp: str) -> Tuple[int, Optional[str]]:
+    """Remove one backup, its folder and its branch together or neither (fix round 1, finding 4: the branch went
+    first, and a rename that then failed left the marked folder without it). The folder is renamed aside to
+    .removing-<stamp> first; then the branch is deleted; if that fails or is refused, the folder is renamed back and
+    nothing counts. (bytes freed, or -1 when the backup stays; a sentence when the folder could not be put back.)"""
+    aside = home / BACKUPS / (BACKUP_REMOVING + stamp)
     try:
-        os.rename(str(home / BACKUPS / stamp), str(home / BACKUPS / aside))
+        os.rename(str(home / BACKUPS / stamp), str(aside))
     except OSError:
-        return -1           # the folder stays, marked: the next tidy tries it again (its branch is gone already)
-    shutil.rmtree(str(home / BACKUPS / aside), ignore_errors=True)
-    return size
+        return -1, None
+    if not _branch_gone(home, stamp):
+        try:
+            os.rename(str(aside), str(home / BACKUPS / stamp))
+            return -1, None
+        except OSError as e:
+            return -1, ("The update backup %s could not be put back after its branch local/before-update-%s could not "
+                        "be deleted (%s); it is in %s/ and is removed with its branch by a later update."
+                        % (stamp, stamp, e.strerror or e, (BACKUPS / aside.name).as_posix()))
+    return _purge(aside), None
 
 
-def prune_backups(home: Path) -> Optional[str]:
+def prune_backups(home: Path, made: str = "") -> Optional[str]:
     """Only the newest BACKUPS_KEEP backups of successful updates stay (the comment above); the line, or None.
+    <made>: the stamp of the backup this update made, never a candidate whatever the stamps say (fix round 1,
+    finding 3: a clock that was once ahead leaves marked backups dated after it) and always one of those kept.
     Never raises."""
     try:
         base = home / BACKUPS
@@ -1573,51 +1601,74 @@ def prune_backups(home: Path) -> Optional[str]:
             return None
         names = os.listdir(str(base))
         freed = 0
-        for n in names:          # a cut-off run's leftovers: their branch, then the folder
-            if n.startswith(BACKUP_REMOVING) and _backup_key(n[len(BACKUP_REMOVING):]) and _backup_dir_ok(home, n):
-                branch = "local/before-update-" + n[len(BACKUP_REMOVING):]
-                if git(home, "rev-parse", "-q", "--verify", "refs/heads/" + branch)[0] == 0:
-                    git(home, "branch", "-q", "-D", branch)
-                size = _bytes_under(base / n)
-                shutil.rmtree(str(base / n), ignore_errors=True)
-                freed += size
-        cands = sorted((n for n in names if _backup_key(n) and _backup_dir_ok(home, n) and _marked(home, n)),
-                       key=_backup_key)
+        said: List[str] = []
+        for n in names:          # a cut-off run's leftovers: their branch, then the folder, or neither
+            if n.startswith(BACKUP_REMOVING) and _backup_key(n[len(BACKUP_REMOVING):]) and _backup_dir_ok(home, n) \
+                    and n[len(BACKUP_REMOVING):] != made and _branch_gone(home, n[len(BACKUP_REMOVING):]):
+                freed += _purge(base / n)
+        ours = bool(made) and _backup_dir_ok(home, made) and _marked(home, made)
+        cands = sorted((n for n in names if n != made and _backup_key(n) and _backup_dir_ok(home, n)
+                        and _marked(home, n)), key=_backup_key)
+        keep = BACKUPS_KEEP - (1 if ours else 0)
         gone = 0
-        for n in cands[:-BACKUPS_KEEP] if len(cands) > BACKUPS_KEEP else []:
-            size = _drop_backup(home, n)
+        for n in cands[:-keep] if keep > 0 else cands:
+            size, line = _drop_backup(home, n)
+            if line:
+                said.append(line)
             if size >= 0:
                 gone += 1
                 freed += size
         if freed:
             note_cleanup(home, "update backups", freed)
-        if not gone:
-            return None
-        return "Removed %d older update backup%s (the newest %d are kept)." % (gone, "" if gone == 1 else "s",
-                                                                              BACKUPS_KEEP)
+        if gone:
+            said.insert(0, "Removed %d older update backup%s (the newest %d are kept)."
+                        % (gone, "" if gone == 1 else "s", BACKUPS_KEEP))
+        return " ".join(said) or None
     except Exception:
         return None
 
 
+FORGET_SECS = 600       # the most `daedalus update` waits for the safety-copy check (fix round 1, finding 5)
+FORGET_TIMEOUT = ("The upgrade's safety copies were kept: checking them against target/ did not finish within %s "
+                  "seconds.")
+
+
+def _forget_secs() -> float:
+    """FORGET_SECS; a test sets a shorter wait through DAEDALUS_UPDATE_FORGET_SECS (it changes the wait only)."""
+    try:
+        val = float(os.environ.get("DAEDALUS_UPDATE_FORGET_SECS", ""))
+        return val if val >= 0 else FORGET_SECS
+    except ValueError:
+        return FORGET_SECS
+
+
 def forget_copies(home: Path) -> List[str]:
     """core/upgrade.py --auto-forget, from the updated tree: the safety copies no longer needed removed, its lines.
-    [] when it says nothing, or cannot run. Its standard input is /dev/null, never a pipe."""
+    [] when it says nothing, or cannot run. Its standard input is /dev/null, never a pipe. Fix round 1 (finding 5):
+    it ran with no time limit while the update lock was held; past _forget_secs() the child is stopped (it deletes
+    only after every check passed, and only what it renamed aside first), every copy stays, and the line says so."""
     env = _env()
     env["DAEDALUS_HOME"] = str(home)
+    secs = _forget_secs()
     try:
         r = subprocess.run([sys.executable, str(home / "core" / "upgrade.py"), "--auto-forget"], cwd=str(home),
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env)
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=secs)
+    except subprocess.TimeoutExpired:
+        return [FORGET_TIMEOUT % ("%g" % secs)]
     except OSError:
         return []
     return [ln for ln in r.stdout.splitlines() if ln.strip()] if r.returncode == 0 else []
 
 
-def tidy(home: Path, done: Tuple[List[str], int]) -> Tuple[List[str], int]:
-    """After an update that did not refuse: the older update backups, then the safety copies no longer needed; their
-    lines after the update's own."""
-    lines, code = done
-    if code in (0, 2):
-        gone = prune_backups(home)
+def tidy(home: Path, done: Tuple[List[str], int, bool], made: str = "") -> Tuple[List[str], int]:
+    """After an update that completed and whose upgrade finished (doctor findings alone still count; fix round 1,
+    finding 1: an update whose upgrade stopped neither marks its backup nor prunes): <made>'s backup marked, the
+    older update backups removed, then the safety copies no longer needed; their lines after the update's own."""
+    lines, code, upgraded = done
+    if code in (0, 2) and upgraded:
+        if made:
+            mark_backup(home, made)       # the last step of the update itself: nothing after it restores or refuses
+        gone = prune_backups(home, made)
         lines = lines + ([gone] if gone else []) + forget_copies(home)
     return lines, code
 
@@ -1799,8 +1850,9 @@ def _sentence(s: str) -> str:
 
 
 def finish(home: Path, first: str, move: str = "", notes: Optional[List[str]] = None,
-           after: str = "") -> Tuple[List[str], int]:
-    """The upgrade, then doctor; the lines to print and the exit code. The first line is the result alone —
+           after: str = "") -> Tuple[List[str], int, bool]:
+    """The upgrade, then doctor; the lines to print, the exit code, and whether the upgrade finished (False when it
+    stopped; doctor findings alone leave it True). The first line is the result alone —
     "<first>; doctor OK." when the upgrade finished and doctor is clean, else "<first>." — and every later line one
     sentence: the move, `after` (said once the upgrade finished), the upgrade's stop, each doctor finding, the notes."""
     _test_raise("finish")
@@ -1817,7 +1869,7 @@ def finish(home: Path, first: str, move: str = "", notes: Optional[List[str]] = 
         else:
             lines, code = [first + "; doctor OK."] + later, 0
     lines += [_sentence(n[:1].upper() + n[1:]) for n in (notes or [])]
-    return lines, code
+    return lines, code, not stop
 
 
 # --- which home a command means: the registry and the resolver (daedalus-start design §2) ----------------------------
@@ -2479,7 +2531,7 @@ def _update(home: Path, fd: int, handed_off: bool) -> Tuple[List[str], int]:
     contains = git(home, "merge-base", "--is-ancestor", target, head)[0] == 0
     if contains and not others:
         if _stamp(home) == ver:
-            return tidy(home, (["Daedalus is up to date (%s)." % ver], 0))
+            return tidy(home, (["Daedalus is up to date (%s)." % ver], 0, True))
         # up to date, but an earlier upgrade stopped: run it now, so a second run finishes it
         return tidy(home, finish(home, "Daedalus is up to date (%s)" % ver,
                                  after="The upgrade that had stopped has finished."))
@@ -2517,10 +2569,7 @@ def _update(home: Path, fd: int, handed_off: bool) -> Tuple[List[str], int]:
         first = "Daedalus is up to date (%s)" % new
     else:
         first = "Daedalus updated %s -> %s" % (old, new if new != old else "%s (%s)" % (new, target[:7]))
-    done = finish(home, first, move=move, notes=notes)
-    if made:
-        mark_backup(home, made)       # the last step: nothing after it restores the home or refuses the update
-    return tidy(home, done)
+    return tidy(home, finish(home, first, move=move, notes=notes), made)
 
 
 def _stamp(home: Path) -> str:

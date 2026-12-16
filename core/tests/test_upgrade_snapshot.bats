@@ -1545,3 +1545,17 @@ PY
   [ "$(printf '%s\n' "$output" | grep -c "^Removed the upgrade's safety copies ($NC, ")" = 1 ] || { echo "$output"; return 1; }
   [ "$(cleanups_of | grep -c 'safety copies')" = 1 ] || { cleanups_of; return 1; }
 }
+
+@test "a target repository that is gone, or one of two that cannot be reached, keeps every copy and says so" {
+  two_copies || return 1
+  age_copies 30
+  mv "$T/sub" "$B/sub.aside"                     # the nested one cannot be reached
+  run python3 "$UP" --auto-forget
+  case "$output" in "The upgrade's safety copies ($NC, "*") are older than 14 days and were kept: "*) : ;; *) echo "$output"; return 1 ;; esac
+  [ "$(snaps | grep -c .)" = "$NC" ] || { echo "copies: $(snaps)"; return 1; }
+  mv "$B/sub.aside" "$T/sub"
+  mv "$T" "$B/thing.aside"                       # the whole target repository is gone
+  run python3 "$UP" --auto-forget
+  case "$output" in "The upgrade's safety copies ($NC, "*") are older than 14 days and were kept: "*) : ;; *) echo "$output"; return 1 ;; esac
+  [ "$(snaps | grep -c .)" = "$NC" ] || { echo "copies: $(snaps)"; return 1; }
+}
