@@ -1571,3 +1571,20 @@ PY
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   [ "$output" = "True .updated" ] || { echo "the mark was not the last file deleted: $output"; return 1; }
 }
+
+@test "wave 3 (item 3): when part of a backup folder cannot be deleted, its .updated mark stays, so the leftover can be finished later" {
+  fake_backup 20250101T000000Z file
+  d="$H/state/update-backups/20250101T000000Z"
+  mkdir -p "$d/locked"; printf 'x\n' > "$d/locked/f"; chmod 555 "$d/locked"
+  run python3 - "$REPO/core" "$d" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import update as u
+print(u._purge(Path(sys.argv[2]))[1])
+PY
+  chmod 755 "$d/locked"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = False ] || { echo "$output"; return 1; }
+  [ -f "$d/.updated" ] || { echo "the mark went while part of the folder stayed"; return 1; }
+}

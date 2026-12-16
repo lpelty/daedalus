@@ -1590,7 +1590,14 @@ def _purge(path: Path) -> Tuple[int, bool]:
                 os.unlink(str(p))
             except OSError:
                 pass
-    shutil.rmtree(str(path), ignore_errors=True)
+    # wave 3 (item 3): the mark, and the folder, go only when nothing else is left in it: a part that would not go
+    # (not a cut-off, a failure) took the mark with the final delete, and the leftover then read as unmarked forever
+    try:
+        rest = [n for n in os.listdir(str(path)) if n != BACKUP_DONE]
+    except OSError:
+        rest = ["?"]
+    if not rest:
+        shutil.rmtree(str(path), ignore_errors=True)
     if os.path.lexists(str(path)):
         return size - _bytes_under(path), False
     return size, True

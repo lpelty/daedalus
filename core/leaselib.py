@@ -5341,13 +5341,22 @@ class _CheckoutWhy(_Why):
         return _CheckoutWhy(str.__mod__(self, args), self.outcome, self.needs)
 
 
-CLEAN_SCRATCH_CHECKOUT = _CheckoutWhy("a checkout of %s in scratch, with work git keeps there; `git -C target/%s "
-                                      "worktree remove %s` removes it", CLEAN_KEPT_BY_RULE)
+CLEAN_SCRATCH_CHECKOUT = _CheckoutWhy("a checkout of %s in scratch, with work git keeps there; %s", CLEAN_KEPT_BY_RULE)
+CLEAN_SCRATCH_MOVED = _CheckoutWhy("a checkout of %s moved into scratch (git's record still names %s); %s",
+                                   CLEAN_KEPT_BY_RULE)
 
 
-CLEAN_SCRATCH_MOVED = _CheckoutWhy("a checkout of %s moved into scratch (git's record still names %s); `git -C "
-                                   "target/%s worktree repair %s`, then `git -C target/%s worktree remove %s`, "
-                                   "removes it", CLEAN_KEPT_BY_RULE)
+def _remove_words(gitc: Optional[str], path: object, moved: bool) -> str:
+    """The command that removes a kept checkout at <path>, run in <gitc> (a checkout of the repository the worktree
+    belongs to, as `git -C` takes it); with none known (a submodule's checkout that could not be found), no command
+    that would fail — where to run it (wave 3)."""
+    if gitc is None:
+        return ("%sremove it with `git worktree remove %s`, run in that submodule's own checkout"
+                % ("repair it with `git worktree repair %s`, then " % path if moved else "", path))
+    if moved:
+        return "`git -C %s worktree repair %s`, then `git -C %s worktree remove %s`, removes it" % (gitc, path, gitc,
+                                                                                                  path)
+    return "`git -C %s worktree remove %s` removes it" % (gitc, path)
 
 
 class Undecided(Exception):
@@ -5408,13 +5417,48 @@ def _git_folder_of(work: str) -> Optional[str]:
     return os.path.realpath(gd)
 
 
-def _target_of_common(home: Path, common: str) -> Optional[str]:
+def _submodule_checkout(home: Path, sub: str) -> Optional[str]:
+    """Where the submodule whose git folder is <sub> is checked out, as `git -C` takes it (relative to the home when
+    inside it): its config's core.worktree, read as text, when that folder is there and names <sub> as its git
+    folder; None when that cannot be worked out cheaply."""
+    try:
+        text = _read_small(os.path.join(sub, "config")).decode("utf-8", "surrogateescape")
+        section, wt = "", None
+        for line in text.splitlines():
+            t = line.strip()
+            if t.startswith("["):
+                section = t.strip("[]").strip().lower()
+            elif section == "core":
+                m = re.match(r"(?i)worktree\s*=\s*(.+?)\s*$", t)
+                if m:
+                    wt = m.group(1).strip('"')
+        if not wt:
+            return None
+        path = os.path.realpath(os.path.join(sub, wt))
+        if not os.path.isdir(path) or _git_folder_of(path) != sub:
+            return None
+        base = os.path.realpath(str(home))
+        return os.path.relpath(path, base) if path.startswith(base + os.sep) else path
+    except (OSError, ValueError):
+        return None
+
+
+def _target_of_common(home: Path, common: str) -> Optional[Tuple[str, Optional[str]]]:
     """Which of the home's target repositories has <common> (a real path) as its common git folder — its path under
     target/ — or None when none has. A target is each folder directly in target/ (through a link too), each
     repository whose checkout lies under one of them (a nested repository), and each linked worktree of <common>
     recorded under one of them (a target that is itself a linked worktree). Its git folder may be anywhere: a target
     that is a linked worktree of a repository elsewhere, or made with --separate-git-dir. Raises Undecided when no
-    target matched and one could not be read: that one might have been it."""
+    target matched and one could not be read: that one might have been it.
+    Returns (what it is, as the line names it; the checkout to run `git -C` in, or None when it cannot be told).
+    Wave 3 (the re-review): a submodule's git folder (<a target's git folder>/modules/<name>, at any depth) is
+    neither a target nor recorded under one, and a linked worktree of a target's submodule — wave 1 kept it — was
+    deleted with its uncommitted work. A common git folder inside a target's own git folder belongs to that target
+    ("a submodule of <target>"), its command run in the submodule's own checkout."""
+    return _target_or_submodule(home, common)
+
+
+def _target_or_submodule(home: Path, common: str) -> Optional[Tuple[str, Optional[str]]]:
     tgt = home / "target"
     try:
         names = sorted(os.listdir(str(tgt)))
@@ -5424,14 +5468,18 @@ def _target_of_common(home: Path, common: str) -> Optional[str]:
         raise Undecided("target/ could not be listed (%s)" % _err_words(e))
     errs: List[str] = []
     roots = [("", os.path.realpath(str(tgt)))]
+    gits: List[Tuple[str, str]] = []              # (target, its real git folder)
     for n in names:
         w = os.path.join(str(tgt), n)
         if not os.path.isdir(w):
             continue
         roots.append((n, os.path.realpath(w)))
         try:
-            if _git_folder_of(w) == common:
-                return n
+            g = _git_folder_of(w)
+            if g is not None:
+                gits.append((n, g))
+            if g == common:
+                return n, "target/%s" % n
         except (OSError, ValueError) as e:
             errs.append("target/%s's git folder could not be read (%s)" % (n, _err_words(e)))
 
@@ -5454,7 +5502,7 @@ def _target_of_common(home: Path, common: str) -> Optional[str]:
     if _is_git_marker(os.path.basename(common)):
         got = matches(os.path.dirname(common))
         if got:
-            return got
+            return got, "target/%s" % got
     try:
         recs = sorted(os.listdir(os.path.join(common, "worktrees")))
     except FileNotFoundError:
@@ -5472,7 +5520,19 @@ def _target_of_common(home: Path, common: str) -> Optional[str]:
             continue
         got = matches(os.path.realpath(os.path.dirname(rec)))
         if got:
-            return got
+            return got, "target/%s" % got
+    # wave 3: a git folder inside a target's own git folder (a submodule's, under modules/) is that target's
+    owner = next((n for n, g in gits if common.startswith(g + os.sep)), None)
+    if owner is None:
+        anc = os.path.dirname(common)
+        while anc != os.path.dirname(anc):
+            if _is_git_marker(os.path.basename(anc)):
+                owner = label_of(os.path.dirname(anc))
+                if owner is not None:
+                    break
+            anc = os.path.dirname(anc)
+    if owner is not None:
+        return "a submodule of %s" % owner, _submodule_checkout(home, common)
     if errs:
         raise Undecided(errs[0])
     return None
@@ -5491,7 +5551,7 @@ def parse_gitdir_record(admin: str) -> str:
 SCRATCH_GOES, SCRATCH_KEPT, SCRATCH_MOVED, SCRATCH_UNDECIDED = "goes", "kept", "moved", "undecided"
 
 
-def scratch_checkout(home: Path, checkout: str, dest: str) -> Tuple[str, str, str]:
+def scratch_checkout(home: Path, checkout: str, dest: str) -> Tuple[str, str, str, Optional[str]]:
     """v0.13.3 final review, wave 2: whether the folder <checkout> (a real path in scratch) whose .git FILE (or link)
     names <dest> is a checkout of one of the home's targets that must be kept. Git's own record decides, read from
     files, never by running git in the folder. The one decision for the cleaner and the safety copy:
@@ -5500,45 +5560,47 @@ def scratch_checkout(home: Path, checkout: str, dest: str) -> Tuple[str, str, st
     (SCRATCH_GOES, "", "") — the record names another checkout that points back at it (this is a copy), or there is
     no record (pruned), or the folder <dest> names is not a target's worktree record (as a standalone clone);
     (SCRATCH_UNDECIDED, "", why) — anything that could not be read or does not fit: the caller keeps it.
+    A fourth element (wave 3): the checkout to run `git -C` in for a kept or moved one, or None when it cannot be told.
     Never raises."""
     try:
         admin = os.path.realpath(os.path.join(checkout, dest))
         if os.path.basename(os.path.dirname(admin)).casefold() != "worktrees":
-            return SCRATCH_GOES, "", ""
+            return SCRATCH_GOES, "", "", None
         try:
-            target = _target_of_common(home, os.path.dirname(os.path.dirname(admin)))
+            owner = _target_of_common(home, os.path.dirname(os.path.dirname(admin)))
         except Undecided as e:
-            return SCRATCH_UNDECIDED, "", "whose checkout it is cannot be told: %s" % e
-        if target is None:
-            return SCRATCH_GOES, "", ""
+            return SCRATCH_UNDECIDED, "", "whose checkout it is cannot be told: %s" % e, None
+        if owner is None:
+            return SCRATCH_GOES, "", "", None
+        target, gitc = owner
         try:
             ast = os.lstat(admin)
         except FileNotFoundError:
-            return SCRATCH_GOES, "", ""          # git pruned the record: nothing of git's is in it
+            return SCRATCH_GOES, "", "", None    # git pruned the record: nothing of git's is in it
         if not stat.S_ISDIR(ast.st_mode):
-            return SCRATCH_UNDECIDED, "", "git's record %s of it is not a folder" % admin
+            return SCRATCH_UNDECIDED, "", "git's record %s of it is not a folder" % admin, None
         try:
             recorded = parse_gitdir_record(admin)
         except (OSError, ValueError) as e:
-            return SCRATCH_UNDECIDED, "", "git's record %s of it could not be read (%s)" % (admin, _err_words(e))
+            return SCRATCH_UNDECIDED, "", "git's record %s of it could not be read (%s)" % (admin, _err_words(e)), None
         if os.path.realpath(os.path.dirname(recorded)) == os.path.realpath(checkout) and \
                 _is_git_marker(os.path.basename(recorded)):
-            return SCRATCH_KEPT, target, ""
+            return SCRATCH_KEPT, target, "", gitc
         try:
             os.lstat(recorded)
         except FileNotFoundError:
-            return SCRATCH_MOVED, target, recorded
+            return SCRATCH_MOVED, target, recorded, gitc
         try:
             back = parse_gitfile(_read_small(recorded))
         except (OSError, ValueError) as e:
             return SCRATCH_UNDECIDED, "", ("git's record names %s, which could not be read (%s)"
-                                           % (recorded, _err_words(e)))
+                                           % (recorded, _err_words(e))), None
         if back is not None and \
                 os.path.realpath(os.path.join(os.path.dirname(recorded), back)) == admin:
-            return SCRATCH_GOES, "", ""          # a copy of a checkout that is still there
-        return SCRATCH_UNDECIDED, "", "git's record names %s, which does not point back to it" % recorded
+            return SCRATCH_GOES, "", "", None    # a copy of a checkout that is still there
+        return SCRATCH_UNDECIDED, "", "git's record names %s, which does not point back to it" % recorded, None
     except Exception as e:                      # nothing unexpected may read as "goes"
-        return SCRATCH_UNDECIDED, "", "it could not be judged (%s)" % (_err_words(e) or type(e).__name__)
+        return SCRATCH_UNDECIDED, "", "it could not be judged (%s)" % (_err_words(e) or type(e).__name__), None
 
 
 def _scratch_gitfile_why(fd: int, name: str, seen: os.stat_result, folder: Path, rel: str,
@@ -5593,13 +5655,13 @@ def _scratch_gitfile_judge(fd: int, name: str, seen: os.stat_result, folder: Pat
         return None                   # a FIFO, a socket or a device: git cannot use it as a .git
     if home is None:
         return CLEAN_GITFILE_UNREAD % (rel, "the home it belongs to was not given")
-    verdict, target, words = scratch_checkout(home, str(folder), dest)
+    verdict, target, words, gitc = scratch_checkout(home, str(folder), dest)
     if verdict == SCRATCH_GOES:
         return None
     if verdict == SCRATCH_KEPT:
-        return CLEAN_SCRATCH_CHECKOUT % (target, target, folder)
+        return CLEAN_SCRATCH_CHECKOUT % (target, _remove_words(gitc, folder, False))
     if verdict == SCRATCH_MOVED:
-        return CLEAN_SCRATCH_MOVED % (target, words, target, folder, target, folder)
+        return CLEAN_SCRATCH_MOVED % (target, words, _remove_words(gitc, folder, True))
     return _Why(words, CLEAN_COULD_NOT, NEEDS_GITFILE)
 
 
@@ -6437,7 +6499,8 @@ AUTO_CLEAN_SECS = 20         # the cleanup of one window in a sweep; and the lef
 AUTO_CLEAN_GIT_SECS = 5      # each git call the cleaner makes while the lease lock is held (CLEAN_GIT_SECS is 60)
 SWEEP_CLEAN_CEILING_SECS = 60    # fix round 1 (Important 2): all of one sweep's cleanups, under the lock, together
 KIND_SCRATCH, KIND_BUILD, KIND_TMP = "scratch", "build output", "temporary files"
-KIND_PARKED = "parked"       # final review (minor 8): not a cleanup — what a cut-short one left in the parked tree
+KIND_PARKED = "parked"
+CLEANUP_KINDS = (KIND_SCRATCH, KIND_BUILD, KIND_TMP, "safety copies", "update backups")       # final review (minor 8): not a cleanup — what a cut-short one left in the parked tree
 SCRATCH_STAYS = "its scratch and build output stay with it"
 
 
@@ -6574,15 +6637,20 @@ def pending_cleanups(root: Path) -> Tuple[List[str], List[str]]:
             w, k, n = e.get("window"), e.get("kind"), e.get("bytes")
             if k == KIND_PARKED:
                 where, what = e.get("parked"), e.get("what")
-                if key not in _NOTED_HERE and isinstance(w, str) and valid_id(w) and isinstance(where, str) and where and \
-                        isinstance(what, str) and 0 < len(what) < 300:
+                words = parked_words(what)
+                if key not in _NOTED_HERE and isinstance(w, str) and valid_id(w) and isinstance(where, str) and \
+                        PARKED_WHERE.fullmatch(where) and words is not None:
+                    what = words
                     many = " and " in what or what.startswith("any ")
                     parked.append("Window %s: %s went with its worktree to %s, because its cleanup had no time to "
                                   "remove %s first; %s deleted with it after %d days."
                                   % (w, what, where, "them" if many else "it", "they are" if many else "it is",
                                      SWEPT_TREES_KEEP_DAYS))
                 continue
-            if not (isinstance(w, str) and w and isinstance(k, str) and k) or isinstance(n, bool) \
+            # wave 3 (item 2): only the kinds the code writes, for a window number or the home; anything else is
+            # not said (and is marked seen with the rest)
+            if not (isinstance(w, str) and (valid_id(w) or w == CLEANUP_HOME) and k in CLEANUP_KINDS) \
+                    or isinstance(n, bool) \
                     or not isinstance(n, int) or n <= 0 or key in _NOTED_HERE:
                 continue
             kinds = by.setdefault(w, {})
@@ -7098,32 +7166,50 @@ def _cleanup_window_locked(root: Path, nn: str, deadline: float, whole: bool = T
     return c
 
 
+# wave 3 (item 2): a parked record's "what" is one of these codes, never words; session start renders the code's own
+# words and says nothing for any other value (state/cleanups.json is a file a session can write)
+PARKED_PARTS = {"s": "its scratch", "s?": "what was in its scratch folder, if anything", "b": "its build output",
+                "b?": "any build output in its checkouts"}
+PARKED_WHERE = re.compile(r"state/swept-trees/[0-9]{2}-[0-9]{8}T[0-9]{6}(?:-[0-9]+)?")
+
+
+def parked_words(code: object) -> Optional[str]:
+    """The words for a parked record's code ("s", "s?", "b", "b?", or one of the first two, "+", one of the last
+    two), or None for anything else."""
+    if not isinstance(code, str):
+        return None
+    parts = code.split("+")
+    if not 1 <= len(parts) <= 2 or any(p not in PARKED_PARTS for p in parts) or \
+            (len(parts) == 2 and not (parts[0].startswith("s") and parts[1].startswith("b"))):
+        return None
+    return " and ".join(PARKED_PARTS[p] for p in parts)
+
+
 def _parked_what(root: Path, c: _Cleanup, scratch_had: Optional[bool]) -> Optional[str]:
-    """What of window c.nn's scratch and build output went into its parked tree because the cleanup was cut short, in
-    words, or None when nothing did. Wave 2 (item 5): only what the window had — <scratch_had>, read before the
-    tree was parked: True when its scratch folder held more than an empty tmp/, False when it held nothing, None when
-    that could not be read ("what was in its scratch folder, if anything"). Build output nobody had time to look
-    for is "any build output in its checkouts"; one found and not reached is "its build output". A scratch folder
-    left where it is (another session's temporary folder, or a checkout in it) was not parked."""
+    """What of window c.nn's scratch and build output went into its parked tree because the cleanup was cut short,
+    as a code for parked_words, or None when nothing did. Wave 2 (item 5): only what the window had — <scratch_had>,
+    read before the tree was parked: True when its scratch folder held more than an empty tmp/, False when it held
+    nothing, None when that could not be read ("s?"). Build output nobody had time to look for is "b?"; one found
+    and not reached is "b". A scratch folder left where it is (another session's temporary folder, or a checkout in
+    it) was not parked."""
     stays = c.tmp_stays == "borrowed" or c.scratch_stays
     scratch = build = None
     if c.no_time:
-        if not stays:
-            scratch = {True: "its scratch", False: None}.get(scratch_had, "what was in its scratch folder, if anything") \
-                if scratch_had is not None else "what was in its scratch folder, if anything"
-        build = "any build output in its checkouts"
+        if not stays and scratch_had is not False:
+            scratch = "s" if scratch_had else "s?"
+        build = "b?"
     else:
         for p, why in c.failed:
             if why is CLEAN_BUILD_NOT_REACHED:
-                build = "any build output in its checkouts"
+                build = "b?"
             elif why is CLEAN_NOT_REACHED:
                 if _in_scratch(_rel_home(root, p)):
                     if not stays:
-                        scratch = "its scratch"
+                        scratch = "s"
                 elif build is None:
-                    build = "its build output"
+                    build = "b"
     parts = [x for x in (scratch, build) if x]
-    return " and ".join(parts) if parts else None
+    return "+".join(parts) if parts else None
 
 
 def note_parked(root: Path, c: _Cleanup, parked: str, deadline: Optional[float] = None,
@@ -7235,11 +7321,12 @@ def _cleanup_lines(root: Path, c: _Cleanup, parked: Optional[str] = None, going:
         head = "%s: the time for its cleanup ran out; %s deletes what was set aside." % (label, FINISHED_LATER)
     subs: List[str] = []
     if c.tmp_stays == "borrowed":
-        subs.append("its temporary folder %s stays: another session is using it; the first sweep after that "
-                    "session ends removes it." % rel_tmp)
+        # wave 3 (item 4): nothing runs a sweep by itself, and only a sweep cleans a window's scratch it left
+        subs.append("its temporary folder %s stays: another session is using it; once that session ends, a typed "
+                    "`core/lease.sh sweep` removes it." % rel_tmp)
     elif c.tmp_stays == "caller":
-        subs.append("its temporary folder %s stays, emptied: it is this session's temporary directory; the first "
-                    "sweep after this session ends removes it." % rel_tmp)
+        subs.append("its temporary folder %s stays, emptied: it is this session's temporary directory; once this "
+                    "session ends, a typed `core/lease.sh sweep` removes it." % rel_tmp)
     def parked_at(p: object) -> Optional[str]:
         """final review (Important 3): what is in a scratch folder that stayed (it holds a checkout) was not parked"""
         return None if c.scratch_stays and _in_scratch(_rel_home(root, p)) else parked
